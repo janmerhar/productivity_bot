@@ -3,8 +3,11 @@ from typing import Any, Dict, List, Optional
 
 from bson.errors import InvalidId
 from bson.objectid import ObjectId
+from pydantic import ValidationError
 
 from config.db import mongo_db
+from schemas.errors import validation_error_message
+from schemas.price_alerts import PriceAlertCreate
 from services.account_service import owner_account_id
 
 mongo_db["price_alerts"].create_index([("asset_type", 1), ("active", 1)])
@@ -25,25 +28,25 @@ def create_alert(
     destination_type: str = "channel",
     expires_at: Optional[datetime.datetime] = None,
 ) -> str:
-    document: Dict[str, Any] = {
-        "asset_type": asset_type,
-        "symbol": symbol,
-        "target_price": float(target_price),
-        "condition": condition,
-        "currency": currency,
-        "guild_id": guild_id,
-        "channel_id": channel_id,
-        "destination_type": destination_type,
-        "user_id": user_id,
-        "account_id": owner_account_id(mongo_db, user_id),
-        "active": True,
-        "paused": False,
-        "created_at": datetime.datetime.now(),
-        "expires_at": expires_at,
-        "triggered_at": None,
-        "triggered_price": None,
-    }
+    try:
+        alert = PriceAlertCreate(
+            asset_type=asset_type,
+            symbol=symbol,
+            target_price=target_price,
+            condition=condition,
+            currency=currency,
+            guild_id=guild_id,
+            channel_id=channel_id,
+            destination_type=destination_type,
+            user_id=user_id,
+            account_id=owner_account_id(mongo_db, user_id),
+            created_at=datetime.datetime.now(),
+            expires_at=expires_at,
+        )
+    except ValidationError as exc:
+        raise ValueError(validation_error_message(exc)) from None
 
+    document = alert.model_dump()
     result = mongo_db["price_alerts"].insert_one(document)
     return str(result.inserted_id)
 
