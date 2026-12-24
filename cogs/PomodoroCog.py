@@ -132,18 +132,7 @@ class PomodoroCog(commands.Cog):
     ) -> Optional[dict]:
         manager = DailyJobManager()
         try:
-            if interaction.guild_id is None:
-                jobs = await asyncio.to_thread(
-                    manager.list_jobs,
-                    interaction.channel_id,
-                    None,
-                )
-            else:
-                jobs = await asyncio.to_thread(
-                    manager.list_jobs,
-                    None,
-                    interaction.guild_id,
-                )
+            jobs = await PomodoroFunctions._list_scope_jobs(manager, interaction)
         except Exception as exc:
             raise UserVisibleError(
                 "Something went wrong while fetching active pomodoros.",
