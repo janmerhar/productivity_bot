@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import TypedDict
 from uuid import uuid4
 
 from croniter import croniter
@@ -6,6 +7,25 @@ from fastmcp.exceptions import ToolError
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp_tools.time_utils import parse_time, stored_time
+
+
+class Reminder(TypedDict):
+    id: str
+    revision: int
+    title: str
+    description: str | None
+    status: str
+    next_occurrence: str | None
+    remind_at: str | None
+    cron: str | None
+    timezone: str | None
+    expires_at: str | None
+    paused_until: str | None
+
+
+class ReminderPage(TypedDict):
+    items: list[Reminder]
+    has_more: bool
 
 
 def occurrence(subscription: dict, when: datetime) -> dict:
@@ -55,7 +75,7 @@ def next_occurrence(schedule: dict, after: datetime) -> datetime | None:
     return None if expiry and candidate >= parse_time(expiry) else candidate
 
 
-def public_reminder(item: dict) -> dict:
+def public_reminder(item: dict) -> Reminder:
     when = stored_time(item.get("next_occurrence"))
     return {
         "id": str(item["_id"]), "revision": item["revision"],

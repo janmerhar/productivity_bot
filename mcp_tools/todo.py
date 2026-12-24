@@ -13,7 +13,25 @@ from pymongo.errors import DuplicateKeyError
 
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
-from mcp_tools.common import CREATE, Description, Limit, MODIFY, Offset, READ, RequestId, Revision, Title
+from mcp_tools.common import (
+    CREATE,
+    DESTRUCTIVE,
+    Confirm,
+    Description,
+    Limit,
+    ListId,
+    ListRevision,
+    Offset,
+    OptionalDescription,
+    OptionalListId,
+    OptionalTitle,
+    READ,
+    RequestId,
+    Revision,
+    Title,
+    TodoId,
+    UPDATE,
+)
 from mcp_tools.reminders import (
     MONITOR_FIRST,
     reminder_changes,
@@ -61,6 +79,20 @@ class TodoPage(TypedDict):
     has_more: bool
 
 
+class ClearedTodoList(TypedDict):
+    list_id: str
+    removed_count: int
+
+
+class DeletedTodoList(TypedDict):
+    deleted_id: str
+    removed_count: int
+
+
+class DeletedTodo(TypedDict):
+    deleted_id: str
+
+
 def _todo(item: dict, parent: dict) -> Todo:
     due = stored_time(item.get("due_at"))
     reminder = item.get("reminder") or {}
@@ -79,7 +111,37 @@ def _todo(item: dict, parent: dict) -> Todo:
     }
 
 
-RemindBeforeMinutes = Annotated[int, Field(ge=0, strict=True)]
+ListName = Annotated[
+    str, Field(description="Personal list name, 1 to 80 characters and unique ignoring case."),
+]
+_REMIND_BEFORE_DESCRIPTION = "Whole minutes before due_at to remind; 0 reminds at the deadline."
+RemindBeforeMinutes = Annotated[
+    int,
+    Field(ge=0, strict=True, description=_REMIND_BEFORE_DESCRIPTION),
+]
+OptionalRemindBeforeMinutes = Annotated[
+    RemindBeforeMinutes | None, Field(description=_REMIND_BEFORE_DESCRIPTION),
+]
+_DUE_AT_DESCRIPTION = "Offset-aware ISO 8601 due timestamp; use an empty string on update to clear."
+DueAt = Annotated[
+    str,
+    Field(description=_DUE_AT_DESCRIPTION),
+]
+OptionalDueAt = Annotated[DueAt | None, Field(description=_DUE_AT_DESCRIPTION)]
+_REMIND_AT_DESCRIPTION = "Offset-aware ISO 8601 reminder timestamp; use an empty string on update to clear."
+RemindAt = Annotated[
+    str,
+    Field(description=_REMIND_AT_DESCRIPTION),
+]
+OptionalRemindAt = Annotated[RemindAt | None, Field(description=_REMIND_AT_DESCRIPTION)]
+TodoStatusFilter = Annotated[
+    Literal["open", "done", "all"],
+    Field(description="Filter: open covers todo and in_progress, done covers completed, or all."),
+]
+TodoStatus = Annotated[
+    Literal["todo", "in_progress", "done"],
+    Field(description="New status; todo or in_progress reopens a completed task."),
+]
 
 
 def register_todo_tools(
@@ -105,7 +167,7 @@ def register_todo_tools(
             ensure_shared_indexes(task_db)
         return resolved
 
-    @mcp.tool(annotations=READ)
+    @mcp.tool(title="Browse Todo Lists", annotations=READ)
     def browse_todo_lists(limit: Limit = 50, offset: Offset = 0) -> TodoListPage:
         """Browse personal lists with IDs, revisions and counts including completed tasks.
         Personal comes first, then custom lists by name. Increase offset to page through results.
@@ -115,20 +177,22 @@ def register_todo_tools(
                 return {"items": [], "has_more": False}
             return browse_lists(db, user_id, limit, offset)
 
-    @mcp.tool(annotations=CREATE)
-    def create_todo_list(name: str) -> TodoList:
+    @mcp.tool(title="Create Todo List", annotations=CREATE)
+    def create_todo_list(name: ListName) -> TodoList:
         """Create a custom personal list with a unique name of 1 to 80 characters."""
         with account(write=True, create=True) as (db, user_id, internal):
             return save_list(db, user_id, name)
 
-    @mcp.tool(annotations=MODIFY)
-    def edit_todo_list(list_id: str, name: str) -> TodoList:
+    @mcp.tool(title="Rename Todo List", annotations=UPDATE)
+    def edit_todo_list(list_id: ListId, name: ListName) -> TodoList:
         """Rename a custom personal list. Use a unique name of 1 to 80 characters."""
         with account(write=True, for_list=True) as (db, user_id, internal):
             return save_list(db, user_id, name, list_id)
 
-    @mcp.tool(annotations=MODIFY)
-    def clear_todo_list(list_id: str, revision: str, confirm: bool = False) -> dict:
+    @mcp.tool(title="Clear Todo List", annotations=DESTRUCTIVE)
+    def clear_todo_list(
+        list_id: ListId, revision: ListRevision, confirm: Confirm = False
+    ) -> ClearedTodoList:
         """Permanently remove all tasks, including completed tasks, but keep the list.
         Show the list name and task count from browse_todo_lists. Only after explicit user
         confirmation, pass that revision and confirm=true. Confirm again if it has changed.
@@ -137,8 +201,10 @@ def register_todo_tools(
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=False)
         return {"list_id": list_id, "removed_count": count}
 
-    @mcp.tool(annotations=MODIFY)
-    def delete_todo_list(list_id: str, revision: str, confirm: bool = False) -> dict:
+    @mcp.tool(title="Delete Todo List", annotations=DESTRUCTIVE)
+    def delete_todo_list(
+        list_id: ListId, revision: ListRevision, confirm: Confirm = False
+    ) -> DeletedTodoList:
         """Permanently delete a custom list and all its tasks, including completed tasks.
         Show the list name and task count from browse_todo_lists. Only after explicit user
         confirmation, pass that revision and confirm=true. Confirm again if it has changed.
@@ -147,12 +213,12 @@ def register_todo_tools(
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=True)
         return {"deleted_id": list_id, "removed_count": count}
 
-    @mcp.tool(annotations=READ)
+    @mcp.tool(title="List Todos", annotations=READ)
     def list_todos(
-        status: Literal["open", "done", "all"] = "open",
+        status: TodoStatusFilter = "open",
         limit: Limit = 50,
         offset: Offset = 0,
-        list_id: str | None = None,
+        list_id: OptionalListId = None,
     ) -> TodoPage:
         """List personal tasks newest first. Open includes to-do and in-progress tasks.
         Optionally filter by list_id from browse_todo_lists. If has_more is true, add the
@@ -172,8 +238,8 @@ def register_todo_tools(
             "has_more": len(rows) > limit,
         }
 
-    @mcp.tool(annotations=READ)
-    def get_todo(todo_id: str) -> Todo:
+    @mcp.tool(title="Get Todo", annotations=READ)
+    def get_todo(todo_id: TodoId) -> Todo:
         """Get a personal task by ID, including completed tasks."""
         with account() as (db, user_id, internal):
             row = get_personal(db, user_id, todo_id) if user_id is not None else None
@@ -181,15 +247,15 @@ def register_todo_tools(
             raise ToolError("Todo not found.")
         return _todo(*row)
 
-    @mcp.tool(annotations=CREATE)
+    @mcp.tool(title="Create Todo", annotations=CREATE)
     def create_todo(
         title: Title,
         request_id: RequestId,
-        description: Description | None = None,
-        due_at: str | None = None,
-        list_id: str | None = None,
-        remind_before_minutes: RemindBeforeMinutes | None = None,
-        remind_at: str | None = None,
+        description: OptionalDescription = None,
+        due_at: OptionalDueAt = None,
+        list_id: OptionalListId = None,
+        remind_before_minutes: OptionalRemindBeforeMinutes = None,
+        remind_at: OptionalRemindAt = None,
     ) -> Todo:
         """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
         for retries. Title and description combined allow 800 characters. Use ISO 8601 with
@@ -240,15 +306,15 @@ def register_todo_tools(
                     raise ToolError("List no longer exists.")
         return _todo(item, parent)
 
-    @mcp.tool(annotations=MODIFY)
+    @mcp.tool(title="Update Todo", annotations=UPDATE)
     def update_todo(
-        todo_id: str,
-        title: Title | None = None,
-        description: Description | None = None,
-        due_at: str | None = None,
-        list_id: str | None = None,
-        remind_before_minutes: RemindBeforeMinutes | None = None,
-        remind_at: str | None = None,
+        todo_id: TodoId,
+        title: OptionalTitle = None,
+        description: OptionalDescription = None,
+        due_at: OptionalDueAt = None,
+        list_id: OptionalListId = None,
+        remind_before_minutes: OptionalRemindBeforeMinutes = None,
+        remind_at: OptionalRemindAt = None,
     ) -> Todo:
         """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
         Omit unchanged fields. Use an empty string to clear a description or due date.
@@ -294,8 +360,8 @@ def register_todo_tools(
             raise ToolError("Todo not found.")
         return _todo(*row)
 
-    @mcp.tool(annotations=MODIFY)
-    def set_todo_status(todo_id: str, status: Literal["todo", "in_progress", "done"]) -> Todo:
+    @mcp.tool(title="Set Todo Status", annotations=UPDATE)
+    def set_todo_status(todo_id: TodoId, status: TodoStatus) -> Todo:
         """Set a personal task's status. Use todo or in_progress to reopen a completed task."""
         with account(write=True) as (db, user_id, internal):
             row = get_personal(db, user_id, todo_id)
@@ -322,15 +388,15 @@ def register_todo_tools(
                 raise ToolError("Task changed. Refresh and retry.")
             return _todo(updated, parent)
 
-    @mcp.tool(annotations=MODIFY)
-    def complete_todo(todo_id: str) -> Todo:
+    @mcp.tool(title="Complete Todo", annotations=UPDATE)
+    def complete_todo(todo_id: TodoId) -> Todo:
         """Mark one personal task as done. Repeating this leaves it completed."""
         return set_todo_status(todo_id, "done")
 
-    @mcp.tool(annotations=MODIFY)
+    @mcp.tool(title="Delete Todo", annotations=DESTRUCTIVE)
     def delete_todo(
-        todo_id: str, revision: Revision, confirm: bool = False
-    ) -> dict[str, str]:
+        todo_id: TodoId, revision: Revision, confirm: Confirm = False
+    ) -> DeletedTodo:
         """Permanently delete one task. Ask the user to confirm the specific task first.
         Supply the revision shown and set confirm to true only after explicit confirmation.
         If the task has changed, show it again and ask for fresh confirmation.
