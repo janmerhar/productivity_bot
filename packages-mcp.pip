@@ -1,0 +1,4 @@
+fastmcp>=4,<5
+pymongo
+dnspython
+pydantic-settings>=2.0
