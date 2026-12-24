@@ -13,7 +13,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from mcp_tools.auth import Identity
-from mcp_tools.events import _now
+from mcp_tools.events import _now, active_subscription
 from mcp_tools.reminders import stored_time
 from mcp_tools.todo import CREATE, MODIFY, READ
 from services.todo_service import account_id
@@ -22,6 +22,8 @@ from services.todo_service import account_id
 Mode = Literal["focus", "break"]
 Minutes = Annotated[int, Field(strict=True, gt=0)]
 RequestId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")]
+MAX_PENDING = 32
+RETAIN_TERMINAL = 20
 
 
 def public_timer(item: dict | None, now: datetime) -> dict:
@@ -36,6 +38,14 @@ def public_timer(item: dict | None, now: datetime) -> dict:
         "best_streak": item["best_streak"],
         "auto_cycle": item["auto_cycle"], "focus_minutes": item["focus_minutes"],
         "break_minutes": item["break_minutes"],
+        "notifications": [
+            {"event_id": event["event_id"], "session_id": event["session_id"], "mode": event["mode"],
+             "completed_at": stored_time(event["completed_at"]).isoformat(),
+             "state": event["state"], "attempts": event["attempts"]}
+            for event in item.get("notifications", [])
+        ],
+        "notification_failure": item.get("notification_failure"),
+        "notification_failure_count": item.get("notification_failure_count", 0),
     }
 
 
@@ -65,7 +75,19 @@ def change_timer(db: Database, item: dict, changes: dict) -> dict:
     return result
 
 
-def reconcile(db: Database, item: dict | None, now: datetime) -> dict | None:
+def bind_subscription(db: Database, owner, now: datetime, required: bool) -> dict | None:
+    try:
+        subscription = active_subscription(db, owner, now, name="pomodoro.completed")
+    except (RuntimeError, ValueError):
+        raise ToolError("Pomodoro monitoring unavailable. Ask ChatGPT to monitor pomodoro.completed first.") from None
+    if subscription:
+        return {"subscription_id": subscription["_id"], "generation": subscription["generation"]}
+    if required:
+        raise ToolError("Ask ChatGPT to monitor pomodoro.completed in this chat first.")
+    return None
+
+
+def reconcile(db: Database, item: dict | None, now: datetime, *, fail_on_conflict: bool = False) -> dict | None:
     if not item or item["state"] != "running" or stored_time(item["end_at"]) > now:
         return item
     streak = item["streak"] + (item["mode"] == "focus")
@@ -73,19 +95,58 @@ def reconcile(db: Database, item: dict | None, now: datetime) -> dict | None:
                "best_streak": max(item["best_streak"], streak), "auto_cycle": False}
     if item["auto_cycle"]:
         mode = "break" if item["mode"] == "focus" else "focus"
-        upcoming = phase(mode, item[f"{mode}_minutes"], stored_time(item["end_at"]))
-        if upcoming["end_at"] > now:
+        try:
+            upcoming = phase(mode, item[f"{mode}_minutes"], stored_time(item["end_at"]))
+        except ToolError:
+            upcoming = None
+        if upcoming and upcoming["end_at"] > now:
             changes.update(upcoming, auto_cycle=True)
+    update = {"$set": changes, "$inc": {"revision": 1}}
+    if item.get("binding"):
+        pending = [event for event in item.get("notifications", []) if event["state"] == "pending"]
+        if len(pending) >= MAX_PENDING:
+            changes.update(state="completed", auto_cycle=False, phase_id=item["phase_id"],
+                           mode=item["mode"], end_at=item["end_at"], duration_minutes=item["duration_minutes"],
+                           notification_failure={"reason": "queue_full", "session_id": item["session_id"],
+                                                 "completed_at": stored_time(item["end_at"]).isoformat()})
+            update["$inc"]["notification_failure_count"] = 1
+        else:
+            terminal = [event["event_id"] for event in item.get("notifications", []) if event["state"] != "pending"]
+            if len(terminal) > RETAIN_TERMINAL:
+                # Only terminal records are pruned; pending occurrences survive every phase/session change.
+                db.mcp_pomodoros.update_one({"_id": item["_id"]}, {"$pull": {
+                    "notifications": {"event_id": {"$in": terminal[:-RETAIN_TERMINAL]}, "state": {"$ne": "pending"}},
+                }})
+            update["$push"] = {"notifications": {
+                "event_id": uuid4().hex, "session_id": item["session_id"], "mode": item["mode"],
+                "completed_at": item["end_at"], **item["binding"],
+                "state": "pending", "attempts": 0, "next_attempt_at": now,
+            }}
     result = db.mcp_pomodoros.find_one_and_update(
-        phase_query(item), {"$set": changes, "$inc": {"revision": 1}},
+        phase_query(item), update,
         return_document=ReturnDocument.AFTER,
     )
     # A competing completion or control wins; never apply the obsolete phase again.
+    if result is None and fail_on_conflict:
+        raise ToolError("Timer changed. Refresh and retry.")
     return result if result else db.mcp_pomodoros.find_one({"_id": item["_id"]})
+
+
+def replay_start(db: Database, owner, request_id: str, arguments: dict, item: dict | None) -> dict | None:
+    if item and item["request"]["request_id"] == request_id:
+        request = item["request"]
+    else:
+        request = db.mcp_pomodoro_requests.find_one({"_id": {"owner": owner, "request_id": request_id}})
+    if request:
+        if request["arguments"] != arguments:
+            raise ToolError("This request_id is already used for a different start.")
+        return request["result"]
+    return None
 
 
 def register_pomodoro_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity],
+    *, remote: bool = False,
 ) -> None:
     @contextmanager
     def account(*, write=False, create=False):
@@ -108,16 +169,18 @@ def register_pomodoro_tools(
         """
         with account(write=True, create=True) as (owner, now):
             args = {"mode": mode, "duration_minutes": duration_minutes}
-            key = {"owner": owner, "request_id": request_id}
             old = db.mcp_pomodoros.find_one({"_id": owner})
-            request = db.mcp_pomodoro_requests.find_one({"_id": key})
-            if old and old["request"]["request_id"] == request_id:
-                request = old["request"]
-            if request:
-                if request["arguments"] != args:
-                    raise ToolError("This request_id is already used for a different start.")
-                return request["result"]
-            old = reconcile(db, old, now)
+            replay = replay_start(db, owner, request_id, args, old)
+            if replay is not None:
+                return replay
+            try:
+                old = reconcile(db, old, now, fail_on_conflict=True)
+            except ToolError:
+                current = db.mcp_pomodoros.find_one({"_id": owner})
+                replay = replay_start(db, owner, request_id, args, current)
+                if replay is not None:
+                    return replay
+                raise
             if old and old["state"] in ("running", "paused"):
                 raise ToolError("A timer is already running or paused. Stop it first.")
             item = {
@@ -126,6 +189,7 @@ def register_pomodoro_tools(
                 "best_streak": old["best_streak"] if old else 0,
                 "auto_cycle": False, "focus_minutes": 30, "break_minutes": 5,
                 **phase(mode, duration_minutes, now),
+                "binding": bind_subscription(db, owner, now, remote),
             }
             result = public_timer(item, now)
             item["request"] = {"request_id": request_id, "arguments": args, "result": result}
@@ -135,7 +199,9 @@ def register_pomodoro_tools(
                     {"_id": previous}, {"$setOnInsert": old["request"]}, upsert=True,
                 )
                 item["revision"] = old["revision"] + 1
-                if db.mcp_pomodoros.replace_one(phase_query(old), item).matched_count:
+                if db.mcp_pomodoros.update_one(phase_query(old), {"$set": {
+                    key: value for key, value in item.items() if key != "_id"
+                }}).matched_count:
                     return result
             else:
                 try:
@@ -144,8 +210,9 @@ def register_pomodoro_tools(
                 except DuplicateKeyError:
                     pass
             current = db.mcp_pomodoros.find_one({"_id": owner})
-            if current and current["request"]["request_id"] == request_id and current["request"]["arguments"] == args:
-                return current["request"]["result"]
+            replay = replay_start(db, owner, request_id, args, current)
+            if replay is not None:
+                return replay
             raise ToolError("Timer changed. Refresh and retry.")
 
     @mcp.tool(annotations=READ)
@@ -157,7 +224,7 @@ def register_pomodoro_tools(
 
     def controlled(owner, now, states):
         original = db.mcp_pomodoros.find_one({"_id": owner}) if owner else None
-        item = reconcile(db, original, now)
+        item = reconcile(db, original, now, fail_on_conflict=True)
         if not item or item["state"] not in states:
             raise ToolError("No timer in the required state. Refresh your timer status.")
         if item["session_id"] != original["session_id"] or item["phase_id"] != original["phase_id"]:
@@ -182,6 +249,7 @@ def register_pomodoro_tools(
             return public_timer(change_timer(db, item, {
                 "state": "running", "end_at": now + timedelta(seconds=item["remaining_seconds"]),
                 "remaining_seconds": 0,
+                "binding": bind_subscription(db, owner, now, remote),
             }), now)
 
     @mcp.tool(annotations=MODIFY)
@@ -212,7 +280,9 @@ def register_pomodoro_tools(
         """Restart a completed personal phase as focus or break, retaining your current streak."""
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("completed",))
-            return public_timer(change_timer(db, item, phase(mode, duration_minutes, now)), now)
+            return public_timer(change_timer(db, item, {
+                **phase(mode, duration_minutes, now), "binding": bind_subscription(db, owner, now, remote),
+            }), now)
 
     @mcp.tool(annotations=MODIFY)
     def set_pomodoro_auto_cycle(
@@ -223,8 +293,9 @@ def register_pomodoro_tools(
         """
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("running", "paused"))
-            phase("focus", focus_minutes, now)
-            phase("break", break_minutes, now)
+            boundary = stored_time(item["end_at"]) if item["state"] == "running" else now + timedelta(seconds=item["remaining_seconds"])
+            phase("focus", focus_minutes, boundary)
+            phase("break", break_minutes, boundary)
             return public_timer(change_timer(db, item, {
                 "auto_cycle": enabled, "focus_minutes": focus_minutes, "break_minutes": break_minutes,
             }), now)

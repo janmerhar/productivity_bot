@@ -52,7 +52,7 @@ def create_server(
     )
     register_todo_tools(mcp, db, current_identity)
     register_reminder_tools(mcp, db, current_identity)
-    register_pomodoro_tools(mcp, db, current_identity)
+    register_pomodoro_tools(mcp, db, current_identity, remote=auth is not None)
     if events_enabled:
         register_events(mcp, db, current_identity)
     return mcp

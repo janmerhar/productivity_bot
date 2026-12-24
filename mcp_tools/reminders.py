@@ -11,7 +11,7 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
-from mcp_tools.events import _now, active_subscription, reminder_due_event, todo_due_event
+from mcp_tools.events import _now, active_subscription, pomodoro_completed_event, reminder_due_event, todo_due_event
 from mcp_tools.webhook import send_event
 from services.todo_service import get_personal
 
@@ -387,8 +387,91 @@ def deliver_standalone(
     return attempted
 
 
+def deliver_pomodoros(
+    db: Database, now: datetime | None, send: Callable[[dict, dict], int],
+    *, stop: Event | None = None,
+) -> int:
+    from mcp_tools import pomodoro
+
+    cutoff = now or _now()
+    due = db.mcp_pomodoros.find({"state": "running", "end_at": {"$lte": cutoff}}).sort("end_at", 1).limit(50)
+    for item in due:
+        if stop and stop.is_set():
+            return 0
+        try:
+            pomodoro.reconcile(db, item, now or _now())
+        except (PyMongoError, ToolError):
+            logger.warning("Pomodoro completion unavailable. Retrying next scan.")
+    attempted = 0
+    for _ in range(50):
+        if stop and stop.is_set():
+            break
+        stamp = now or _now()
+        token = uuid4().hex
+        item = db.mcp_pomodoros.find_one_and_update(
+            {"notifications": {"$elemMatch": {"state": "pending", "next_attempt_at": {"$lte": stamp}}}},
+            {"$set": {"notifications.$.claim_token": token,
+                      "notifications.$.next_attempt_at": stamp + timedelta(seconds=60)}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not item:
+            break
+        notification = next(event for event in item["notifications"] if event.get("claim_token") == token)
+        match = {"event_id": notification["event_id"], "state": "pending", "claim_token": token}
+        claim = {"_id": item["_id"], "notifications": {"$elemMatch": match}}
+        try:
+            if not db.mcp_pomodoros.find_one(claim):
+                continue
+            subscription = pomodoro.active_subscription(db, item["_id"], now or _now(), name="pomodoro.completed")
+            if not subscription or (subscription["_id"], subscription["generation"]) != (
+                notification["subscription_id"], notification["generation"],
+            ):
+                db.mcp_pomodoros.update_one(claim, {"$set": {
+                    "notifications.$.state": "cancelled", "notifications.$.claim_token": None,
+                }})
+                continue
+            attempt = notification["attempts"]
+            if attempt > len(RETRY_DELAYS):
+                db.mcp_pomodoros.update_one(claim, {"$set": {
+                    "notifications.$.state": "failed", "notifications.$.claim_token": None,
+                }})
+                continue
+            ready = db.mcp_pomodoros.find_one_and_update(
+                {"_id": item["_id"], "notifications": {"$elemMatch": {
+                    **match, "next_attempt_at": {"$gt": now or _now()},
+                }}}, {"$inc": {"notifications.$.attempts": 1}},
+            )
+            if not ready:
+                continue
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
+            logger.warning("Pomodoro verification unavailable. Deferring notification.")
+            continue
+        attempted += 1
+        try:
+            status = send(subscription, pomodoro_completed_event(notification))
+        except OSError:
+            status = 503
+        except ValueError:
+            status = 400
+        changes = {"notifications.$.claim_token": None}
+        if 200 <= status < 300:
+            changes["notifications.$.state"] = "accepted"
+        elif (status in (408, 429) or 500 <= status < 600) and attempt < len(RETRY_DELAYS):
+            changes["notifications.$.next_attempt_at"] = (now or _now()) + timedelta(seconds=RETRY_DELAYS[attempt])
+        else:
+            changes["notifications.$.state"] = "failed"
+            logger.warning("Pomodoro notification failed permanently.")
+        outcome = db.mcp_pomodoros.update_one(claim, {"$set": changes})
+        if outcome.matched_count and status == 410:
+            db.mcp_pomodoro_subscriptions.delete_one({
+                "_id": item["_id"], "subscription_id": subscription["_id"],
+                "generation": subscription["generation"],
+            })
+    return attempted
+
+
 def run_worker(db: Database, stop: Event) -> None:
-    todo_indexed = standalone_indexed = False
+    todo_indexed = standalone_indexed = pomodoro_indexed = False
     while not stop.is_set():
         try:
             if not todo_indexed:
@@ -406,4 +489,13 @@ def run_worker(db: Database, stop: Event) -> None:
                 deliver_standalone(db, None, send_event, stop=stop)
             except PyMongoError:
                 logger.warning("Standalone reminder database unavailable. Retrying next scan.")
+        if not stop.is_set():
+            try:
+                if not pomodoro_indexed:
+                    db.mcp_pomodoros.create_index([("state", 1), ("end_at", 1)])
+                    db.mcp_pomodoros.create_index([("notifications.state", 1), ("notifications.next_attempt_at", 1)])
+                    pomodoro_indexed = True
+                deliver_pomodoros(db, None, send_event, stop=stop)
+            except PyMongoError:
+                logger.warning("Pomodoro database unavailable. Retrying next scan.")
         stop.wait(30)

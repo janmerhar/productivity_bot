@@ -48,7 +48,7 @@ class SignedCallback(Callback):
 
 
 class Unsubscribe(EventParams):
-    name: Literal["todo.due", "reminder.due"]
+    name: Literal["todo.due", "reminder.due", "pomodoro.completed"]
     arguments: dict = Field(default_factory=dict, max_length=0)
     delivery: Callback
 
@@ -101,8 +101,30 @@ REMINDER_DUE = {
 }
 
 
+POMODORO_COMPLETED = {
+    "name": "pomodoro.completed",
+    "description": "A personal focus or break phase has completed at its scheduled UTC end.",
+    "delivery": ["webhook"],
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "payloadSchema": {
+        "type": "object",
+        "properties": {
+            "session_id": {"type": "string"}, "mode": {"type": "string", "enum": ["focus", "break"]},
+            "completed_at": {"type": "string", "format": "date-time"},
+        },
+        "required": ["session_id", "mode", "completed_at"], "additionalProperties": False,
+    },
+}
+
+
 def subscription_collection(db: Database, name: str):
-    return db.mcp_subscriptions if name == "todo.due" else db.mcp_reminder_subscriptions
+    collections = {
+        "todo.due": "mcp_subscriptions", "reminder.due": "mcp_reminder_subscriptions",
+        "pomodoro.completed": "mcp_pomodoro_subscriptions",
+    }
+    if name not in collections:
+        raise ValueError("Unknown event name.")
+    return db[collections[name]]
 
 
 def _now() -> datetime:
@@ -130,6 +152,16 @@ def reminder_due_event(item: dict) -> dict:
         "eventId": item["delivery"]["event_id"], "name": REMINDER_DUE["name"],
         "timestamp": when, "cursor": None,
         "data": {"reminder_id": str(item["_id"]), "title": item["title"], "scheduled_at": when},
+    }
+
+
+def pomodoro_completed_event(notification: dict) -> dict:
+    when = notification["completed_at"].replace(tzinfo=UTC).isoformat()
+    return {
+        "eventId": notification["event_id"], "name": POMODORO_COMPLETED["name"],
+        "timestamp": when, "cursor": None,
+        "data": {"session_id": notification["session_id"], "mode": notification["mode"],
+                 "completed_at": when},
     }
 
 
@@ -263,7 +295,7 @@ def register_events(mcp: FastMCP, db: Database, current_identity: Callable[[], I
                 return await asyncio.to_thread(_subscribe, db, identity, params, cipher, expiry)
             if isinstance(params, Unsubscribe):
                 return await asyncio.to_thread(_unsubscribe, db, identity, params)
-            return EventCatalog(events=[TODO_DUE, REMINDER_DUE])
+            return EventCatalog(events=[TODO_DUE, REMINDER_DUE, POMODORO_COMPLETED])
         except ToolError:
             raise MCPError(-32602, "Task read access required.") from None
         except (PyMongoError, InvalidToken):
