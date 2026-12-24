@@ -1,31 +1,16 @@
 import datetime
-from dataclasses import dataclass, asdict
-from typing import Any, Dict, List, Literal, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 from bson.objectid import ObjectId
 import discord
 from embeds.CryptoEmbeds import CryptoEmbeds
 from embeds.StocksEmbeds import StocksEmbeds
 
 from croniter import CroniterBadCronError, croniter
+from pydantic import BaseModel
 
 from config.db import mongo_db
+from schemas.schedules import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from services.schedule_time import cron_match_datetime, runtime_to_utc_naive, schedule_timezone_name
-
-
-@dataclass
-class OneTimeSchedule2:
-    datetime: str
-    mode: Literal["one-time"] = "one-time"
-
-
-@dataclass
-class CronSchedule:
-    expression: str
-    timezone: Optional[str] = None
-    mode: Literal["cron"] = "cron"
-
-
-ScheduleConfig = Union[OneTimeSchedule2, CronSchedule]
 
 
 class DailyJob:
@@ -113,7 +98,7 @@ class DailyJob:
             "channel_id": channel_id,
             "type": type,
             "data": data,
-            "schedule": asdict(schedule),
+            "schedule": schedule.model_dump() if isinstance(schedule, BaseModel) else dict(schedule),
             "last_run": None,
             "account_id": account_id,
         }
@@ -195,8 +180,10 @@ class DailyJob:
         if schedule is not None:
             if isinstance(schedule, Mapping):
                 set_fields["schedule"] = dict(schedule)
+            elif isinstance(schedule, BaseModel):
+                set_fields["schedule"] = schedule.model_dump()
             else:
-                set_fields["schedule"] = asdict(schedule)
+                set_fields["schedule"] = dict(schedule)
         if new_channel_id is not None:
             set_fields["channel_id"] = new_channel_id
 

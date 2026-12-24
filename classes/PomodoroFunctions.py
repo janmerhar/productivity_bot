@@ -3,7 +3,7 @@
 import asyncio
 import datetime
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from embeds.PomodoroEmbeds import PomodoroEmbeds
@@ -258,7 +258,7 @@ class PomodoroFunctions:
             {
                 "$set": {
                     "data": data,
-                    "schedule": asdict(schedule),
+                    "schedule": schedule.model_dump(),
                     "last_run": None,
                 }
             },
