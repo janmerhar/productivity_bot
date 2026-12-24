@@ -15,6 +15,7 @@ from pymongo.errors import PyMongoError
 from config.mcp_env import DEVELOPMENT_USER_ID, LocalMcpSettings, RemoteMcpSettings, WebhookSettings
 from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
 from mcp_tools.events import register_events
+from mcp_tools.pomodoro import register_pomodoro_tools
 from mcp_tools.reminders import run_worker
 from mcp_tools.standalone_reminders import register_reminder_tools
 from mcp_tools.todo import register_todo_tools
@@ -51,6 +52,7 @@ def create_server(
     )
     register_todo_tools(mcp, db, current_identity)
     register_reminder_tools(mcp, db, current_identity)
+    register_pomodoro_tools(mcp, db, current_identity)
     if events_enabled:
         register_events(mcp, db, current_identity)
     return mcp
