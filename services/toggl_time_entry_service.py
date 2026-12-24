@@ -1,19 +1,13 @@
 import datetime
 import re
-from dataclasses import dataclass
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from classes.OpenAIFunctions import DEFAULT_OPENAI_MODEL, OpenAIFunctions
 from config.env import settings
+from schemas.ai_responses import DatetimePayload
+from schemas.toggl import ParsedTogglTimeEntry
 from services.due_datetime import DueDateService
-
-
-@dataclass(frozen=True)
-class ParsedTogglTimeEntry:
-    start: datetime.datetime
-    stop: datetime.datetime
-    duration_seconds: int
 
 
 class TogglTimeEntryService:
@@ -179,12 +173,12 @@ class TogglTimeEntryService:
         if not payload:
             return None
 
-        raw_value = payload.get("datetime")
-        if not raw_value:
+        parsed_payload = OpenAIFunctions._validate_payload(DatetimePayload, payload)
+        if parsed_payload is None or not parsed_payload.datetime:
             return None
 
         try:
-            parsed = datetime.datetime.fromisoformat(str(raw_value).strip())
+            parsed = datetime.datetime.fromisoformat(parsed_payload.datetime)
         except ValueError:
             return None
 

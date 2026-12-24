@@ -10,6 +10,7 @@ from pymongo import ReturnDocument
 from classes.OpenAIFunctions import OpenAIFunctions, DEFAULT_OPENAI_MODEL
 from classes.UserSettings import UserSettings
 from config.db import mongo_db
+from schemas.ai_responses import TimezonePayload
 from services.account_service import owner_account_id
 
 
@@ -276,11 +277,11 @@ class UserSettingsFunctions:
         if not payload:
             return None
 
-        timezone_value = payload.get("timezone")
-        if not timezone_value:
+        parsed_payload = OpenAIFunctions._validate_payload(TimezonePayload, payload)
+        if parsed_payload is None or not parsed_payload.timezone:
             return None
 
-        return UserSettingsFunctions._validate_timezone_identifier(str(timezone_value))
+        return UserSettingsFunctions._validate_timezone_identifier(parsed_payload.timezone)
 
     @staticmethod
     def _validate_timezone_identifier(raw: str) -> Optional[str]:

@@ -3,7 +3,6 @@
 import asyncio
 import datetime
 import math
-from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from embeds.PomodoroEmbeds import PomodoroEmbeds
@@ -11,58 +10,16 @@ from classes.DailyJob import DailyJob, OneTimeSchedule2, ScheduleConfig
 from classes.DailyJobManager import DailyJobManager
 from classes.PomodoroVoiceManager import PomodoroVoiceManager
 from config.db import mongo_db
+from schemas.pomodoro import (
+    PomodoroExtendResult,
+    PomodoroJobData,
+    PomodoroPauseResult,
+    PomodoroResumeResult,
+    PomodoroState,
+    PomodoroStopResult,
+)
 from services.account_service import owner_account_id
 import discord
-
-
-@dataclass
-class PomodoroStopResult:
-    ok: bool
-    message: str
-    streak: int = 0
-    focus_duration: Optional[int] = None
-    break_duration: Optional[int] = None
-
-
-@dataclass
-class PomodoroExtendResult:
-    ok: bool
-    message: str
-    end_time: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
-    mode: Optional[str] = None
-
-
-@dataclass
-class PomodoroPauseResult:
-    ok: bool
-    message: str
-    mode: Optional[str] = None
-    duration_minutes: Optional[int] = None
-    remaining_minutes: Optional[int] = None
-    remaining_seconds: Optional[int] = None
-
-
-@dataclass
-class PomodoroResumeResult:
-    ok: bool
-    message: str
-    mode: Optional[str] = None
-    end_time: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
-
-
-@dataclass
-class PomodoroState:
-    exists: bool
-    mode: str = "focus"
-    end_time: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
-    is_paused: bool = False
-    auto_cycle_enabled: bool = False
-    focus_duration: Optional[int] = None
-    break_duration: Optional[int] = None
-    streak: int = 0
 
 
 class PomodoroFunctions:
@@ -228,18 +185,15 @@ class PomodoroFunctions:
         ).replace(microsecond=0)
 
         schedule = OneTimeSchedule2(datetime=end_time.isoformat())
-        data: Dict[str, Any] = {
-            "mode": normalized_mode,
-            "duration": str(resolved_duration),
-            "total_duration_minutes": str(resolved_duration),
-            "user": str(user_id),
-            "auto_cycle": False,
-            "streak": streak,
-        }
-        if focus_duration is not None:
-            data["focus_duration"] = str(focus_duration)
-        if break_duration is not None:
-            data["break_duration"] = str(break_duration)
+        data = PomodoroJobData(
+            mode=normalized_mode,
+            duration=str(resolved_duration),
+            total_duration_minutes=str(resolved_duration),
+            user=str(user_id),
+            streak=streak,
+            focus_duration=str(focus_duration) if focus_duration is not None else None,
+            break_duration=str(break_duration) if break_duration is not None else None,
+        ).model_dump(exclude_none=True)
 
         return end_time, resolved_duration, data, schedule
 
@@ -258,7 +212,7 @@ class PomodoroFunctions:
             {
                 "$set": {
                     "data": data,
-                    "schedule": asdict(schedule),
+                    "schedule": schedule.model_dump(),
                     "last_run": None,
                 }
             },

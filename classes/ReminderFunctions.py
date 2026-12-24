@@ -10,6 +10,7 @@ from classes.DailyJob import CronSchedule, DailyJob, OneTimeSchedule2, ScheduleC
 from classes.DailyJobManager import DailyJobManager
 from classes.OpenAIFunctions import OpenAIFunctions
 from config.db import mongo_db
+from schemas.reminders import ReminderDestination, ReminderEmbed, ReminderMessageData
 from services.account_service import owner_account_id
 from services.cron_schedule import (
     CronConversionError,
@@ -436,17 +437,17 @@ class ReminderFunctions:
             return (
                 anchor_channel_id,
                 "Private",
-                {
-                    "destination_type": "private",
-                    "user_id": destination_user_id,
-                },
+                ReminderDestination(
+                    destination_type="private",
+                    user_id=destination_user_id,
+                ).model_dump(exclude_none=True),
             )
 
         if destination_channel_id is not None:
             return (
                 destination_channel_id,
                 f"<#{destination_channel_id}>",
-                {"destination_type": "channel"},
+                ReminderDestination(destination_type="channel").model_dump(exclude_none=True),
             )
 
         if default_channel_id is None:
@@ -455,7 +456,11 @@ class ReminderFunctions:
                 ephemeral=ephemeral,
             )
 
-        return default_channel_id, f"<#{default_channel_id}>", {"destination_type": "channel"}
+        return (
+            default_channel_id,
+            f"<#{default_channel_id}>",
+            ReminderDestination(destination_type="channel").model_dump(exclude_none=True),
+        )
 
     @staticmethod
     def _looks_like_recurring_schedule(value: str) -> bool:
@@ -577,9 +582,8 @@ class ReminderFunctions:
         if not payload:
             return None
 
-        kind = str(payload.get("kind") or "").strip().lower()
-        if kind == "cron":
-            cron_expression = str(payload.get("cron") or "").strip()
+        if payload.kind == "cron":
+            cron_expression = payload.cron or ""
             if not is_valid_cron_expression(cron_expression):
                 return None
             return (
@@ -587,10 +591,10 @@ class ReminderFunctions:
                 f"`{raw_schedule}` (Cron: `{cron_expression}`)",
             )
 
-        if kind != "datetime":
+        if payload.kind != "datetime":
             return None
 
-        raw_datetime = str(payload.get("datetime") or "").strip()
+        raw_datetime = payload.datetime or ""
         if not raw_datetime:
             return None
 
@@ -630,26 +634,21 @@ class ReminderFunctions:
         if not body and not (thumbnail_url or "").strip():
             message_lines.append(title)
 
-        payload: Dict[str, Any] = {
-            "message": "\n".join(message_lines).strip(),
-            "reminder_key": ReminderFunctions._reminder_key(title),
-        }
-
+        embed_payload: Optional[ReminderEmbed] = None
         if body or (thumbnail_url or "").strip():
-            embed_payload: Dict[str, Any] = {"title": title}
-            if body:
-                embed_payload["description"] = body
-            if (thumbnail_url or "").strip():
-                embed_payload["thumbnail_url"] = thumbnail_url.strip()
-            payload["embed"] = embed_payload
+            embed_payload = ReminderEmbed(
+                title=title,
+                description=body or None,
+                thumbnail_url=(thumbnail_url or "").strip() or None,
+            )
 
-        if expires_at is not None:
-            payload["expires_at"] = expires_at.isoformat()
-        if notify_ping_users_in_dm:
-            payload["notify_ping_users_in_dm"] = True
-        payload["source"] = "reminder"
-
-        return payload
+        return ReminderMessageData(
+            message="\n".join(message_lines).strip(),
+            reminder_key=ReminderFunctions._reminder_key(title),
+            embed=embed_payload,
+            expires_at=expires_at.isoformat() if expires_at is not None else None,
+            notify_ping_users_in_dm=True if notify_ping_users_in_dm else None,
+        ).model_dump(exclude_none=True)
 
     @staticmethod
     def _resolve_schedule(

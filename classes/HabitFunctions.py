@@ -5,12 +5,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import dateparser
 from bson.objectid import ObjectId
+from pydantic import ValidationError
 
 from classes.DailyJobManager import DailyJobManager
 from classes.DailyJob import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from classes.OpenAIFunctions import OpenAIFunctions
 from config.db import mongo_db
 from config.env import settings
+from schemas.errors import validation_error_message
+from schemas.habits import HabitCompletion, HabitCreate, HabitUpdate
+from schemas.tasks import HabitTaskData
 from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
 from services.time_input import normalize_dotted_time_notation, parse_clock_time
@@ -213,7 +217,7 @@ class HabitFunctions:
             guild_id=guild_id,
             channel_id=habit.get("channel_id"),
             type="habit",
-            data={"habit_id": habit_id},
+            data=HabitTaskData(habit_id=habit_id).model_dump(),
             schedule=schedule,
             account_id=habit.get("account_id") or owner_account_id(mongo_db, habit.get("user_id")),
         )
@@ -325,34 +329,29 @@ class HabitFunctions:
         timezone: Optional[str] = None,
         scope: str = "channel",
     ) -> Tuple[Dict[str, Any], Optional[datetime.time]]:
-        cleaned_name = name.strip()
-        if not cleaned_name:
-            raise ValueError("Habit name cannot be empty.")
-
         scope_value = HabitFunctions._normalize_scope(scope)
         if guild_id is None:
             scope_value = "personal"
-
-        cleaned_description = description.strip() if description else None
-        if cleaned_description == "":
-            cleaned_description = None
 
         reminder_time = HabitFunctions._parse_habit_reminder_time(
             reminder,
             timezone,
         )
 
-        document: Dict[str, Any] = {
-            "scope": scope_value,
-            "guild_id": None if scope_value == "personal" else guild_id,
-            "user_id": user_id,
-            "account_id": owner_account_id(mongo_db, user_id),
-            "channel_id": None if scope_value == "personal" else channel_id,
-            "name": cleaned_name,
-            "description": cleaned_description,
-            "created": datetime.datetime.now().isoformat(),
-            "completitions": [],
-        }
+        try:
+            habit = HabitCreate(
+                scope=scope_value,
+                guild_id=None if scope_value == "personal" else guild_id,
+                channel_id=None if scope_value == "personal" else channel_id,
+                name=name,
+                description=description,
+                user_id=user_id,
+                account_id=owner_account_id(mongo_db, user_id),
+                created=datetime.datetime.now().isoformat(),
+            )
+        except ValidationError as exc:
+            raise ValueError(validation_error_message(exc)) from None
+        document = habit.model_dump()
 
         result = mongo_db["habits"].insert_one(document)
         document["_id"] = result.inserted_id
@@ -379,30 +378,26 @@ class HabitFunctions:
         if habit is None:
             return None, None
 
-        cleaned_name = name.strip()
-        if not cleaned_name:
-            raise ValueError("Habit name cannot be empty.")
-
         scope_value = HabitFunctions._normalize_scope(scope)
         if guild_id is None:
             scope_value = "personal"
-
-        cleaned_description = description.strip() if description else None
-        if cleaned_description == "":
-            cleaned_description = None
 
         reminder_time = HabitFunctions._parse_habit_reminder_time(
             reminder,
             timezone,
         )
 
-        updated_fields: Dict[str, Any] = {
-            "scope": scope_value,
-            "guild_id": None if scope_value == "personal" else guild_id,
-            "channel_id": None if scope_value == "personal" else channel_id,
-            "name": cleaned_name,
-            "description": cleaned_description,
-        }
+        try:
+            changes = HabitUpdate(
+                scope=scope_value,
+                guild_id=None if scope_value == "personal" else guild_id,
+                channel_id=None if scope_value == "personal" else channel_id,
+                name=name,
+                description=description,
+            )
+        except ValidationError as exc:
+            raise ValueError(validation_error_message(exc)) from None
+        updated_fields = changes.model_dump()
 
         mongo_db["habits"].update_one(
             {"_id": habit["_id"]},
@@ -680,10 +675,7 @@ class HabitFunctions:
         if recorded_at > datetime.datetime.now().replace(microsecond=0):
             raise ValueError("Habit records cannot be in the future.")
 
-        entry = {
-            "timestamp": recorded_at.isoformat(),
-            "mode": mode,
-        }
+        entry = HabitCompletion(timestamp=recorded_at.isoformat(), mode=mode).model_dump()
 
         result = mongo_db["habits"].update_one(
             {"_id": habit["_id"]},

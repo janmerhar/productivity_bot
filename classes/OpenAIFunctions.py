@@ -1,16 +1,27 @@
 import datetime
 import json
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from openai import APIError, OpenAI
+from pydantic import BaseModel, ValidationError
 
 from config.env import settings
+from schemas.ai_responses import (
+    CronPayload,
+    DatetimePayload,
+    DueDatePayload,
+    ExpiresAtPayload,
+    ReminderSchedulePayload,
+    ReminderTimePayload,
+    StockCandidatesPayload,
+)
 from services.time_input import normalize_dotted_time_notation
 
 
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+PayloadModel = TypeVar("PayloadModel", bound=BaseModel)
 
 
 class OpenAIFunctions:
@@ -68,6 +79,16 @@ class OpenAIFunctions:
         return payload
 
     @staticmethod
+    def _validate_payload(
+        model: type[PayloadModel],
+        payload: Dict[str, Any],
+    ) -> Optional[PayloadModel]:
+        try:
+            return model.model_validate(payload)
+        except ValidationError:
+            return None
+
+    @staticmethod
     def parse_reminder_time(
         reminder: str,
         api_key: Optional[str] = None,
@@ -113,12 +134,12 @@ class OpenAIFunctions:
         if not payload:
             return None
 
-        time_value = payload.get("time")
-        if not time_value:
+        parsed_payload = OpenAIFunctions._validate_payload(ReminderTimePayload, payload)
+        if parsed_payload is None or not parsed_payload.time:
             return None
 
         try:
-            parsed = datetime.datetime.strptime(str(time_value).strip(), "%H:%M")
+            parsed = datetime.datetime.strptime(parsed_payload.time, "%H:%M")
         except ValueError:
             return None
 
@@ -173,12 +194,12 @@ class OpenAIFunctions:
         if not payload:
             return None
 
-        due_value = payload.get("due")
-        if not due_value:
+        parsed_payload = OpenAIFunctions._validate_payload(DueDatePayload, payload)
+        if parsed_payload is None or not parsed_payload.due:
             return None
 
         try:
-            due_dt = datetime.datetime.fromisoformat(str(due_value))
+            due_dt = datetime.datetime.fromisoformat(parsed_payload.due)
         except ValueError:
             return None
 
@@ -247,12 +268,12 @@ class OpenAIFunctions:
         if not payload:
             return None
 
-        raw_value = payload.get("datetime")
-        if not raw_value:
+        parsed_payload = OpenAIFunctions._validate_payload(DatetimePayload, payload)
+        if parsed_payload is None or not parsed_payload.datetime:
             return None
 
         try:
-            parsed_dt = datetime.datetime.fromisoformat(str(raw_value))
+            parsed_dt = datetime.datetime.fromisoformat(parsed_payload.datetime)
         except ValueError:
             return None
 
@@ -321,12 +342,12 @@ class OpenAIFunctions:
         if not payload:
             return None
 
-        expires_at_value = payload.get("expires_at")
-        if not expires_at_value:
+        parsed_payload = OpenAIFunctions._validate_payload(ExpiresAtPayload, payload)
+        if parsed_payload is None or not parsed_payload.expires_at:
             return None
 
         try:
-            expires_at = datetime.datetime.fromisoformat(str(expires_at_value))
+            expires_at = datetime.datetime.fromisoformat(parsed_payload.expires_at)
         except ValueError:
             return None
 
@@ -353,7 +374,7 @@ class OpenAIFunctions:
         api_key: Optional[str] = None,
         model: str = DEFAULT_OPENAI_MODEL,
         timezone: Optional[str] = None,
-    ) -> Optional[Dict[str, Optional[str]]]:
+    ) -> Optional[ReminderSchedulePayload]:
         cleaned = normalize_dotted_time_notation(text).strip()
         if not cleaned:
             return None
@@ -404,18 +425,22 @@ class OpenAIFunctions:
         if not payload:
             return None
 
-        kind_value = str(payload.get("kind") or "").strip().lower()
-        cron_value = str(payload.get("cron") or "").strip() or None
-        datetime_value = str(payload.get("datetime") or "").strip() or None
+        parsed_payload = OpenAIFunctions._validate_payload(ReminderSchedulePayload, payload)
+        if parsed_payload is None:
+            return None
 
-        if kind_value == "cron" and cron_value:
-            return {"kind": "cron", "cron": cron_value, "datetime": None}
+        if parsed_payload.kind == "cron" and parsed_payload.cron:
+            return ReminderSchedulePayload(
+                kind="cron",
+                cron=parsed_payload.cron,
+                datetime=None,
+            )
 
-        if kind_value != "datetime" or not datetime_value:
+        if parsed_payload.kind != "datetime" or not parsed_payload.datetime:
             return None
 
         try:
-            parsed_dt = datetime.datetime.fromisoformat(datetime_value)
+            parsed_dt = datetime.datetime.fromisoformat(parsed_payload.datetime)
         except ValueError:
             return None
 
@@ -434,11 +459,11 @@ class OpenAIFunctions:
         if parsed_dt.tzinfo is not None:
             parsed_dt = parsed_dt.astimezone().replace(tzinfo=None)
 
-        return {
-            "kind": "datetime",
-            "cron": None,
-            "datetime": parsed_dt.isoformat(timespec="minutes"),
-        }
+        return ReminderSchedulePayload(
+            kind="datetime",
+            cron=None,
+            datetime=parsed_dt.isoformat(timespec="minutes"),
+        )
 
     @staticmethod
     def parse_cron_expression(
@@ -489,11 +514,11 @@ class OpenAIFunctions:
         message = response.choices[0].message.content or ""
         payload = json.loads(message)
 
-        cron_value = payload.get("cron")
-        if not cron_value:
+        parsed_payload = OpenAIFunctions._validate_payload(CronPayload, payload)
+        if parsed_payload is None or not parsed_payload.cron:
             return None
 
-        return str(cron_value).strip()
+        return parsed_payload.cron
 
     @staticmethod
     def rank_stock_candidates(
@@ -546,13 +571,12 @@ class OpenAIFunctions:
         if not payload:
             return []
 
-        raw_symbols = payload.get("symbols")
-        if not isinstance(raw_symbols, list):
+        parsed_payload = OpenAIFunctions._validate_payload(StockCandidatesPayload, payload)
+        if parsed_payload is None or parsed_payload.symbols is None:
             return []
 
         ranked: list[str] = []
-        for value in raw_symbols:
-            symbol = str(value or "").strip().upper()
+        for symbol in parsed_payload.symbols:
             if symbol in seen_symbols and symbol not in ranked:
                 ranked.append(symbol)
 
