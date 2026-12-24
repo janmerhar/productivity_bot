@@ -15,6 +15,7 @@ from config.mcp_env import RemoteMcpSettings, WebhookSettings
 from config.mongo_env import DEFAULT_MONGO_DB
 from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
 from mcp_tools.events import register_events
+from mcp_tools.habits import register_habit_tools
 from mcp_tools.pomodoro import register_pomodoro_tools
 from mcp_tools.reminders import run_worker
 from mcp_tools.settings import register_settings_tools
@@ -25,15 +26,16 @@ from services.todo_service import ensure_mcp_indexes
 
 SERVER_VERSION = "0.1.0"
 SERVER_DESCRIPTION = (
-    "Private task management for personal todo lists, reminders, Pomodoro timers, and settings."
+    "Private task management for personal todo lists, reminders, habits, Pomodoro timers, and settings."
 )
 SERVER_INSTRUCTIONS = (
-    "Use these tools only for the signed-in user's private tasks, lists, reminders, timers, and settings. "
+    "Use these tools only for the signed-in user's private tasks, lists, reminders, habits, timers, and settings. "
     "Dates and times are returned in UTC unless an input takes a timezone or cron expression. "
     "Generate a fresh request_id for each intended creation and reuse it only for identical retries. "
     "Use get_settings and set_timezone to read or update the signed-in user's saved IANA timezone. "
     "For linked Discord accounts, todo reminders and personal reminders use the shared Discord scheduler and DMs; "
-    "otherwise they require event monitoring. "
+    "otherwise they require event monitoring. Personal habits are shared for linked Discord accounts, "
+    "and daily habit reminders use Discord DMs. "
     "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
     "confirmation; pass the current revision and confirm=true only after the user agrees. "
     "If a tool reports that monitoring is required, subscribe to the relevant event in the current "
@@ -46,6 +48,7 @@ def register_tools(
 ) -> None:
     register_todo_tools(mcp, db, current_identity, discord_db=discord_db)
     register_reminder_tools(mcp, db, current_identity, discord_db=discord_db)
+    register_habit_tools(mcp, db, current_identity, discord_db=discord_db)
     register_pomodoro_tools(mcp, db, current_identity, discord_db=discord_db)
     register_settings_tools(mcp, db, current_identity, discord_db=discord_db)
 
