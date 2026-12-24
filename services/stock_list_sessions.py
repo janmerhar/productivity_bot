@@ -3,6 +3,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from config.db import mongo_db
+from schemas.sessions import StockListState
 
 _COLLECTION = mongo_db["stock_list_sessions"]
 _SESSION_TTL = datetime.timedelta(days=7)
@@ -33,16 +34,7 @@ def _expiry() -> datetime.datetime:
 
 
 def _state_document(state: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "user_id": int(state.get("user_id") or 0),
-        "guild_id": state.get("guild_id"),
-        "channel_id": state.get("channel_id"),
-        "kind": str(state.get("kind") or "all").strip(),
-        "response_ephemeral": bool(state.get("response_ephemeral", True)),
-        "page": max(1, int(state.get("page") or 1)),
-        "selected_entry_type": str(state.get("selected_entry_type") or "").strip(),
-        "selected_entry_id": str(state.get("selected_entry_id") or "").strip(),
-    }
+    return StockListState.model_validate(state).model_dump()
 
 
 def create_session(state: Dict[str, Any]) -> str:

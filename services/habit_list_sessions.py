@@ -3,6 +3,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from config.db import mongo_db
+from schemas.sessions import HabitListState
 
 _COLLECTION = mongo_db["habit_list_sessions"]
 _SESSION_TTL = datetime.timedelta(days=7)
@@ -33,17 +34,7 @@ def _expiry() -> datetime.datetime:
 
 
 def _state_document(state: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "scope_label": str(state.get("scope_label") or "").strip(),
-        "scope_value": str(state.get("scope_value") or "channel").strip(),
-        "mode": str(state.get("mode") or "all").strip(),
-        "sort": str(state.get("sort") or "ascending").strip(),
-        "guild_id": state.get("guild_id"),
-        "channel_id": state.get("channel_id"),
-        "user_id": state.get("user_id"),
-        "page": max(1, int(state.get("page") or 1)),
-        "response_ephemeral": bool(state.get("response_ephemeral", False)),
-    }
+    return HabitListState.model_validate(state).model_dump()
 
 
 def create_session(state: Dict[str, Any]) -> str:
