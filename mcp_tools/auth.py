@@ -8,6 +8,11 @@ from fastmcp.server.dependencies import get_access_token
 from config.mcp_env import RemoteMcpSettings
 
 
+_DISCORD_ID = re.compile(r"[1-9][0-9]{0,18}")
+_DISCORD_SUBJECT_PREFIX = "oauth2|discord|"
+_MAX_BSON_INT64 = 2**63 - 1
+
+
 @dataclass(frozen=True)
 class Identity:
     issuer: str
@@ -33,6 +38,19 @@ class TodoAuthProvider(Auth0MCPProvider):
         return self.scopes_supported if required_scopes is None else required_scopes
 
 
+def _discord_id(value: object) -> int | None:
+    if isinstance(value, str) and _DISCORD_ID.fullmatch(value):
+        number = int(value)
+        if number <= _MAX_BSON_INT64:
+            return number
+    return None
+
+
+def _scopes(claims: dict) -> set[str]:
+    scope = claims.get("scope")
+    return set(scope.split()) if isinstance(scope, str) else set()
+
+
 def auth0_identity(*, discord_claim: str | None = None, discord_client_id: str | None = None) -> Identity:
     token = get_access_token()
     if token is None or token.expires_at is None:
@@ -49,16 +67,12 @@ def auth0_identity(*, discord_claim: str | None = None, discord_client_id: str |
         raise ToolError("A personal account is required.")
 
     # Auth0 permissions can exceed the scopes delegated to this client.
-    scope = token.claims.get("scope")
-    scopes = scope.split() if isinstance(scope, str) else []
+    scopes = _scopes(token.claims)
     if "read:todos" not in scopes:
         raise ToolError("Task read access required.")
     discord_id = None
-    match = re.fullmatch(r"oauth2\|discord\|([1-9][0-9]{0,18})", subject)
-    if match and int(match[1]) <= 2**63 - 1:
-        discord_id = int(match[1])
+    if subject.startswith(_DISCORD_SUBJECT_PREFIX):
+        discord_id = _discord_id(subject.removeprefix(_DISCORD_SUBJECT_PREFIX))
     elif discord_claim and discord_client_id and token.claims.get("azp") == discord_client_id:
-        value = token.claims.get(discord_claim)
-        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) <= 2**63 - 1:
-            discord_id = int(value)
+        discord_id = _discord_id(token.claims.get(discord_claim))
     return Identity(issuer, subject, "write:todos" in scopes, discord_id)

@@ -12,24 +12,21 @@ class TodoValidationError(ValueError):
     """Task validation failures safe to display to the caller."""
 
 
+def ensure_shared_indexes(db: Database) -> None:
+    db.todo_lists.create_index([("scope", 1), ("user_id", 1), ("name_key", 1)], unique=True,
+        partialFilterExpression={"scope": "personal"}, name="todo_lists_personal_name_unique")
+    db.todos.create_index([("list_id", 1), ("request_id", 1)], unique=True,
+        partialFilterExpression={"request_id": {"$exists": True}})
+
+
 def ensure_mcp_indexes(db: Database) -> None:
-    db.todo_lists.create_index(
-        [("scope", 1), ("user_id", 1), ("name_key", 1)],
-        unique=True,
-        partialFilterExpression={"scope": "personal"},
-        name="todo_lists_personal_name_unique",
-    )
+    ensure_shared_indexes(db)
     db.todo_lists.create_index(
         [("user_id", 1), ("scope", 1), ("list_type", 1)],
         unique=True,
         partialFilterExpression={"scope": "personal", "list_type": "default"},
     )
     db.todos.create_index([("list_id", 1), ("created_at", -1), ("_id", -1)])
-    db.todos.create_index(
-        [("list_id", 1), ("request_id", 1)],
-        unique=True,
-        partialFilterExpression={"request_id": {"$exists": True}},
-    )
 
 
 def account_id(db: Database, issuer: str, subject: str, *, create: bool) -> ObjectId | None:
@@ -319,13 +316,6 @@ def delete_personal(db: Database, user_id: ObjectId, todo_id: str, revision: int
         raise TodoValidationError("Task changed. Refresh and confirm deletion again.")
     result = guarded_item_delete(db, _unchanged_item(item, parent))
     return result.deleted_count == 1
-
-
-def ensure_shared_indexes(db: Database) -> None:
-    db.todo_lists.create_index([("scope", 1), ("user_id", 1), ("name_key", 1)], unique=True,
-        partialFilterExpression={"scope": "personal"}, name="todo_lists_personal_name_unique")
-    db.todos.create_index([("list_id", 1), ("request_id", 1)], unique=True,
-        partialFilterExpression={"request_id": {"$exists": True}})
 
 
 @contextmanager
