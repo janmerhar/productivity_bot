@@ -14,6 +14,7 @@ from config.db import mongo_db
 from config.env import settings
 from schemas.errors import validation_error_message
 from schemas.habits import HabitCompletion, HabitCreate, HabitUpdate
+from schemas.tasks import HabitTaskData
 from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
 from services.time_input import normalize_dotted_time_notation, parse_clock_time
@@ -216,7 +217,7 @@ class HabitFunctions:
             guild_id=guild_id,
             channel_id=habit.get("channel_id"),
             type="habit",
-            data={"habit_id": habit_id},
+            data=HabitTaskData(habit_id=habit_id).model_dump(),
             schedule=schedule,
             account_id=habit.get("account_id") or owner_account_id(mongo_db, habit.get("user_id")),
         )
