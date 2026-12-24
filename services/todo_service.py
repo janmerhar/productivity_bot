@@ -1,5 +1,6 @@
-from datetime import UTC, datetime
+import re
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from bson import ObjectId
@@ -116,6 +117,7 @@ def list_personal(
     *,
     sort: str = "ascending",
     status: str = "all",
+    query: str | None = None,
     limit: int | None = None,
     offset: int = 0,
 ) -> list[tuple[dict, dict]]:
@@ -124,7 +126,9 @@ def list_personal(
         {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
     )
     parents = {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
-    return list_items(db, parents, sort=sort, status=status, limit=limit, offset=offset)
+    return list_items(
+        db, parents, sort=sort, status=status, query=query, limit=limit, offset=offset,
+    )
 
 
 def list_items(
@@ -133,6 +137,7 @@ def list_items(
     *,
     sort: str,
     status: str,
+    query: str | None = None,
     limit: int | None,
     offset: int,
 ) -> list[tuple[dict, dict]]:
@@ -140,19 +145,41 @@ def list_items(
         return []
 
     # MongoDB's $in also matches arrays containing an owned ID.
-    query = {"list_id": {"$in": list(parents), "$not": {"$type": "array"}}}
-    if status == "open":
-        query["status"] = {"$ne": "done"}  # Includes legacy items without a status.
+    filters: list[dict] = [{"list_id": {"$in": list(parents), "$not": {"$type": "array"}}}]
+    if status in ("open", "active"):
+        filters.append({"status": {"$ne": "done"}})  # Includes legacy items without a status.
+    elif status == "todo":
+        filters.append({"$or": [
+            {"status": "todo"},
+            {"status": {"$exists": False}},
+            {"status": None},
+            {"status": ""},
+        ]})
+    elif status == "in_progress":
+        filters.append({"status": "in_progress"})
     elif status == "done":
-        query["status"] = "done"
+        filters.append({"status": "done"})
     elif status != "all":
         raise ValueError("Invalid Todo status filter.")
 
+    search_text = (query or "").strip()
+    if search_text:
+        pattern = {"$regex": re.escape(search_text), "$options": "i"}
+        matching_lists = [
+            list_id for list_id, parent in parents.items()
+            if search_text.lower() in str(parent.get("name") or "").lower()
+        ]
+        search_filters = [{"title": pattern}, {"body": pattern}]
+        if matching_lists:
+            search_filters.append({"list_id": {"$in": matching_lists}})
+        filters.append({"$or": search_filters})
+
+    item_query = filters[0] if len(filters) == 1 else {"$and": filters}
     direction = 1 if sort == "ascending" else -1
     ordering = [("created_at", direction)]
     if limit is not None:
         ordering.append(("_id", direction))  # Break ties between pages.
-    cursor = db.todos.find(query).sort(ordering)
+    cursor = db.todos.find(item_query).sort(ordering)
     if offset:
         cursor = cursor.skip(offset)
     if limit is not None:
@@ -244,18 +271,26 @@ def create_in_list(
     *,
     remind_at: datetime | None = None,
     reminder: dict | None = None,
+    status: str = "todo",
+    assignee_id: int | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
+    if status not in {"todo", "in_progress", "done"}:
+        raise TodoValidationError("Invalid Todo status.")
     account_id = parent.get("account_id") or owner_account_id(db, parent.get("user_id"))
+    now = datetime.now(UTC)
     new_todo = TodoCreate(
         list_id=parent["_id"],
         request_id=request_id,
         title=title,
         body=body,
+        status=status,
+        assignee_id=assignee_id,
         due_at=due_at,
         remind_at=remind_at,
-        created_at=datetime.now(UTC),
-        updated_at=datetime.now(UTC),
+        completed_at=now if status == "done" else None,
+        created_at=now,
+        updated_at=now,
         title_key=title.lower(),
         created_by_user_id=parent["user_id"],
         account_id=account_id,
@@ -266,17 +301,24 @@ def create_in_list(
         "request_id": {"$eq": request_id, "$not": {"$type": "array"}},
         "title": new_todo.title,
         "body": new_todo.body,
+        "status": new_todo.status,
+        "assignee_id": new_todo.assignee_id,
         "due_at": new_todo.due_at,
         "remind_at": new_todo.remind_at,
     }
     # Equality filters above become part of the upserted document; everything else is $setOnInsert.
     initial = new_todo.model_dump(
-        exclude={"list_id", "request_id", "title", "body", "due_at", "remind_at", "account_id", "reminder"}
+        exclude={
+            "list_id", "request_id", "title", "body", "status", "assignee_id",
+            "due_at", "remind_at", "account_id", "reminder",
+        }
     )
     if account_id is not None:
         initial["account_id"] = account_id
     if reminder is not None:
         request["reminder.remind_before_minutes"] = reminder["remind_before_minutes"]
+        if "reminder_delivery" in reminder:
+            request["reminder.reminder_delivery"] = reminder["reminder_delivery"]
         initial["reminder"] = reminder
     with guarded_lists(db, parent["_id"]):
         try:
@@ -294,6 +336,38 @@ def create_in_list(
                     "This request_id is already used for a different task."
                 ) from None
     return item, parent
+
+
+def duplicate_personal(
+    db: Database,
+    user_id: int | ObjectId,
+    todo_id: str,
+    request_id: str,
+) -> tuple[dict, dict] | None:
+    row = get_personal(db, user_id, todo_id)
+    if row is None:
+        return None
+    item, parent = row
+    status = item.get("status") if item.get("status") in {"todo", "in_progress", "done"} else "todo"
+    duplicate, parent = create_in_list(
+        db,
+        parent,
+        request_id,
+        item["title"],
+        item.get("body"),
+        item.get("due_at"),
+        status=status,
+        assignee_id=item.get("assignee_id"),
+    )
+    if parent.get("list_type") == "custom":
+        result = db.todo_lists.update_one(
+            {"_id": parent["_id"], "user_id": user_id, "scope": "personal"},
+            {"$inc": {"task_generation": 1}},
+        )
+        if not result.matched_count:
+            db.todos.delete_one(_unchanged_item(duplicate, parent))
+            raise TodoValidationError("List no longer exists.")
+    return duplicate, parent
 
 
 def _unchanged_item(item: dict, parent: dict) -> dict:
