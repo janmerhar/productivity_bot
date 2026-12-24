@@ -89,6 +89,7 @@ class DailyJob:
         data: Dict[str, Any],
         schedule: Optional[Union[ScheduleConfig, Mapping[str, Any]]],
         last_run: Optional[datetime.date] = None,
+        account_id: Optional[ObjectId] = None,
     ) -> None:
         self.id = id
         self.guild_id = guild_id
@@ -97,6 +98,7 @@ class DailyJob:
         self.data = data
         self.schedule = schedule
         self.last_run = last_run
+        self.account_id = account_id
 
     def insert(
         guild_id: Optional[int],
@@ -104,6 +106,7 @@ class DailyJob:
         type: str,
         data: dict,
         schedule: dict = None,
+        account_id: Optional[ObjectId] = None,
     ) -> "DailyJob":
         document = {
             "guild_id": guild_id,
@@ -112,6 +115,7 @@ class DailyJob:
             "data": data,
             "schedule": asdict(schedule),
             "last_run": None,
+            "account_id": account_id,
         }
 
         collection = mongo_db["tasks"]
@@ -125,6 +129,7 @@ class DailyJob:
             data=data,
             schedule=schedule,
             last_run=None,
+            account_id=account_id,
         )
 
     @staticmethod
@@ -151,6 +156,7 @@ class DailyJob:
             data=doc["data"],
             schedule=doc["schedule"],
             last_run=doc["last_run"],
+            account_id=doc.get("account_id"),
         )
 
     @staticmethod
@@ -364,6 +370,7 @@ class DailyJob:
                     data=doc["data"],
                     schedule=doc["schedule"],
                     last_run=doc["last_run"],
+                    account_id=doc.get("account_id"),
                 )
             )
 
@@ -386,6 +393,7 @@ class DailyJob:
                     data=doc["data"],
                     schedule=doc["schedule"],
                     last_run=doc["last_run"],
+                    account_id=doc.get("account_id"),
                 )
             )
 

@@ -2,6 +2,7 @@ import datetime
 from typing import Any, Dict, Optional
 
 from config.db import mongo_db
+from services.account_service import owner_account_id
 
 
 class FeatureRequestFunctions:
@@ -29,6 +30,7 @@ class FeatureRequestFunctions:
         document: Dict[str, Any] = {
             "guild_id": guild_id,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "channel_id": channel_id,
             "request": cleaned_request,
             "link": cleaned_link,

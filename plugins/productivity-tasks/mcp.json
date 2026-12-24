@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "tasks": {
+      "type": "streamable-http",
+      "url": "https://tasks.example.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://login.example.com/authorize",
+            "tokenUrl": "https://login.example.com/oauth/token",
+            "client": {"mode": "cimd"},
+            "baseScopes": ["read:todos", "write:todos"]
+          }
+        }
+      }
+    }
+  }
+}

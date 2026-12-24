@@ -4,6 +4,7 @@ token.json
 __pycache__/
 .env*
 !.env.example
+!.env.mcp.example
 !tests/e2e/.env.example
 .token-oauth
 

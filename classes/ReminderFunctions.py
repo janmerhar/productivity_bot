@@ -10,6 +10,7 @@ from classes.DailyJob import CronSchedule, DailyJob, OneTimeSchedule2, ScheduleC
 from classes.DailyJobManager import DailyJobManager
 from classes.OpenAIFunctions import OpenAIFunctions
 from config.db import mongo_db
+from services.account_service import owner_account_id
 from services.cron_schedule import (
     CronConversionError,
     is_valid_cron_expression,
@@ -908,6 +909,7 @@ class ReminderFunctions:
                 data=dict(doc.get("data") or {}),
                 schedule=doc.get("schedule"),
                 last_run=doc.get("last_run"),
+                account_id=doc.get("account_id"),
             )
             if guild_id is not None and ReminderFunctions.is_private_destination(job):
                 if ReminderFunctions.destination_user_id(job) != user_id:
@@ -1240,6 +1242,7 @@ class ReminderFunctions:
                 "message",
                 job_data,
                 schedule_config,
+                account_id=owner_account_id(mongo_db, destination_user_id),
             )
         except Exception as exc:
             raise UserVisibleError(
@@ -1286,4 +1289,5 @@ class ReminderFunctions:
             job.type,
             copy.deepcopy(job.data or {}),
             ReminderFunctions._copy_schedule_config(job.schedule),
+            account_id=job.account_id,
         )

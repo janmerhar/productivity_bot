@@ -8,7 +8,9 @@ from pymongo import ReturnDocument
 
 from classes.DailyJob import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from config.db import mongo_db
+from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
+from services.todo_service import guarded_item_update, guarded_item_delete, guarded_insert, guarded_lists, default_personal_list
 
 
 def _ensure_todo_indexes() -> None:
@@ -68,6 +70,16 @@ class TodoFunctions:
         return normalized
 
     @staticmethod
+    def _account_id_for_item(todo: Dict[str, Any]):
+        existing = todo.get("account_id")
+        if isinstance(existing, ObjectId):
+            return existing
+        return owner_account_id(
+            mongo_db,
+            todo.get("created_by_user_id") or todo.get("user_id"),
+        )
+
+    @staticmethod
     def _normalize_scope(scope: str) -> str:
         return scope if scope in ("channel", "personal") else "channel"
 
@@ -87,6 +99,8 @@ class TodoFunctions:
         if not todo_list:
             return TodoFunctions._CUSTOM_LIST_TYPE
 
+        if todo_list.get("scope") == "personal" and not todo_list.get("list_type") and (todo_list.get("name_key") == "personal" or todo_list.get("name") == "Personal"):
+            return TodoFunctions._DEFAULT_LIST_TYPE
         explicit = str(todo_list.get("list_type") or "").strip().lower()
         if explicit in {
             TodoFunctions._DEFAULT_LIST_TYPE,
@@ -603,6 +617,7 @@ class TodoFunctions:
             "guild_id": guild_id,
             "channel_id": channel_id,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
             "created_at": TodoFunctions._utc_now(),
         }
@@ -665,6 +680,7 @@ class TodoFunctions:
             "guild_id": guild_id,
             "channel_id": None,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
             "created_at": TodoFunctions._utc_now(),
         }
@@ -696,44 +712,7 @@ class TodoFunctions:
                     channel_name=channel_name,
                 )
 
-        # Personal implicit list is one list per user.
-        query: Dict[str, Any] = {
-            "scope": "personal",
-            "user_id": user_id,
-            "channel_id": None,
-            "guild_id": None,
-            "name_key": "personal",
-        }
-        existing = mongo_db["todo_lists"].find_one(query)
-        if existing:
-            updates: Dict[str, Any] = {}
-            if existing.get("name") != "Personal":
-                updates["name"] = "Personal"
-            if existing.get("name_key") != "personal":
-                updates["name_key"] = "personal"
-            if existing.get("list_type") != TodoFunctions._DEFAULT_LIST_TYPE:
-                updates["list_type"] = TodoFunctions._DEFAULT_LIST_TYPE
-            if updates:
-                mongo_db["todo_lists"].update_one(
-                    {"_id": existing["_id"]},
-                    {"$set": updates},
-                )
-                existing.update(updates)
-            return existing
-
-        document: Dict[str, Any] = {
-            "name": "Personal",
-            "name_key": "personal",
-            "scope": "personal",
-            "guild_id": None,
-            "channel_id": None,
-            "user_id": user_id,
-            "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
-            "created_at": TodoFunctions._utc_now(),
-        }
-        result = mongo_db["todo_lists"].insert_one(document)
-        document["_id"] = result.inserted_id
-        return document
+        return default_personal_list(mongo_db, user_id)
 
     @staticmethod
     def parse_assignee_token(
@@ -813,6 +792,7 @@ class TodoFunctions:
             type="todo",
             data=data,
             schedule=schedule,
+            account_id=TodoFunctions._account_id_for_item(todo),
         )
 
     @staticmethod
@@ -922,6 +902,7 @@ class TodoFunctions:
                 "guild_id": guild_id,
                 "channel_id": channel_id,
                 "data": data,
+                "account_id": TodoFunctions._account_id_for_item(enriched_item),
                 "schedule": {
                     "datetime": schedule.datetime,
                     "mode": schedule.mode,
@@ -940,6 +921,7 @@ class TodoFunctions:
             type="todo",
             data=data,
             schedule=schedule,
+            account_id=TodoFunctions._account_id_for_item(enriched_item),
         )
         return "created"
 
@@ -991,7 +973,15 @@ class TodoFunctions:
 
         document = copy.deepcopy(original)
         document.pop("_id", None)
-        result = mongo_db["todos"].insert_one(document)
+        for field in ("request_id", "reminder", "remind_at"):
+            document.pop(field, None)
+        if todo_list:
+            result = guarded_insert(mongo_db, todo_list, document)
+        else:
+            account_id = TodoFunctions._account_id_for_item(document)
+            if account_id is not None:
+                document["account_id"] = account_id
+            result = mongo_db["todos"].insert_one(document)
         document["_id"] = result.inserted_id
 
         manager = DailyJobManager()
@@ -1015,6 +1005,7 @@ class TodoFunctions:
                 type=job.type,
                 data=copied_data,
                 schedule=copied_schedule,
+                account_id=TodoFunctions._account_id_for_item(document),
             )
 
         return TodoFunctions._item_with_list_context(document, todo_list)
@@ -1170,7 +1161,7 @@ class TodoFunctions:
                 return False
 
         now_dt = TodoFunctions._utc_now()
-        result = mongo_db["todos"].update_one(
+        result = guarded_item_update(mongo_db,
             {"_id": object_id},
             {
                 "$set": {
@@ -1179,8 +1170,9 @@ class TodoFunctions:
                     "updated_at": now_dt,
                 }
             },
+            bot_write=True,
         )
-        return result.modified_count > 0
+        return result is not None
 
     @staticmethod
     def create_todo_list(
@@ -1217,6 +1209,7 @@ class TodoFunctions:
             "guild_id": stored_guild_id,
             "channel_id": stored_channel_id,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "list_type": TodoFunctions._CUSTOM_LIST_TYPE,
             "created_at": TodoFunctions._utc_now(),
         }
@@ -1333,36 +1326,37 @@ class TodoFunctions:
         if object_id is None:
             return None
 
-        current = mongo_db["todo_lists"].find_one({"_id": object_id})
-        if not current:
-            return None
-        if TodoFunctions.list_type(current) != TodoFunctions._CUSTOM_LIST_TYPE:
-            raise ValueError("Only custom lists can be renamed.")
+        with guarded_lists(mongo_db, object_id):
+            current = mongo_db["todo_lists"].find_one({"_id": object_id})
+            if not current:
+                return None
+            if TodoFunctions.list_type(current) != TodoFunctions._CUSTOM_LIST_TYPE:
+                raise ValueError("Only custom lists can be renamed.")
 
-        cleaned_name = TodoFunctions._clean_list_name(new_name)
-        duplicate_query = TodoFunctions._build_list_query(
-            current.get("guild_id"),
-            int(current.get("user_id") or 0),
-            current.get("channel_id"),
-            cleaned_name,
-            str(current.get("scope") or "channel"),
-        )
-        duplicate = mongo_db["todo_lists"].find_one(duplicate_query)
-        if duplicate and duplicate.get("_id") != object_id:
-            raise ValueError("A list with that name already exists in this scope.")
+            cleaned_name = TodoFunctions._clean_list_name(new_name)
+            duplicate_query = TodoFunctions._build_list_query(
+                current.get("guild_id"),
+                int(current.get("user_id") or 0),
+                current.get("channel_id"),
+                cleaned_name,
+                str(current.get("scope") or "channel"),
+            )
+            duplicate = mongo_db["todo_lists"].find_one(duplicate_query)
+            if duplicate and duplicate.get("_id") != object_id:
+                raise ValueError("A list with that name already exists in this scope.")
 
-        updated = mongo_db["todo_lists"].find_one_and_update(
-            {"_id": object_id},
-            {
-                "$set": {
-                    "name": cleaned_name,
-                    "name_key": cleaned_name.lower(),
-                    "list_type": TodoFunctions._CUSTOM_LIST_TYPE,
-                }
-            },
-            return_document=ReturnDocument.AFTER,
-        )
-        return updated
+            updated = mongo_db["todo_lists"].find_one_and_update(
+                {"_id": object_id},
+                {
+                    "$set": {
+                        "name": cleaned_name,
+                        "name_key": cleaned_name.lower(),
+                        "list_type": TodoFunctions._CUSTOM_LIST_TYPE,
+                    }
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            return updated
 
     @staticmethod
     def list_candidate_lists_for_item_scope(
@@ -1489,7 +1483,7 @@ class TodoFunctions:
         if object_id is None or target_list_id is None:
             return None
 
-        current_item = mongo_db["todos"].find_one({"_id": object_id}, {"list_id": 1})
+        current_item = mongo_db["todos"].find_one({"_id": object_id}, {"list_id": 1, "revision": 1})
         if not current_item:
             return None
 
@@ -1498,8 +1492,8 @@ class TodoFunctions:
             existing_item = mongo_db["todos"].find_one({"_id": object_id})
             return TodoFunctions._item_with_list_context(existing_item, target_list)
 
-        updated = mongo_db["todos"].find_one_and_update(
-            {"_id": object_id},
+        updated = guarded_item_update(mongo_db,
+            {"_id": object_id, "list_id": current_item.get("list_id"), "revision": current_item.get("revision")},
             {
                 "$set": {
                     "list_id": target_list_id,
@@ -1507,6 +1501,7 @@ class TodoFunctions:
                 }
             },
             return_document=ReturnDocument.AFTER,
+            bot_write=True,
         )
         return TodoFunctions._item_with_list_context(updated, target_list)
 
@@ -1516,17 +1511,19 @@ class TodoFunctions:
         if object_id is None:
             return False, 0
 
-        list_delete = mongo_db["todo_lists"].delete_one({"_id": object_id})
-        item_delete = mongo_db["todos"].delete_many({"list_id": object_id})
-        return list_delete.deleted_count > 0, item_delete.deleted_count
+        with guarded_lists(mongo_db, object_id):
+            list_delete = mongo_db["todo_lists"].delete_one({"_id": object_id})
+            item_delete = mongo_db["todos"].delete_many({"list_id": object_id})
+            return list_delete.deleted_count > 0, item_delete.deleted_count
 
     @staticmethod
     def clear_todo_list_items(list_id: Any) -> int:
         object_id = TodoFunctions._coerce_object_id(list_id)
         if object_id is None:
             return 0
-        deleted = mongo_db["todos"].delete_many({"list_id": object_id})
-        return deleted.deleted_count
+        with guarded_lists(mongo_db, object_id):
+            deleted = mongo_db["todos"].delete_many({"list_id": object_id})
+            return deleted.deleted_count
 
     @staticmethod
     def clear_items_on_guild(guild_id: Optional[int]) -> int:
@@ -1635,7 +1632,7 @@ class TodoFunctions:
             "created_at": now_dt,
             "updated_at": now_dt,
         }
-        result = mongo_db["todos"].insert_one(document)
+        result = guarded_insert(mongo_db, todo_list, document)
         document["_id"] = result.inserted_id
         return TodoFunctions._item_with_list_context(document, todo_list), due_dt
 
@@ -1849,7 +1846,7 @@ class TodoFunctions:
 
         title, body = TodoFunctions._split_item_text(text)
 
-        updated = mongo_db["todos"].find_one_and_update(
+        updated = guarded_item_update(mongo_db,
             {"_id": object_id},
             {
                 "$set": {
@@ -1860,6 +1857,7 @@ class TodoFunctions:
                 }
             },
             return_document=ReturnDocument.AFTER,
+            bot_write=True,
         )
         return TodoFunctions._item_with_list_context(
             updated,
@@ -1890,7 +1888,7 @@ class TodoFunctions:
         )
         now_dt = TodoFunctions._utc_now()
 
-        updated = mongo_db["todos"].find_one_and_update(
+        updated = guarded_item_update(mongo_db,
             {"_id": object_id},
             {
                 "$set": {
@@ -1904,6 +1902,7 @@ class TodoFunctions:
                 }
             },
             return_document=ReturnDocument.AFTER,
+            bot_write=True,
         )
         return TodoFunctions._item_with_list_context(
             updated,
@@ -1921,7 +1920,7 @@ class TodoFunctions:
 
         normalized = TodoFunctions._normalize_item_status(status)
         now_dt = TodoFunctions._utc_now()
-        updated = mongo_db["todos"].find_one_and_update(
+        updated = guarded_item_update(mongo_db,
             {"_id": object_id},
             {
                 "$set": {
@@ -1931,6 +1930,7 @@ class TodoFunctions:
                 }
             },
             return_document=ReturnDocument.AFTER,
+            bot_write=True,
         )
         return TodoFunctions._item_with_list_context(
             updated,
@@ -1944,7 +1944,7 @@ class TodoFunctions:
         object_id = TodoFunctions._coerce_object_id(item_id)
         if object_id is None:
             return False
-        deleted = mongo_db["todos"].delete_one({"_id": object_id})
+        deleted = guarded_item_delete(mongo_db, {"_id": object_id})
         return deleted.deleted_count > 0
 
     @staticmethod
@@ -1956,7 +1956,7 @@ class TodoFunctions:
         if object_id is None:
             return False
 
-        updated = mongo_db["todos"].update_one(
+        updated = guarded_item_update(mongo_db,
             {"_id": object_id},
             {
                 "$set": {
@@ -1964,8 +1964,9 @@ class TodoFunctions:
                     "updated_at": TodoFunctions._utc_now(),
                 }
             },
+            bot_write=True,
         )
-        return updated.modified_count > 0
+        return updated is not None
 
     @staticmethod
     def remove_assignee(
@@ -1976,7 +1977,7 @@ class TodoFunctions:
         if object_id is None:
             return False
 
-        updated = mongo_db["todos"].update_one(
+        updated = guarded_item_update(mongo_db,
             {"_id": object_id, "assignee_id": user_id},
             {
                 "$set": {
@@ -1984,8 +1985,9 @@ class TodoFunctions:
                     "updated_at": TodoFunctions._utc_now(),
                 }
             },
+            bot_write=True,
         )
-        return updated.modified_count > 0
+        return updated is not None
 
     @staticmethod
     def set_item_assignee(
@@ -1996,7 +1998,7 @@ class TodoFunctions:
         if object_id is None:
             return None
 
-        updated = mongo_db["todos"].find_one_and_update(
+        updated = guarded_item_update(mongo_db,
             {"_id": object_id},
             {
                 "$set": {
@@ -2005,6 +2007,7 @@ class TodoFunctions:
                 }
             },
             return_document=ReturnDocument.AFTER,
+            bot_write=True,
         )
         return TodoFunctions._item_with_list_context(
             updated,

@@ -10,6 +10,7 @@ from discord.ext import commands, tasks
 
 from classes.DailyJob import CronSchedule, DailyJob
 from classes.DailyJobManager import DailyJobManager
+from config.db import mongo_db
 from config.env import settings
 from classes.PomodoroFunctions import PomodoroFunctions
 from classes.ReminderFunctions import ReminderFunctions
@@ -32,6 +33,7 @@ from services.cron_schedule import (
     is_valid_cron_expression,
     resolve_cron_expression,
 )
+from services.account_service import owner_account_id
 from services.error_reporting import UserVisibleError, ValidationError
 from services.timezone_gate import ensure_user_timezone
 from services.visibility import (
@@ -254,6 +256,11 @@ class DailyTaskCog(commands.Cog):
             expression=cron_expression,
             timezone=timezone,
         )
+        account_id = await asyncio.to_thread(
+            owner_account_id,
+            mongo_db,
+            interaction.user.id,
+        )
 
         try:
             created_job = await asyncio.to_thread(
@@ -263,6 +270,7 @@ class DailyTaskCog(commands.Cog):
                 job_type,
                 payload,
                 schedule_config,
+                account_id=account_id,
             )
         except Exception as exc:
             raise UserVisibleError(

@@ -34,8 +34,16 @@ class DailyJobManager:
         type: str,
         data: dict,
         schedule: Optional[Union[ScheduleConfig, Mapping[str, Any]]] = None,
+        account_id: Optional[ObjectId] = None,
     ) -> DailyJob:
-        created_job = DailyJob.insert(guild_id, channel_id, type, data, schedule)
+        created_job = DailyJob.insert(
+            guild_id,
+            channel_id,
+            type,
+            data,
+            schedule,
+            account_id=account_id,
+        )
         self.fetch_jobs()
         return created_job
 
