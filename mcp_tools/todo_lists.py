@@ -8,6 +8,7 @@ from pymongo import DeleteOne, ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from services.account_service import owner_account_id
 from services.todo_service import _unchanged_item, default_personal_list, personal_query, personal_list_type, guarded_lists
 
 
@@ -80,18 +81,25 @@ def save_list(db: Database, user_id: ObjectId, name: str, list_id: str | None = 
     try:
         if list_id is None:
             default_personal_list(db, user_id)
-            parent = {**custom, **fields, "created_at": datetime.now(UTC)}
+            parent = {
+                **custom, **fields, "account_id": owner_account_id(db, user_id),
+                "created_at": datetime.now(UTC),
+            }
             db.todo_lists.insert_one(parent)
             return _summary(parent, [])
 
         parent = owned_list(db, user_id, list_id)
         if personal_list_type(parent) != "custom":
             raise ToolError("Only custom lists can be renamed.")
-        updated = db.todo_lists.find_one_and_update(
-            {**custom, "_id": parent["_id"]},
-            {"$set": fields},
-            return_document=ReturnDocument.AFTER,
-        )
+        with guarded_lists(db, parent["_id"]):
+            parent = owned_list(db, user_id, list_id)
+            if personal_list_type(parent) != "custom":
+                raise ToolError("Only custom lists can be renamed.")
+            updated = db.todo_lists.find_one_and_update(
+                {**custom, "_id": parent["_id"]},
+                {"$set": fields},
+                return_document=ReturnDocument.AFTER,
+            )
     except DuplicateKeyError:
         raise ToolError("A list with that name already exists.") from None
     if updated is None:

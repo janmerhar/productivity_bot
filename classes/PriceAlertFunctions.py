@@ -5,6 +5,7 @@ from bson.errors import InvalidId
 from bson.objectid import ObjectId
 
 from config.db import mongo_db
+from services.account_service import owner_account_id
 
 mongo_db["price_alerts"].create_index([("asset_type", 1), ("active", 1)])
 mongo_db["price_alerts"].create_index([("asset_type", 1), ("active", 1), ("expires_at", 1)])
@@ -34,6 +35,7 @@ def create_alert(
         "channel_id": channel_id,
         "destination_type": destination_type,
         "user_id": user_id,
+        "account_id": owner_account_id(mongo_db, user_id),
         "active": True,
         "paused": False,
         "created_at": datetime.datetime.now(),

@@ -11,6 +11,7 @@ from classes.DailyJob import DailyJob, OneTimeSchedule2, ScheduleConfig
 from classes.DailyJobManager import DailyJobManager
 from classes.PomodoroVoiceManager import PomodoroVoiceManager
 from config.db import mongo_db
+from services.account_service import owner_account_id
 import discord
 
 
@@ -196,6 +197,7 @@ class PomodoroFunctions:
             "pomodoro",
             data,
             schedule,
+            account_id=owner_account_id(mongo_db, user_id),
         )
 
         return end_time, resolved_duration, created_job
@@ -445,7 +447,10 @@ class PomodoroFunctions:
     def update_best_pomodoro_streak(user_id: int, streak: int) -> None:
         mongo_db["user_stats"].update_one(
             {"user_id": str(user_id)},
-            {"$max": {"pomodoro.best_streak": streak}},
+            {
+                "$max": {"pomodoro.best_streak": streak},
+                "$setOnInsert": {"account_id": owner_account_id(mongo_db, user_id)},
+            },
             upsert=True,
         )
 

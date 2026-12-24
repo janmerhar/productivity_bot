@@ -152,7 +152,7 @@ def _delivery_target(db: Database, item: dict, now: datetime | None, accounts_db
         account = reminder.get("account_id")
         if not isinstance(account, ObjectId) or not isinstance(owner, int) or reminder.get("discord_user_id") != owner:
             return None
-        link = account_db.account_identities.find_one({"account_id": account, "discord_user_id": owner})
+        link = account_db.identities.find_one({"account_id": account, "discord_user_id": owner})
         if link and link.get("discord_link_state") == "migrating":
             raise RuntimeError("Account maintenance.")
         if link and link.get("discord_link_state") != "active" and account_db.mcp_todo_imports.find_one({"_id": account, "state": "migrating"}):
@@ -162,7 +162,7 @@ def _delivery_target(db: Database, item: dict, now: datetime | None, accounts_db
     elif not isinstance(owner, ObjectId):
         return None
     else:
-        link = account_db.account_identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
+        link = account_db.identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
         if link and link.get("discord_link_state") == "migrating":
             raise RuntimeError("Account maintenance.")
         if link and account_db.mcp_todo_imports.find_one({"_id": owner, "state": "migrating"}):
