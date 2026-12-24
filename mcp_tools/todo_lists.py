@@ -8,6 +8,7 @@ from pymongo import DeleteOne, ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from schemas.todo_lists import TodoListCreate
 from services.account_service import owner_account_id
 from services.todo_service import _unchanged_item, default_personal_list, personal_query, personal_list_type, guarded_lists
 
@@ -81,10 +82,11 @@ def save_list(db: Database, user_id: ObjectId, name: str, list_id: str | None = 
     try:
         if list_id is None:
             default_personal_list(db, user_id)
-            parent = {
-                **custom, **fields, "account_id": owner_account_id(db, user_id),
-                "created_at": datetime.now(UTC),
-            }
+            parent = TodoListCreate(
+                name=name, name_key=name.lower(), scope="personal", user_id=user_id,
+                list_type="custom", account_id=owner_account_id(db, user_id),
+                created_at=datetime.now(UTC),
+            ).model_dump()
             db.todo_lists.insert_one(parent)
             return _summary(parent, [])
 
