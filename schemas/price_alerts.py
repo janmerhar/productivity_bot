@@ -39,3 +39,14 @@ class PriceAlertCreate(BaseModel):
         if value is None:
             return None
         return str(value).strip() or None
+
+
+class PriceAlertUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    condition: Literal["above", "below"] | None = None
+    destination_type: Literal["channel", "dm"] | None = None
+    channel_id: int | None = None
+    expires_at: datetime | None = None
+    clear_expires_at: bool = False

@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from config.db import mongo_db
 from schemas.errors import validation_error_message
-from schemas.price_alerts import PriceAlertCreate
+from schemas.price_alerts import PriceAlertCreate, PriceAlertUpdate
 from services.account_service import owner_account_id
 
 mongo_db["price_alerts"].create_index([("asset_type", 1), ("active", 1)])
@@ -160,18 +160,30 @@ def update_alert(
     if guild_id is not None:
         query["guild_id"] = guild_id
 
+    try:
+        changes = PriceAlertUpdate(
+            target_price=target_price,
+            condition=condition,
+            destination_type=destination_type,
+            channel_id=channel_id,
+            expires_at=expires_at,
+            clear_expires_at=clear_expires_at,
+        )
+    except ValidationError as exc:
+        raise ValueError(validation_error_message(exc)) from None
+
     set_fields: Dict[str, Any] = {}
-    if target_price is not None:
-        set_fields["target_price"] = float(target_price)
-    if condition is not None:
-        set_fields["condition"] = condition
-    if destination_type is not None:
-        set_fields["destination_type"] = destination_type
-        set_fields["channel_id"] = channel_id
-    if clear_expires_at:
+    if changes.target_price is not None:
+        set_fields["target_price"] = changes.target_price
+    if changes.condition is not None:
+        set_fields["condition"] = changes.condition
+    if changes.destination_type is not None:
+        set_fields["destination_type"] = changes.destination_type
+        set_fields["channel_id"] = changes.channel_id
+    if changes.clear_expires_at:
         set_fields["expires_at"] = None
-    elif expires_at is not None:
-        set_fields["expires_at"] = expires_at
+    elif changes.expires_at is not None:
+        set_fields["expires_at"] = changes.expires_at
 
     if not set_fields:
         return False
