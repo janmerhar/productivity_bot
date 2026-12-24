@@ -54,7 +54,10 @@ def auth0_identity(*, discord_claim: str | None = None, discord_client_id: str |
     if "read:todos" not in scopes:
         raise ToolError("Task read access required.")
     discord_id = None
-    if discord_claim and discord_client_id and token.claims.get("azp") == discord_client_id:
+    match = re.fullmatch(r"oauth2\|discord\|([1-9][0-9]{0,18})", subject)
+    if match and int(match[1]) <= 2**63 - 1:
+        discord_id = int(match[1])
+    elif discord_claim and discord_client_id and token.claims.get("azp") == discord_client_id:
         value = token.claims.get(discord_claim)
         if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) <= 2**63 - 1:
             discord_id = int(value)

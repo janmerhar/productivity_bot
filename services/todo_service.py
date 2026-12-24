@@ -74,7 +74,7 @@ def resolve_todo_account(db: Database, identity, discord_db: Database | None, *,
                 partialFilterExpression={"discord_user_id": {"$exists": True}})
             db.account_identities.create_index("account_id", unique=True,
                 partialFilterExpression={"discord_user_id": {"$exists": True}}, name="one_discord_link_per_account")
-            state = "pending" if db.todo_lists.find_one({"user_id": owner}) else "active"
+            state = "active"
             try:
                 binding = db.account_identities.find_one_and_update(
                     {"_id": {"issuer": identity.issuer, "subject": identity.subject},
