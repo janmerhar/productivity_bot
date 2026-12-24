@@ -12,6 +12,12 @@ class TodoValidationError(ValueError):
 
 def ensure_mcp_indexes(db: Database) -> None:
     db.todo_lists.create_index(
+        [("scope", 1), ("user_id", 1), ("name_key", 1)],
+        unique=True,
+        partialFilterExpression={"scope": "personal"},
+        name="todo_lists_personal_name_unique",
+    )
+    db.todo_lists.create_index(
         [("user_id", 1), ("scope", 1), ("list_type", 1)],
         unique=True,
         partialFilterExpression={"scope": "personal", "list_type": "default"},
@@ -53,6 +59,18 @@ def list_personal(
         {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
     )
     parents = {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
+    return list_items(db, parents, sort=sort, status=status, limit=limit, offset=offset)
+
+
+def list_items(
+    db: Database,
+    parents: dict[ObjectId, dict],
+    *,
+    sort: str,
+    status: str,
+    limit: int | None,
+    offset: int,
+) -> list[tuple[dict, dict]]:
     if not parents:
         return []
 
@@ -100,21 +118,24 @@ def _check_text(title: str, body: str | None) -> None:
         raise TodoValidationError("Title and description together must be at most 800 characters.")
 
 
-def create_personal(
+def default_personal_list(db: Database, user_id: ObjectId) -> dict:
+    return db.todo_lists.find_one_and_update(
+        {"user_id": user_id, "scope": "personal", "list_type": "default"},
+        {"$setOnInsert": {"name": "Personal", "name_key": "personal"}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+def create_in_list(
     db: Database,
-    user_id: ObjectId,
+    parent: dict,
     request_id: str,
     title: str,
     body: str | None,
     due_at: datetime | None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
-    parent = db.todo_lists.find_one_and_update(
-        {"user_id": user_id, "scope": "personal", "list_type": "default"},
-        {"$setOnInsert": {"name": "Personal", "name_key": "personal"}},
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
     request = {
         "list_id": parent["_id"],
         "request_id": request_id,
@@ -149,9 +170,15 @@ def _unchanged_item(item: dict, parent: dict) -> dict:
 
 
 def update_personal(
-    db: Database, user_id: ObjectId, todo_id: str, changes: dict
+    db: Database,
+    user_id: ObjectId,
+    todo_id: str,
+    changes: dict,
+    *,
+    destination: dict | None = None,
 ) -> tuple[dict, dict] | None:
-    if not changes or changes.keys() - {"title", "body", "due_at", "status"}:
+    editable = {"title", "body", "due_at", "status"}
+    if (not changes and destination is None) or changes.keys() - editable:
         raise TodoValidationError("Supply at least one editable task field.")
     row = get_personal(db, user_id, todo_id)
     if row is None:
@@ -159,7 +186,9 @@ def update_personal(
     item, parent = row
     if "title" in changes or "body" in changes:
         _check_text(changes.get("title", item["title"]), changes.get("body", item.get("body")))
-    if changes == {"status": "done"} and item.get("status") == "done":
+    if destination is not None and destination["_id"] != parent["_id"]:
+        changes = {**changes, "list_id": destination["_id"], "updated_at": datetime.now(UTC)}
+    if not changes or (changes == {"status": "done"} and item.get("status") == "done"):
         return row
     updated = db.todos.find_one_and_update(
         _unchanged_item(item, parent),
@@ -168,7 +197,7 @@ def update_personal(
     )
     if updated is None:
         raise TodoValidationError("Task changed. Refresh and retry.")
-    return updated, parent
+    return updated, destination or parent
 
 
 def delete_personal(db: Database, user_id: ObjectId, todo_id: str, revision: int) -> bool:

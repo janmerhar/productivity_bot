@@ -1,6 +1,7 @@
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Annotated, Literal, TypedDict
 
 from fastmcp import FastMCP
@@ -8,16 +9,26 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 from pymongo import ReturnDocument
 from pymongo.database import Database
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from mcp_tools.auth import Identity
+from mcp_tools.todo_lists import (
+    TodoList,
+    TodoListPage,
+    browse_lists,
+    owned_list,
+    remove_list_items,
+    save_list,
+)
 from services.todo_service import (
     TodoValidationError,
     _unchanged_item,
     account_id,
-    create_personal,
+    create_in_list,
+    default_personal_list,
     delete_personal,
     get_personal,
+    list_items,
     list_personal,
     update_personal,
 )
@@ -29,6 +40,7 @@ class Todo(TypedDict):
     title: str
     description: str | None
     status: str
+    list_id: str
     list_name: str
     due_at: str | None
 
@@ -59,6 +71,7 @@ def _todo(item: dict, parent: dict) -> Todo:
         "title": item["title"],
         "description": item.get("body") or None,
         "status": item.get("status") or "todo",
+        "list_id": str(parent["_id"]),
         "list_name": parent["name"],
         "due_at": _due_at(item.get("due_at")),
     }
@@ -69,6 +82,8 @@ CREATE = {"readOnlyHint": False, "openWorldHint": False, "destructiveHint": Fals
 MODIFY = {"readOnlyHint": False, "openWorldHint": False, "destructiveHint": True}
 Title = Annotated[str, Field(min_length=1, max_length=100)]
 Description = Annotated[str, Field(max_length=800)]
+Limit = Annotated[int, Field(ge=1, le=50)]
+Offset = Annotated[int, Field(ge=0, le=2147483647)]
 
 
 def _parse_due(value: str | None) -> datetime | None:
@@ -86,15 +101,18 @@ def _parse_due(value: str | None) -> datetime | None:
 def register_todo_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity]
 ) -> None:
+    # shortcut: serialize moves and list deletion in this server, use transactions for multiple workers.
+    list_move_lock = Lock()
+
     @contextmanager
-    def account(*, write: bool = False, create: bool = False):
+    def account(*, write: bool = False, create: bool = False, for_list: bool = False):
         identity = current_identity()
         if write and not identity.can_write:
             raise ToolError("Task write access required.")
         try:
             user_id = account_id(db, identity.issuer, identity.subject, create=create)
-            if user_id is None and write:
-                raise ToolError("Todo not found.")
+            if user_id is None and (write or for_list):
+                raise ToolError("List not found." if for_list else "Todo not found.")
             yield user_id
         except PyMongoError:
             raise ToolError("Todo database unavailable.") from None
@@ -102,20 +120,67 @@ def register_todo_tools(
             raise ToolError(str(exc)) from None
 
     @mcp.tool(annotations=READ)
-    def list_todos(
-        status: Literal["open", "done", "all"] = "open",
-        limit: Annotated[int, Field(ge=1, le=50)] = 50,
-        offset: Annotated[int, Field(ge=0, le=2147483647)] = 0,
-    ) -> TodoPage:
-        """List personal tasks newest first. Open includes to-do and in-progress tasks.
-        If has_more is true, add the number returned to offset for the next page.
+    def browse_todo_lists(limit: Limit = 50, offset: Offset = 0) -> TodoListPage:
+        """Browse personal lists with IDs, revisions and counts including completed tasks.
+        Personal comes first, then custom lists by name. Increase offset to page through results.
         """
         with account() as user_id:
             if user_id is None:
                 return {"items": [], "has_more": False}
-            rows = list_personal(
-                db, user_id, sort="descending", status=status, limit=limit + 1, offset=offset
-            )
+            return browse_lists(db, user_id, limit, offset)
+
+    @mcp.tool(annotations=CREATE)
+    def create_todo_list(name: str) -> TodoList:
+        """Create a custom personal list with a unique name of 1 to 80 characters."""
+        with account(write=True, create=True) as user_id:
+            return save_list(db, user_id, name)
+
+    @mcp.tool(annotations=MODIFY)
+    def edit_todo_list(list_id: str, name: str) -> TodoList:
+        """Rename a custom personal list. Use a unique name of 1 to 80 characters."""
+        with account(write=True, for_list=True) as user_id:
+            return save_list(db, user_id, name, list_id)
+
+    @mcp.tool(annotations=MODIFY)
+    def clear_todo_list(list_id: str, revision: str, confirm: bool = False) -> dict:
+        """Permanently remove all tasks, including completed tasks, but keep the list.
+        Show the list name and task count from browse_todo_lists. Only after explicit user
+        confirmation, pass that revision and confirm=true. Confirm again if it has changed.
+        """
+        with account(write=True, for_list=True) as user_id:
+            count = remove_list_items(db, user_id, list_id, revision, confirm, delete=False)
+        return {"list_id": list_id, "removed_count": count}
+
+    @mcp.tool(annotations=MODIFY)
+    def delete_todo_list(list_id: str, revision: str, confirm: bool = False) -> dict:
+        """Permanently delete a custom list and all its tasks, including completed tasks.
+        Show the list name and task count from browse_todo_lists. Only after explicit user
+        confirmation, pass that revision and confirm=true. Confirm again if it has changed.
+        """
+        with account(write=True, for_list=True) as user_id, list_move_lock:
+            count = remove_list_items(db, user_id, list_id, revision, confirm, delete=True)
+        return {"deleted_id": list_id, "removed_count": count}
+
+    @mcp.tool(annotations=READ)
+    def list_todos(
+        status: Literal["open", "done", "all"] = "open",
+        limit: Limit = 50,
+        offset: Offset = 0,
+        list_id: str | None = None,
+    ) -> TodoPage:
+        """List personal tasks newest first. Open includes to-do and in-progress tasks.
+        Optionally filter by list_id from browse_todo_lists. If has_more is true, add the
+        number returned to offset for the next page.
+        """
+        with account(for_list=list_id is not None) as user_id:
+            if user_id is None:
+                return {"items": [], "has_more": False}
+            filters = {"sort": "descending", "status": status, "limit": limit + 1, "offset": offset}
+            if list_id is None:
+                rows = list_personal(db, user_id, **filters)
+            else:
+                parent = owned_list(db, user_id, list_id)
+                rows = list_items(db, {parent["_id"]: parent}, **filters)
         return {
             "items": [_todo(item, parent) for item, parent in rows[:limit]],
             "has_more": len(rows) > limit,
@@ -136,24 +201,33 @@ def register_todo_tools(
         request_id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")],
         description: Description | None = None,
         due_at: str | None = None,
+        list_id: str | None = None,
     ) -> Todo:
         """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
         for retries. Title and description combined allow 800 characters. Use ISO 8601 with
-        timezone for due_at. Due dates do not send reminders.
+        timezone for due_at. Due dates do not send reminders. Omit list_id for Personal
+        or choose a list ID from browse_todo_lists.
         """
         due = _parse_due(due_at)
-        with account(write=True, create=True) as user_id:
-            row = create_personal(
-                db, user_id, request_id, title.strip(), (description or "").strip() or None, due
+        with account(write=True, create=list_id is None, for_list=list_id is not None) as user_id:
+            parent = (
+                default_personal_list(db, user_id)
+                if list_id is None
+                else owned_list(db, user_id, list_id)
             )
-        return _todo(*row)
-
-    def update(todo_id: str, changes: dict) -> Todo:
-        with account(write=True) as user_id:
-            row = update_personal(db, user_id, todo_id, changes)
-        if row is None:
-            raise ToolError("Todo not found.")
-        return _todo(*row)
+            item, parent = create_in_list(
+                db, parent, request_id, title.strip(), (description or "").strip() or None, due
+            )
+            if parent["list_type"] == "custom":
+                # A concurrent list deletion must see this insert or lose its conditional delete.
+                result = db.todo_lists.update_one(
+                    {"_id": parent["_id"], "user_id": user_id, "scope": "personal"},
+                    {"$inc": {"task_generation": 1}},
+                )
+                if not result.matched_count:
+                    db.todos.delete_one(_unchanged_item(item, parent))
+                    raise ToolError("List no longer exists.")
+        return _todo(item, parent)
 
     @mcp.tool(annotations=MODIFY)
     def update_todo(
@@ -161,9 +235,11 @@ def register_todo_tools(
         title: Title | None = None,
         description: Description | None = None,
         due_at: str | None = None,
+        list_id: str | None = None,
     ) -> Todo:
-        """Edit a personal task. Omit unchanged fields. Use an empty string to clear a
-        description or due date. Use ISO 8601 with timezone for a new due date.
+        """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
+        Omit unchanged fields. Use an empty string to clear a description or due date.
+        Use ISO 8601 with timezone for a new due date.
         """
         changes = {}
         if title is not None:
@@ -172,7 +248,18 @@ def register_todo_tools(
             changes["body"] = description.strip() or None
         if due_at is not None:
             changes["due_at"] = _parse_due(due_at)
-        return update(todo_id, changes)
+        with (
+            account(write=True) as user_id,
+            list_move_lock if list_id is not None else nullcontext(),
+        ):
+            destination = owned_list(db, user_id, list_id) if list_id is not None else None
+            try:
+                row = update_personal(db, user_id, todo_id, changes, destination=destination)
+            except DuplicateKeyError:
+                raise ToolError("A task in that list already uses this request_id.") from None
+        if row is None:
+            raise ToolError("Todo not found.")
+        return _todo(*row)
 
     @mcp.tool(annotations=MODIFY)
     def set_todo_status(todo_id: str, status: Literal["todo", "in_progress", "done"]) -> Todo:
