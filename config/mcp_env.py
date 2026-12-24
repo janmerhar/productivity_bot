@@ -21,6 +21,12 @@ class McpSettings(BaseSettings):
     mcp_mongo_db: str
 
 
+class WebhookSettings(BaseSettings):
+    model_config = McpSettings.model_config
+
+    mcp_webhook_key: SecretStr | None = None
+
+
 class LocalMcpSettings(McpSettings):
     mcp_local_user_id: str = DEVELOPMENT_USER_ID
     # Either remote setting requires full Auth0 validation unless --local was explicit.

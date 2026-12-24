@@ -11,6 +11,7 @@ from pymongo.errors import PyMongoError
 
 from config.mcp_env import DEVELOPMENT_USER_ID, LocalMcpSettings, RemoteMcpSettings
 from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
+from mcp_tools.events import register_events
 from mcp_tools.todo import register_todo_tools
 from services.todo_service import ensure_mcp_indexes
 
@@ -31,6 +32,8 @@ def create_server(
         "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True
     )
     register_todo_tools(mcp, db, current_identity)
+    if auth is not None:
+        register_events(mcp, db, current_identity)
     return mcp
 
 
