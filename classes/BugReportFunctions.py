@@ -1,7 +1,11 @@
 import datetime
 from typing import Any, Dict, Optional
 
+from pydantic import ValidationError
+
 from config.db import mongo_db
+from schemas.errors import validation_error_message
+from schemas.reports import BugReportCreate
 from services.account_service import owner_account_id
 
 
@@ -15,28 +19,21 @@ class BugReportFunctions:
         link: Optional[str] = None,
         attachment_url: Optional[str] = None,
     ) -> Dict[str, Any]:
-        cleaned_bug = bug.strip()
-        if not cleaned_bug:
-            raise ValueError("Bug report cannot be empty.")
+        try:
+            report = BugReportCreate(
+                guild_id=guild_id,
+                user_id=user_id,
+                account_id=owner_account_id(mongo_db, user_id),
+                channel_id=channel_id,
+                description=bug,
+                link=link,
+                attachment_url=attachment_url,
+                created_at=datetime.datetime.utcnow().isoformat(),
+            )
+        except ValidationError as exc:
+            raise ValueError(validation_error_message(exc)) from None
 
-        cleaned_link = link.strip() if link else None
-        if cleaned_link == "":
-            cleaned_link = None
-
-        cleaned_attachment_url = attachment_url.strip() if attachment_url else None
-        if cleaned_attachment_url == "":
-            cleaned_attachment_url = None
-
-        document: Dict[str, Any] = {
-            "guild_id": guild_id,
-            "user_id": user_id,
-            "account_id": owner_account_id(mongo_db, user_id),
-            "channel_id": channel_id,
-            "description": cleaned_bug,
-            "link": cleaned_link,
-            "attachment_url": cleaned_attachment_url,
-            "created_at": datetime.datetime.utcnow().isoformat(),
-        }
+        document = report.model_dump()
 
         result = mongo_db["bug_reports"].insert_one(document)
         document["_id"] = result.inserted_id
