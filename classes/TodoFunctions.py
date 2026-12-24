@@ -8,6 +8,8 @@ from pymongo import ReturnDocument
 
 from classes.DailyJob import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from config.db import mongo_db
+from schemas.todo_lists import TodoListCreate
+from schemas.todos import TodoCreate
 from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
 from services.todo_service import guarded_item_update, guarded_item_delete, guarded_insert, guarded_lists, default_personal_list
@@ -610,17 +612,17 @@ class TodoFunctions:
                 existing.update(updates)
             return existing
 
-        document: Dict[str, Any] = {
-            "name": list_name,
-            "name_key": name_key,
-            "scope": scope_value,
-            "guild_id": guild_id,
-            "channel_id": channel_id,
-            "user_id": user_id,
-            "account_id": owner_account_id(mongo_db, user_id),
-            "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
-            "created_at": TodoFunctions._utc_now(),
-        }
+        document = TodoListCreate(
+            name=list_name,
+            name_key=name_key,
+            scope=scope_value,
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            account_id=owner_account_id(mongo_db, user_id),
+            list_type=TodoFunctions._DEFAULT_LIST_TYPE,
+            created_at=TodoFunctions._utc_now(),
+        ).model_dump()
 
         result = mongo_db["todo_lists"].insert_one(document)
         document["_id"] = result.inserted_id
@@ -673,17 +675,17 @@ class TodoFunctions:
                 existing.update(updates)
             return existing
 
-        document: Dict[str, Any] = {
-            "name": list_name,
-            "name_key": list_name.lower(),
-            "scope": "channel",
-            "guild_id": guild_id,
-            "channel_id": None,
-            "user_id": user_id,
-            "account_id": owner_account_id(mongo_db, user_id),
-            "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
-            "created_at": TodoFunctions._utc_now(),
-        }
+        document = TodoListCreate(
+            name=list_name,
+            name_key=list_name.lower(),
+            scope="channel",
+            guild_id=guild_id,
+            channel_id=None,
+            user_id=user_id,
+            account_id=owner_account_id(mongo_db, user_id),
+            list_type=TodoFunctions._DEFAULT_LIST_TYPE,
+            created_at=TodoFunctions._utc_now(),
+        ).model_dump()
         result = mongo_db["todo_lists"].insert_one(document)
         document["_id"] = result.inserted_id
         return document
@@ -1202,17 +1204,17 @@ class TodoFunctions:
         if existing:
             raise ValueError("A list with that name already exists in this scope.")
 
-        document: Dict[str, Any] = {
-            "name": cleaned_name,
-            "name_key": cleaned_name.lower(),
-            "scope": scope_value,
-            "guild_id": stored_guild_id,
-            "channel_id": stored_channel_id,
-            "user_id": user_id,
-            "account_id": owner_account_id(mongo_db, user_id),
-            "list_type": TodoFunctions._CUSTOM_LIST_TYPE,
-            "created_at": TodoFunctions._utc_now(),
-        }
+        document = TodoListCreate(
+            name=cleaned_name,
+            name_key=cleaned_name.lower(),
+            scope=scope_value,
+            guild_id=stored_guild_id,
+            channel_id=stored_channel_id,
+            user_id=user_id,
+            account_id=owner_account_id(mongo_db, user_id),
+            list_type=TodoFunctions._CUSTOM_LIST_TYPE,
+            created_at=TodoFunctions._utc_now(),
+        ).model_dump()
 
         result = mongo_db["todo_lists"].insert_one(document)
         document["_id"] = result.inserted_id
@@ -1619,19 +1621,19 @@ class TodoFunctions:
             raise ValueError("Invalid status.")
         now_dt = TodoFunctions._utc_now()
 
-        document: Dict[str, Any] = {
-            "status": normalized_status,
-            "list_id": list_id,
-            "title": title,
-            "title_key": TodoFunctions._item_title_key(title),
-            "body": body,
-            "assignee_id": assignee_id,
-            "created_by_user_id": user_id,
-            "due_at": TodoFunctions._storage_datetime(due_dt),
-            "completed_at": now_dt if normalized_status == "done" else None,
-            "created_at": now_dt,
-            "updated_at": now_dt,
-        }
+        document = TodoCreate(
+            status=normalized_status,
+            list_id=list_id,
+            title=title,
+            title_key=TodoFunctions._item_title_key(title),
+            body=body,
+            assignee_id=assignee_id,
+            created_by_user_id=user_id,
+            due_at=TodoFunctions._storage_datetime(due_dt),
+            completed_at=now_dt if normalized_status == "done" else None,
+            created_at=now_dt,
+            updated_at=now_dt,
+        ).model_dump(exclude_unset=True)
         result = guarded_insert(mongo_db, todo_list, document)
         document["_id"] = result.inserted_id
         return TodoFunctions._item_with_list_context(document, todo_list), due_dt
