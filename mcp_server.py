@@ -22,6 +22,21 @@ from mcp_tools.todo import register_todo_tools
 from services.todo_service import ensure_mcp_indexes
 
 
+SERVER_VERSION = "0.1.0"
+SERVER_DESCRIPTION = (
+    "Private task management for personal todo lists, standalone reminders, and Pomodoro timers."
+)
+SERVER_INSTRUCTIONS = (
+    "Use these tools only for the signed-in user's private tasks, lists, reminders, and timers. "
+    "Dates and times are returned in UTC unless an input takes a timezone or cron expression. "
+    "Generate a fresh request_id for each intended creation and reuse it only for identical retries. "
+    "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
+    "confirmation; pass the current revision and confirm=true only after the user agrees. "
+    "If a tool reports that monitoring is required, subscribe to the relevant event in the current "
+    "conversation before retrying."
+)
+
+
 def register_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity], *, discord_db: Database,
 ) -> None:
@@ -61,7 +76,13 @@ def create_server(
     webhook_key = WebhookSettings().mcp_webhook_key
     events_enabled = webhook_key is not None
     mcp = FastMCP(
-        "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True,
+        "Productivity Tasks",
+        version=SERVER_VERSION,
+        description=SERVER_DESCRIPTION,
+        instructions=SERVER_INSTRUCTIONS,
+        auth=auth,
+        mask_error_details=True,
+        strict_input_validation=True,
         lifespan=_worker_lifespan(db, discord_db) if events_enabled else None,
     )
     register_tools(mcp, db, current_identity, discord_db=discord_db)

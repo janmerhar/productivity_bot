@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from math import ceil
+from typing import Required, TypedDict
 from uuid import uuid4
 
 from fastmcp.exceptions import ToolError
@@ -14,7 +15,39 @@ MAX_PENDING = 32
 RETAIN_TERMINAL = 20
 
 
-def public_timer(item: dict | None, now: datetime) -> dict:
+class PomodoroNotification(TypedDict):
+    event_id: str
+    session_id: str
+    mode: str
+    completed_at: str
+    state: str
+    attempts: int
+
+
+class NotificationFailure(TypedDict):
+    reason: str
+    session_id: str
+    completed_at: str
+
+
+class Pomodoro(TypedDict, total=False):
+    state: Required[str]
+    session_id: str
+    mode: str
+    duration_minutes: int
+    end_at: str | None
+    remaining_seconds: int
+    streak: int
+    best_streak: int
+    auto_cycle: bool
+    focus_minutes: int
+    break_minutes: int
+    notifications: list[PomodoroNotification]
+    notification_failure: NotificationFailure | None
+    notification_failure_count: int
+
+
+def public_timer(item: dict | None, now: datetime) -> Pomodoro:
     if item is None:
         return {"state": "empty"}
     end = stored_time(item.get("end_at"))

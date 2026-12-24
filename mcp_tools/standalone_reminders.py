@@ -3,20 +3,36 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from threading import Event
-from typing import Literal
+from typing import Annotated, Literal, TypedDict
 from uuid import uuid4
 
 from bson import ObjectId
 from cryptography.fernet import InvalidToken
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
 from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
-from mcp_tools.common import CREATE, Description, Limit, MODIFY, Offset, READ, RequestId, Revision, Title
+from mcp_tools.common import (
+    CREATE,
+    DESTRUCTIVE,
+    Confirm,
+    Description,
+    Limit,
+    Offset,
+    OptionalDescription,
+    OptionalTitle,
+    READ,
+    ReminderId,
+    RequestId,
+    Revision,
+    Title,
+    UPDATE,
+)
 from mcp_tools.events import active_reminder_subscription, reminder_due_event
 from mcp_tools.reminder_delivery import (
     RETRY_DELAYS,
@@ -29,6 +45,8 @@ from mcp_tools.standalone_schedule import (
     next_occurrence,
     occurrence,
     public_reminder,
+    Reminder,
+    ReminderPage,
     schedule_values,
 )
 from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
@@ -36,6 +54,55 @@ from services.todo_service import _check_text
 
 
 logger = logging.getLogger(__name__)
+
+
+class DeletedReminder(TypedDict):
+    deleted_id: str
+
+
+class ChangedCount(TypedDict):
+    changed_count: int
+
+
+class BulkResumeResult(TypedDict):
+    changed_count: int
+    skipped_count: int
+
+
+ReminderStatusFilter = Annotated[
+    Literal["all", "active", "paused", "delivered", "expired", "failed", "cancelled"],
+    Field(description="Filter reminders by status, or use all."),
+]
+_REMIND_AT_DESCRIPTION = "Offset-aware ISO 8601 timestamp for a one-time reminder."
+RemindAt = Annotated[
+    str, Field(description=_REMIND_AT_DESCRIPTION),
+]
+OptionalRemindAt = Annotated[RemindAt | None, Field(description=_REMIND_AT_DESCRIPTION)]
+_CRON_DESCRIPTION = "Five-field cron expression, paired with an IANA timezone."
+Cron = Annotated[
+    str, Field(description=_CRON_DESCRIPTION),
+]
+OptionalCron = Annotated[Cron | None, Field(description=_CRON_DESCRIPTION)]
+_TIMEZONE_DESCRIPTION = "IANA timezone name, such as Europe/Ljubljana."
+Timezone = Annotated[
+    str, Field(description=_TIMEZONE_DESCRIPTION),
+]
+OptionalTimezone = Annotated[Timezone | None, Field(description=_TIMEZONE_DESCRIPTION)]
+_EXPIRES_AT_DESCRIPTION = (
+    "Optional offset-aware ISO 8601 cutoff; occurrences at or after it are excluded. "
+    "Use an empty string on update to clear."
+)
+ExpiresAt = Annotated[
+    str,
+    Field(description=_EXPIRES_AT_DESCRIPTION),
+]
+OptionalExpiresAt = Annotated[ExpiresAt | None, Field(description=_EXPIRES_AT_DESCRIPTION)]
+_UNTIL_DESCRIPTION = "Optional future offset-aware ISO 8601 pause end; omit to pause indefinitely."
+Until = Annotated[
+    str,
+    Field(description=_UNTIL_DESCRIPTION),
+]
+OptionalUntil = Annotated[Until | None, Field(description=_UNTIL_DESCRIPTION)]
 
 
 def owned_reminder(db: Database, owner: ObjectId | None, reminder_id: str) -> dict:
@@ -244,14 +311,15 @@ def register_reminder_tools(
         ) as (_, _, owner):
             yield owner
 
-    @mcp.tool(annotations=CREATE)
+    @mcp.tool(title="Create Reminder", annotations=CREATE)
     def create_reminder(
         title: Title,
         request_id: RequestId,
-        remind_at: str | None = None,
-        description: Description | None = None,
-        cron: str | None = None, timezone: str | None = None, expires_at: str | None = None,
-    ) -> dict:
+        remind_at: OptionalRemindAt = None,
+        description: OptionalDescription = None,
+        cron: OptionalCron = None, timezone: OptionalTimezone = None,
+        expires_at: OptionalExpiresAt = None,
+    ) -> Reminder:
         """Create a personal reminder using remind_at (offset-aware ISO) or five-field cron
         with an IANA timezone. Clarify ambiguous times before calling. Return the interpreted
         schedule for the user to check. expires_at excludes occurrences at or after that time.
@@ -290,12 +358,12 @@ def register_reminder_tools(
                 raise ToolError("This request_id is already used for a different reminder.") from None
             return public_reminder(item)
 
-    @mcp.tool(annotations=READ)
+    @mcp.tool(title="List Reminders", annotations=READ)
     def list_reminders(
-        status: Literal["all", "active", "paused", "delivered", "expired", "failed", "cancelled"] = "all",
+        status: ReminderStatusFilter = "all",
         limit: Limit = 50,
         offset: Offset = 0,
-    ) -> dict:
+    ) -> ReminderPage:
         """List personal standalone reminders, newest first. Increase offset to page."""
         with account() as owner:
             query = {"owner": owner}
@@ -306,18 +374,19 @@ def register_reminder_tools(
             items = list(db.mcp_reminders.find(query).sort("_id", -1).skip(offset).limit(limit + 1))
             return {"items": [public_reminder(item) for item in items[:limit]], "has_more": len(items) > limit}
 
-    @mcp.tool(annotations=READ)
-    def get_reminder(reminder_id: str) -> dict:
+    @mcp.tool(title="Get Reminder", annotations=READ)
+    def get_reminder(reminder_id: ReminderId) -> Reminder:
         """Get a personal standalone reminder by ID, including its interpreted schedule."""
         with account() as owner:
             return public_reminder(owned_reminder(db, owner, reminder_id))
 
-    @mcp.tool(annotations=MODIFY)
+    @mcp.tool(title="Update Reminder", annotations=UPDATE)
     def update_reminder(
-        reminder_id: str, title: Title | None = None, description: Description | None = None,
-        remind_at: str | None = None,
-        cron: str | None = None, timezone: str | None = None, expires_at: str | None = None,
-    ) -> dict:
+        reminder_id: ReminderId, title: OptionalTitle = None, description: OptionalDescription = None,
+        remind_at: OptionalRemindAt = None,
+        cron: OptionalCron = None, timezone: OptionalTimezone = None,
+        expires_at: OptionalExpiresAt = None,
+    ) -> Reminder:
         """Edit a personal reminder. Omit unchanged fields. An empty description clears it.
         Set remind_at to a future offset-aware ISO timestamp to replace the schedule.
         """
@@ -348,10 +417,10 @@ def register_reminder_tools(
                 changes.update(schedule=schedule, next_occurrence=when, delivery=delivery, status=status)
             return public_reminder(conditional_change(db, item, changes))
 
-    @mcp.tool(annotations=MODIFY)
+    @mcp.tool(title="Delete Reminder", annotations=DESTRUCTIVE)
     def delete_reminder(
-        reminder_id: str, revision: Revision, confirm: bool = False,
-    ) -> dict:
+        reminder_id: ReminderId, revision: Revision, confirm: Confirm = False,
+    ) -> DeletedReminder:
         """Permanently delete a personal reminder. Show it and ask for confirmation first.
         Pass its revision and confirm=true only after explicit user confirmation.
         """
@@ -368,14 +437,14 @@ def register_reminder_tools(
                 raise ToolError("Reminder changed. Refresh and confirm deletion again.")
             return {"deleted_id": reminder_id}
 
-    @mcp.tool(annotations=MODIFY)
-    def pause_reminder(reminder_id: str, until: str | None = None) -> dict:
+    @mcp.tool(title="Pause Reminder", annotations=UPDATE)
+    def pause_reminder(reminder_id: ReminderId, until: OptionalUntil = None) -> Reminder:
         """Pause one reminder indefinitely or until a future offset-aware ISO timestamp."""
         with account(write=True) as owner:
             return public_reminder(_pause_reminder(db, owned_reminder(db, owner, reminder_id), until))
 
-    @mcp.tool(annotations=MODIFY)
-    def resume_reminder(reminder_id: str) -> dict:
+    @mcp.tool(title="Resume Reminder", annotations=UPDATE)
+    def resume_reminder(reminder_id: ReminderId) -> Reminder:
         """Resume a paused reminder. Skip missed recurring runs. Past one-time reminders expire."""
         with account(write=True) as owner:
             item = owned_reminder(db, owner, reminder_id)
@@ -383,8 +452,8 @@ def register_reminder_tools(
                 return public_reminder(item)
             return public_reminder(conditional_change(db, item, resumed_changes(db, item, _now())))
 
-    @mcp.tool(annotations=MODIFY)
-    def pause_all_reminders(until: str | None = None) -> dict:
+    @mcp.tool(title="Pause All Reminders", annotations=UPDATE)
+    def pause_all_reminders(until: OptionalUntil = None) -> ChangedCount:
         """Pause all active personal standalone reminders, optionally until a future ISO time."""
         if until and parse_time(until) <= _now():
             raise ToolError("Choose a future pause end.")
@@ -396,8 +465,8 @@ def register_reminder_tools(
                     count += 1
             return {"changed_count": count}
 
-    @mcp.tool(annotations=MODIFY)
-    def resume_all_reminders() -> dict:
+    @mcp.tool(title="Resume All Reminders", annotations=UPDATE)
+    def resume_all_reminders() -> BulkResumeResult:
         """Resume all paused personal standalone reminders. Skip missed runs.
         Return skipped_count for reminders needing a monitoring change or a refreshed edit.
         """

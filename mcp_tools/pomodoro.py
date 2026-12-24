@@ -16,7 +16,7 @@ from pymongo.errors import PyMongoError
 
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
-from mcp_tools.common import CREATE, MODIFY, READ, RequestId
+from mcp_tools.common import CREATE, READ, RequestId, UPDATE
 from mcp_tools.events import active_subscription, pomodoro_completed_event
 from mcp_tools.pomodoro_state import (
     MAX_PENDING,
@@ -25,6 +25,7 @@ from mcp_tools.pomodoro_state import (
     change_timer,
     phase,
     phase_query,
+    Pomodoro,
     public_timer,
     reconcile,
     replay_start,
@@ -40,8 +41,18 @@ from mcp_tools.time_utils import stored_time, utc_now as _now
 
 logger = logging.getLogger(__name__)
 Mode = Literal["focus", "break"]
-PositiveMinutes = Annotated[int, Field(strict=True, gt=0)]
-ExtendMinutes = Annotated[int, Field(strict=True, ge=1, le=240)]
+PomodoroMode = Annotated[Mode, Field(description="Phase type: focus or break.")]
+_POSITIVE_MINUTES_DESCRIPTION = "Positive whole minutes; defaults are 30 for focus and 5 for break."
+PositiveMinutes = Annotated[
+    int,
+    Field(strict=True, gt=0, description=_POSITIVE_MINUTES_DESCRIPTION),
+]
+OptionalPositiveMinutes = Annotated[
+    PositiveMinutes | None, Field(description=_POSITIVE_MINUTES_DESCRIPTION),
+]
+ExtendMinutes = Annotated[
+    int, Field(strict=True, ge=1, le=240, description="Whole minutes to add, from 1 to 240."),
+]
 
 
 def bind_subscription(db: Database, owner, now: datetime) -> dict:
@@ -143,8 +154,11 @@ def register_pomodoro_tools(
             now = now.replace(microsecond=now.microsecond // 1000 * 1000)
             yield owner, now
 
-    @mcp.tool(annotations=CREATE)
-    def start_pomodoro(request_id: RequestId, mode: Mode = "focus", duration_minutes: PositiveMinutes | None = None) -> dict:
+    @mcp.tool(title="Start Pomodoro", annotations=CREATE)
+    def start_pomodoro(
+        request_id: RequestId, mode: PomodoroMode = "focus",
+        duration_minutes: OptionalPositiveMinutes = None,
+    ) -> Pomodoro:
         """Start a personal timer (focus 30 minutes, break 5). One running or paused session
         per account. Generate a fresh UUID request_id; reuse it only to retry the same start.
         Monitor pomodoro.completed first. Timers and streaks are independent of Discord.
@@ -183,8 +197,8 @@ def register_pomodoro_tools(
                 return replay
             raise ToolError("Timer changed. Refresh and retry.")
 
-    @mcp.tool(annotations=READ)
-    def get_pomodoro() -> dict:
+    @mcp.tool(title="Get Pomodoro", annotations=READ)
+    def get_pomodoro() -> Pomodoro:
         """Inspect your personal timer, reconciling an elapsed phase. Paused time does not elapse."""
         with account() as (owner, now):
             item = db.mcp_pomodoros.find_one({"_id": owner}) if owner else None
@@ -199,8 +213,8 @@ def register_pomodoro_tools(
             raise ToolError("Timer changed. Refresh and retry.")
         return item
 
-    @mcp.tool(annotations=MODIFY)
-    def pause_pomodoro() -> dict:
+    @mcp.tool(title="Pause Pomodoro", annotations=UPDATE)
+    def pause_pomodoro() -> Pomodoro:
         """Pause your running timer. Its remaining time stays fixed until resumed."""
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("running",))
@@ -209,8 +223,8 @@ def register_pomodoro_tools(
                 "state": "paused", "remaining_seconds": remaining, "end_at": None,
             }), now)
 
-    @mcp.tool(annotations=MODIFY)
-    def resume_pomodoro() -> dict:
+    @mcp.tool(title="Resume Pomodoro", annotations=UPDATE)
+    def resume_pomodoro() -> Pomodoro:
         """Resume your paused timer from its saved remaining time."""
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("paused",))
@@ -220,8 +234,8 @@ def register_pomodoro_tools(
                 "binding": bind_subscription(db, owner, now),
             }), now)
 
-    @mcp.tool(annotations=MODIFY)
-    def extend_pomodoro(minutes: ExtendMinutes = 5) -> dict:
+    @mcp.tool(title="Extend Pomodoro", annotations=UPDATE)
+    def extend_pomodoro(minutes: ExtendMinutes = 5) -> Pomodoro:
         """Add 1–240 whole minutes to your running timer; default five minutes."""
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("running",))
@@ -233,8 +247,8 @@ def register_pomodoro_tools(
                 "end_at": end, "duration_minutes": item["duration_minutes"] + minutes,
             }), now)
 
-    @mcp.tool(annotations=MODIFY)
-    def stop_pomodoro() -> dict:
+    @mcp.tool(title="Stop Pomodoro", annotations=UPDATE)
+    def stop_pomodoro() -> Pomodoro:
         """Stop a running or paused timer, resetting the current streak and retaining your best."""
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("running", "paused"))
@@ -243,8 +257,10 @@ def register_pomodoro_tools(
                 "auto_cycle": False,
             }), now)
 
-    @mcp.tool(annotations=MODIFY)
-    def restart_pomodoro(mode: Mode, duration_minutes: PositiveMinutes | None = None) -> dict:
+    @mcp.tool(title="Restart Pomodoro", annotations=UPDATE)
+    def restart_pomodoro(
+        mode: PomodoroMode, duration_minutes: OptionalPositiveMinutes = None,
+    ) -> Pomodoro:
         """Restart a completed personal phase as focus or break, retaining your current streak."""
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("completed",))
@@ -252,11 +268,13 @@ def register_pomodoro_tools(
                 **phase(mode, duration_minutes, now), "binding": bind_subscription(db, owner, now),
             }), now)
 
-    @mcp.tool(annotations=MODIFY)
+    @mcp.tool(title="Configure Pomodoro Auto Cycle", annotations=UPDATE)
     def set_pomodoro_auto_cycle(
-        enabled: Annotated[bool, Field(strict=True)], focus_minutes: PositiveMinutes = 30,
+        enabled: Annotated[
+            bool, Field(strict=True, description="Enable or disable automatic focus/break cycling."),
+        ], focus_minutes: PositiveMinutes = 30,
         break_minutes: PositiveMinutes = 5,
-    ) -> dict:
+    ) -> Pomodoro:
         """Configure automatic focus/break cycles without changing the current phase end.
         A long offline interval completes only the recorded phase and disables auto-cycle.
         """
