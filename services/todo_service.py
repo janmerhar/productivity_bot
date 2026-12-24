@@ -7,6 +7,8 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from schemas.todo_lists import TodoListCreate
+from schemas.todos import TodoCreate
 from services.account_service import account_id, ensure_identity_indexes, owner_account_id
 
 
@@ -208,9 +210,11 @@ def default_personal_list(db: Database, user_id: int | ObjectId, *, create: bool
             return None
         query = {**personal_query(user_id), "name_key": "personal"}
         query.pop("_id")
-        fields = {"name": "Personal", "name_key": "personal", "list_type": "default", "scope": "personal",
-                  "user_id": user_id, "account_id": owner_account_id(db, user_id),
-                  "guild_id": None, "channel_id": None, "created_at": datetime.now(UTC)}
+        fields = TodoListCreate(
+            name="Personal", name_key="personal", list_type="default", scope="personal",
+            user_id=user_id, account_id=owner_account_id(db, user_id),
+            guild_id=None, channel_id=None, created_at=datetime.now(UTC),
+        ).model_dump(exclude_unset=True)
         try:
             db.todo_lists.update_one(query, {"$setOnInsert": fields}, upsert=True)
         except DuplicateKeyError:
@@ -218,12 +222,13 @@ def default_personal_list(db: Database, user_id: int | ObjectId, *, create: bool
         return default_personal_list(db, user_id, create=False)
     if not create:
         return db.todo_lists.find_one({**personal_query(user_id), "list_type": "default"})
+    fields = TodoListCreate(
+        name="Personal", name_key="personal", user_id=user_id, scope="personal",
+        account_id=owner_account_id(db, user_id),
+    ).model_dump(exclude_unset=True)
     return db.todo_lists.find_one_and_update(
         {**personal_query(user_id), "list_type": "default"},
-        {"$setOnInsert": {
-            "name": "Personal", "name_key": "personal", "user_id": user_id, "scope": "personal",
-            "account_id": owner_account_id(db, user_id),
-        }},
+        {"$setOnInsert": fields},
         upsert=True,
         return_document=ReturnDocument.AFTER,
     )
@@ -242,17 +247,32 @@ def create_in_list(
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     account_id = parent.get("account_id") or owner_account_id(db, parent.get("user_id"))
+    new_todo = TodoCreate(
+        list_id=parent["_id"],
+        request_id=request_id,
+        title=title,
+        body=body,
+        due_at=due_at,
+        remind_at=remind_at,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+        title_key=title.lower(),
+        created_by_user_id=parent["user_id"],
+        account_id=account_id,
+        reminder=reminder,
+    )
     request = {
         "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
         "request_id": {"$eq": request_id, "$not": {"$type": "array"}},
-        "title": title,
-        "body": body,
-        "due_at": due_at,
-        "remind_at": remind_at,
+        "title": new_todo.title,
+        "body": new_todo.body,
+        "due_at": new_todo.due_at,
+        "remind_at": new_todo.remind_at,
     }
-    initial = {"status": "todo", "created_at": datetime.now(UTC), "updated_at": datetime.now(UTC),
-               "title_key": title.lower(), "created_by_user_id": parent["user_id"], "assignee_id": None,
-               "completed_at": None, "revision": 0}
+    # Equality filters above become part of the upserted document; everything else is $setOnInsert.
+    initial = new_todo.model_dump(
+        exclude={"list_id", "request_id", "title", "body", "due_at", "remind_at", "account_id", "reminder"}
+    )
     if account_id is not None:
         initial["account_id"] = account_id
     if reminder is not None:
