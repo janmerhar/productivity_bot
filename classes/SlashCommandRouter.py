@@ -8,6 +8,7 @@ from discord import app_commands
 
 from classes.OpenAIFunctions import OpenAIFunctions, DEFAULT_OPENAI_MODEL
 from config.env import settings
+from schemas.ai_responses import CommandQueryPayload
 from services.error_reporting import UserVisibleError, ValidationError
 from services.visibility import visibility_value_from_ephemeral
 
@@ -84,7 +85,7 @@ class SlashCommandRouter:
 
     def _parse_query(
         self, query: str, catalog: List[Dict[str, Any]]
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[CommandQueryPayload]:
         api_key = settings.openai_api_key
         if not api_key:
             return None
@@ -112,14 +113,7 @@ class SlashCommandRouter:
         if not payload:
             return None
 
-        command = payload.get("command")
-        args = payload.get("arguments", {})
-        if command is not None:
-            command = str(command).strip()
-        if not isinstance(args, dict):
-            args = {}
-
-        return {"command": command, "arguments": args}
+        return OpenAIFunctions._validate_payload(CommandQueryPayload, payload)
 
     @staticmethod
     def _unwrap_optional(annotation: Any) -> Any:
@@ -294,8 +288,8 @@ class SlashCommandRouter:
                 ephemeral=ephemeral_default,
             )
 
-        command_name = payload.get("command") or ""
-        args = payload.get("arguments", {})
+        command_name = payload.command or ""
+        args = payload.arguments
         if not command_name:
             raise UserVisibleError(
                 "I could not find a matching command for that request.",

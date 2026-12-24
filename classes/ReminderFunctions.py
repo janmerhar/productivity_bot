@@ -577,9 +577,8 @@ class ReminderFunctions:
         if not payload:
             return None
 
-        kind = str(payload.get("kind") or "").strip().lower()
-        if kind == "cron":
-            cron_expression = str(payload.get("cron") or "").strip()
+        if payload.kind == "cron":
+            cron_expression = payload.cron or ""
             if not is_valid_cron_expression(cron_expression):
                 return None
             return (
@@ -587,10 +586,10 @@ class ReminderFunctions:
                 f"`{raw_schedule}` (Cron: `{cron_expression}`)",
             )
 
-        if kind != "datetime":
+        if payload.kind != "datetime":
             return None
 
-        raw_datetime = str(payload.get("datetime") or "").strip()
+        raw_datetime = payload.datetime or ""
         if not raw_datetime:
             return None
 
