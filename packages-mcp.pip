@@ -6,3 +6,5 @@ cryptography>=43
 pymongo
 dnspython>=2.4
 pydantic-settings>=2.0
+croniter>=6,<7
+tzdata; sys_platform == "win32"
