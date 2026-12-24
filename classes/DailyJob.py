@@ -192,7 +192,7 @@ class DailyJob:
 
         result = mongo_db["tasks"].update_one(
             filter_query,
-            {"$set": set_fields},
+            {"$set": set_fields, "$inc": {"revision": 1}},
         )
         return result.matched_count > 0
 

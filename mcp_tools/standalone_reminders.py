@@ -1,4 +1,5 @@
 import logging
+import re
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -15,6 +16,7 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from mcp_tools import reminder_jobs
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
 from mcp_tools.common import (
@@ -51,6 +53,7 @@ from mcp_tools.standalone_schedule import (
 )
 from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
 from services.todo_service import _check_text
+from services.timezone_settings import normalize_timezone
 
 
 logger = logging.getLogger(__name__)
@@ -103,6 +106,22 @@ Until = Annotated[
     Field(description=_UNTIL_DESCRIPTION),
 ]
 OptionalUntil = Annotated[Until | None, Field(description=_UNTIL_DESCRIPTION)]
+_SORT_DESCRIPTION = "Sort reminders by creation time, oldest first or newest first."
+ReminderSort = Annotated[
+    Literal["ascending", "descending"],
+    Field(description=_SORT_DESCRIPTION),
+]
+SearchQuery = Annotated[
+    str,
+    Field(
+        max_length=100,
+        description="Case-insensitive text filter across title, description, schedule and ID.",
+    ),
+]
+OptionalSearchQuery = Annotated[
+    SearchQuery | None,
+    Field(description="Optional search filter."),
+]
 
 
 def owned_reminder(db: Database, owner: ObjectId | None, reminder_id: str) -> dict:
@@ -295,6 +314,110 @@ def deliver_standalone(
     return attempted
 
 
+def _saved_timezone(
+    settings_db: Database,
+    owner_key: int | ObjectId | None,
+    account: ObjectId | None,
+) -> str | None:
+    if owner_key is None:
+        return None
+    query = (
+        {"user_id": owner_key}
+        if isinstance(owner_key, int)
+        else {"account_id": account}
+    )
+    record = settings_db.user_settings.find_one(query, {"timezone": 1})
+    raw = record.get("timezone") if record else None
+    return normalize_timezone(raw) if isinstance(raw, str) else None
+
+
+def _merged_reminder_schedule(
+    current: dict,
+    remind_at: str | None,
+    cron: str | None,
+    timezone: str | None,
+    expires_at: str | None,
+    default_timezone: str | None,
+) -> dict:
+    effective_timezone = timezone
+    if (
+        remind_at is None
+        and cron is not None
+        and timezone is None
+        and (current.get("cron") is None or not current.get("timezone"))
+    ):
+        effective_timezone = default_timezone
+    return _merged_schedule(
+        current,
+        remind_at,
+        cron,
+        effective_timezone,
+        expires_at,
+    )
+
+
+def _duplicate_standalone(
+    db: Database,
+    item: dict,
+    request_id: str,
+    now: datetime,
+) -> Reminder:
+    source_id = str(item["_id"])
+    existing = db.mcp_reminders.find_one({
+        "owner": item["owner"],
+        "request_id": request_id,
+    })
+    if existing is not None:
+        if existing.get("duplicate_of") == source_id:
+            return public_reminder(existing)
+        raise ToolError("This request_id is already used for a different reminder.")
+    schedule = dict(item["schedule"])
+    paused_until = stored_time(item.get("paused_until"))
+    paused = item["status"] == "paused" and (
+        paused_until is None or paused_until > now
+    )
+    if not paused:
+        paused_until = None
+    next_start = paused_until if paused and paused_until else now
+    when = next_occurrence(schedule, next_start)
+    if when is None:
+        raise ToolError("Choose a future reminder time before expiration.")
+    subscription = require_subscription(db, item["owner"], now)
+    delivery = occurrence(subscription, when)
+    if paused:
+        delivery["state"] = "paused"
+        if paused_until is not None:
+            delivery["next_attempt_at"] = paused_until
+    request = {
+        "owner": item["owner"],
+        "request_id": request_id,
+        "title": item["title"],
+        "description": item.get("description"),
+        "schedule": schedule,
+        "duplicate_of": source_id,
+    }
+    duplicate = {
+        **request,
+        "request": dict(request),
+        "revision": 0,
+        "status": "paused" if paused else "active",
+        "next_occurrence": when,
+        "paused_until": paused_until,
+        "delivery": delivery,
+    }
+    try:
+        db.mcp_reminders.insert_one(duplicate)
+    except DuplicateKeyError:
+        existing = db.mcp_reminders.find_one({
+            "owner": item["owner"],
+            "request_id": request_id,
+        })
+        if existing is not None and existing.get("duplicate_of") == source_id:
+            return public_reminder(existing)
+        raise ToolError("This request_id is already used for a different reminder.") from None
+    return public_reminder(duplicate)
+
+
 def register_reminder_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity],
     *, discord_db: Database | None = None,
@@ -308,8 +431,8 @@ def register_reminder_tools(
         with todo_account(
             current_identity, db, discord_db, write=write, create=create,
             unavailable="Reminder database unavailable.", before=ensure_index,
-        ) as (_, _, owner):
-            yield owner
+        ) as resolved:
+            yield resolved
 
     @mcp.tool(title="Create Reminder", annotations=CREATE)
     def create_reminder(
@@ -323,36 +446,57 @@ def register_reminder_tools(
         """Create a personal reminder using remind_at (offset-aware ISO) or five-field cron
         with an IANA timezone. Clarify ambiguous times before calling. Return the interpreted
         schedule for the user to check. expires_at excludes occurrences at or after that time.
-        Monitor standalone reminders first. Generate a fresh UUID request_id and reuse it
-        only for retries. Title and description together allow 800 characters.
+        Linked Discord accounts schedule a Discord DM reminder; otherwise monitor standalone
+        reminders first. Generate a fresh UUID request_id and reuse it only for retries.
+        Title and description together allow 800 characters.
         """
         title = title.strip()
         description = (description or "").strip() or None
-        schedule = schedule_values(remind_at, cron, timezone, expires_at)
-        with account(write=True, create=True) as owner:
+        with account(write=True, create=True) as (storage_db, owner_key, account_id):
             _check_text(title, description)
+            default_timezone = None
+            if remind_at is None and cron is not None and timezone is None:
+                default_timezone = _saved_timezone(storage_db, owner_key, account_id)
+            schedule = schedule_values(
+                remind_at,
+                cron,
+                default_timezone if timezone is None else timezone,
+                expires_at,
+            )
+            now = _now()
+            if isinstance(owner_key, int):
+                return reminder_jobs.create_discord_reminder(
+                    storage_db,
+                    owner_key,
+                    account_id,
+                    title=title,
+                    description=description,
+                    schedule=schedule,
+                    request_id=request_id,
+                    now=now,
+                )
+            owner = owner_key
             request = {
                 "owner": owner, "request_id": request_id, "title": title,
                 "description": description, "schedule": schedule,
             }
-            existing = db.mcp_reminders.find_one({"owner": owner, "request_id": request_id})
+            existing = storage_db.mcp_reminders.find_one({"owner": owner, "request_id": request_id})
             if existing:
                 if existing["request"] == request:
                     return public_reminder(existing)
                 raise ToolError("This request_id is already used for a different reminder.")
-            now = _now()
             when = next_occurrence(schedule, now)
             if when is None:
                 raise ToolError("Choose a future reminder time before expiration.")
-            subscription = require_subscription(db, owner, now)
+            subscription = require_subscription(storage_db, owner, now)
             item = {
                 **request, "request": request, "revision": 0, "status": "active",
                 "next_occurrence": when, "delivery": occurrence(subscription, when),
             }
             try:
-                db.mcp_reminders.insert_one(item)
+                storage_db.mcp_reminders.insert_one(item)
             except DuplicateKeyError:
-                existing = db.mcp_reminders.find_one({"owner": owner, "request_id": request_id})
+                existing = storage_db.mcp_reminders.find_one({"owner": owner, "request_id": request_id})
                 if existing and existing["request"] == request:
                     return public_reminder(existing)
                 raise ToolError("This request_id is already used for a different reminder.") from None
@@ -363,22 +507,61 @@ def register_reminder_tools(
         status: ReminderStatusFilter = "all",
         limit: Limit = 50,
         offset: Offset = 0,
+        query: OptionalSearchQuery = None,
+        sort: ReminderSort = "descending",
     ) -> ReminderPage:
-        """List personal standalone reminders, newest first. Increase offset to page."""
-        with account() as owner:
-            query = {"owner": owner}
-            if owner is None:
+        """List personal reminders, newest first by default. Filter by status or search text,
+        choose ascending or descending creation order, and increase offset to page.
+        """
+        with account() as (storage_db, owner_key, account_id):
+            if owner_key is None:
                 return {"items": [], "has_more": False}
+            if isinstance(owner_key, int):
+                return reminder_jobs.list_discord_reminders(
+                    storage_db,
+                    owner_key,
+                    status=status,
+                    query=query,
+                    sort=sort,
+                    limit=limit,
+                    offset=offset,
+                    now=_now(),
+                )
+            mongo_query = {"owner": owner_key}
             if status != "all":
-                query["status"] = status
-            items = list(db.mcp_reminders.find(query).sort("_id", -1).skip(offset).limit(limit + 1))
+                mongo_query["status"] = status
+            search = (query or "").strip()
+            if search:
+                pattern = {"$regex": re.escape(search), "$options": "i"}
+                clauses = [
+                    {"title": pattern},
+                    {"description": pattern},
+                    {"schedule.remind_at": pattern},
+                    {"schedule.cron": pattern},
+                    {"schedule.timezone": pattern},
+                    {"schedule.expires_at": pattern},
+                ]
+                if ObjectId.is_valid(search):
+                    clauses.append({"_id": ObjectId(search)})
+                mongo_query["$or"] = clauses
+            direction = 1 if sort == "ascending" else -1
+            items = list(
+                storage_db.mcp_reminders.find(mongo_query)
+                .sort("_id", direction)
+                .skip(offset)
+                .limit(limit + 1)
+            )
             return {"items": [public_reminder(item) for item in items[:limit]], "has_more": len(items) > limit}
 
     @mcp.tool(title="Get Reminder", annotations=READ)
     def get_reminder(reminder_id: ReminderId) -> Reminder:
-        """Get a personal standalone reminder by ID, including its interpreted schedule."""
-        with account() as owner:
-            return public_reminder(owned_reminder(db, owner, reminder_id))
+        """Get a personal reminder by ID, including its interpreted schedule."""
+        with account() as (storage_db, owner_key, account_id):
+            if isinstance(owner_key, int):
+                return reminder_jobs.get_discord_reminder(
+                    storage_db, owner_key, reminder_id, _now(),
+                )
+            return public_reminder(owned_reminder(storage_db, owner_key, reminder_id))
 
     @mcp.tool(title="Update Reminder", annotations=UPDATE)
     def update_reminder(
@@ -390,21 +573,51 @@ def register_reminder_tools(
         """Edit a personal reminder. Omit unchanged fields. An empty description clears it.
         Set remind_at to a future offset-aware ISO timestamp to replace the schedule.
         """
-        with account(write=True) as owner:
-            item = owned_reminder(db, owner, reminder_id)
+        schedule_input = any(
+            value is not None
+            for value in (remind_at, cron, timezone, expires_at)
+        )
+        with account(write=True) as (storage_db, owner_key, account_id):
+            default_timezone = (
+                _saved_timezone(storage_db, owner_key, account_id)
+                if schedule_input
+                else None
+            )
+            if isinstance(owner_key, int):
+                return reminder_jobs.update_discord_reminder(
+                    storage_db,
+                    owner_key,
+                    reminder_id,
+                    title=title,
+                    description=description,
+                    remind_at=remind_at,
+                    cron=cron,
+                    timezone=timezone,
+                    expires_at=expires_at,
+                    default_timezone=default_timezone,
+                    now=_now(),
+                )
+            item = owned_reminder(storage_db, owner_key, reminder_id)
             changes = {}
             if title is not None:
                 changes["title"] = title.strip()
             if description is not None:
                 changes["description"] = description.strip() or None
             _check_text(changes.get("title", item["title"]), changes.get("description", item["description"]))
-            schedule = _merged_schedule(item["schedule"], remind_at, cron, timezone, expires_at)
+            schedule = _merged_reminder_schedule(
+                item["schedule"],
+                remind_at,
+                cron,
+                timezone,
+                expires_at,
+                default_timezone,
+            )
             if schedule != item["schedule"]:
                 now = _now()
                 when = next_occurrence(schedule, now)
                 if when is None:
                     raise ToolError("Choose a future reminder time before expiration.")
-                subscription = require_subscription(db, owner, now)
+                subscription = require_subscription(storage_db, owner_key, now)
                 if subscription["_id"] != item["delivery"]["subscription_id"] or subscription["generation"] != item["delivery"]["generation"]:
                     raise ToolError("Monitoring changed. Create a new reminder in this chat.")
                 delivery = occurrence(subscription, when)
@@ -415,7 +628,7 @@ def register_reminder_tools(
                     if item.get("paused_until"):
                         delivery["next_attempt_at"] = item["paused_until"]
                 changes.update(schedule=schedule, next_occurrence=when, delivery=delivery, status=status)
-            return public_reminder(conditional_change(db, item, changes))
+            return public_reminder(conditional_change(storage_db, item, changes))
 
     @mcp.tool(title="Delete Reminder", annotations=DESTRUCTIVE)
     def delete_reminder(
@@ -424,14 +637,22 @@ def register_reminder_tools(
         """Permanently delete a personal reminder. Show it and ask for confirmation first.
         Pass its revision and confirm=true only after explicit user confirmation.
         """
-        with account(write=True) as owner:
-            item = owned_reminder(db, owner, reminder_id)
+        with account(write=True) as (storage_db, owner_key, account_id):
+            if isinstance(owner_key, int):
+                return reminder_jobs.delete_discord_reminder(
+                    storage_db,
+                    owner_key,
+                    reminder_id,
+                    revision=revision,
+                    confirm=confirm,
+                )
+            item = owned_reminder(storage_db, owner_key, reminder_id)
             if not confirm:
                 raise ToolError("Confirm permanent deletion of this specific reminder first.")
             if revision != item["revision"]:
                 raise ToolError("Reminder changed. Refresh and confirm deletion again.")
-            result = db.mcp_reminders.delete_one({
-                "_id": item["_id"], "owner": owner, "revision": revision,
+            result = storage_db.mcp_reminders.delete_one({
+                "_id": item["_id"], "owner": owner_key, "revision": revision,
             })
             if not result.deleted_count:
                 raise ToolError("Reminder changed. Refresh and confirm deletion again.")
@@ -440,43 +661,108 @@ def register_reminder_tools(
     @mcp.tool(title="Pause Reminder", annotations=UPDATE)
     def pause_reminder(reminder_id: ReminderId, until: OptionalUntil = None) -> Reminder:
         """Pause one reminder indefinitely or until a future offset-aware ISO timestamp."""
-        with account(write=True) as owner:
-            return public_reminder(_pause_reminder(db, owned_reminder(db, owner, reminder_id), until))
+        with account(write=True) as (storage_db, owner_key, account_id):
+            if isinstance(owner_key, int):
+                return reminder_jobs.pause_discord_reminder(
+                    storage_db,
+                    owner_key,
+                    reminder_id,
+                    until=until,
+                    now=_now(),
+                )
+            return public_reminder(
+                _pause_reminder(
+                    storage_db,
+                    owned_reminder(storage_db, owner_key, reminder_id),
+                    until,
+                )
+            )
 
     @mcp.tool(title="Resume Reminder", annotations=UPDATE)
     def resume_reminder(reminder_id: ReminderId) -> Reminder:
         """Resume a paused reminder. Skip missed recurring runs. Past one-time reminders expire."""
-        with account(write=True) as owner:
-            item = owned_reminder(db, owner, reminder_id)
+        with account(write=True) as (storage_db, owner_key, account_id):
+            if isinstance(owner_key, int):
+                return reminder_jobs.resume_discord_reminder(
+                    storage_db,
+                    owner_key,
+                    reminder_id,
+                    now=_now(),
+                )
+            item = owned_reminder(storage_db, owner_key, reminder_id)
             if item["status"] != "paused":
                 return public_reminder(item)
-            return public_reminder(conditional_change(db, item, resumed_changes(db, item, _now())))
+            return public_reminder(
+                conditional_change(
+                    storage_db,
+                    item,
+                    resumed_changes(storage_db, item, _now()),
+                )
+            )
 
     @mcp.tool(title="Pause All Reminders", annotations=UPDATE)
     def pause_all_reminders(until: OptionalUntil = None) -> ChangedCount:
-        """Pause all active personal standalone reminders, optionally until a future ISO time."""
-        if until and parse_time(until) <= _now():
+        """Pause all active personal reminders, optionally until a future ISO time."""
+        now = _now()
+        if until and parse_time(until) <= now:
             raise ToolError("Choose a future pause end.")
-        with account(write=True) as owner:
+        with account(write=True) as (storage_db, owner_key, account_id):
+            if isinstance(owner_key, int):
+                return reminder_jobs.pause_all_discord_reminders(
+                    storage_db,
+                    owner_key,
+                    until=until,
+                    now=now,
+                )
             count = 0
-            if owner is not None:
-                for item in db.mcp_reminders.find({"owner": owner, "status": "active"}):
-                    _pause_reminder(db, item, until)
+            if owner_key is not None:
+                for item in storage_db.mcp_reminders.find({"owner": owner_key, "status": "active"}):
+                    _pause_reminder(storage_db, item, until)
                     count += 1
             return {"changed_count": count}
 
     @mcp.tool(title="Resume All Reminders", annotations=UPDATE)
     def resume_all_reminders() -> BulkResumeResult:
-        """Resume all paused personal standalone reminders. Skip missed runs.
+        """Resume all paused personal reminders. Skip missed runs.
         Return skipped_count for reminders needing a monitoring change or a refreshed edit.
         """
-        with account(write=True) as owner:
+        with account(write=True) as (storage_db, owner_key, account_id):
+            now = _now()
+            if isinstance(owner_key, int):
+                return reminder_jobs.resume_all_discord_reminders(
+                    storage_db,
+                    owner_key,
+                    now=now,
+                )
             count = skipped = 0
-            if owner is not None:
-                for item in db.mcp_reminders.find({"owner": owner, "status": "paused"}):
+            if owner_key is not None:
+                for item in storage_db.mcp_reminders.find({"owner": owner_key, "status": "paused"}):
                     try:
-                        conditional_change(db, item, resumed_changes(db, item, _now()))
+                        conditional_change(
+                            storage_db,
+                            item,
+                            resumed_changes(storage_db, item, now),
+                        )
                         count += 1
                     except ToolError:
                         skipped += 1
             return {"changed_count": count, "skipped_count": skipped}
+
+    @mcp.tool(title="Duplicate Reminder", annotations=CREATE)
+    def duplicate_reminder(reminder_id: ReminderId, request_id: RequestId) -> Reminder:
+        """Duplicate a personal reminder with its message, schedule and expiry.
+        Generate a fresh request_id per duplicate and reuse it only for identical retries.
+        """
+        now = _now()
+        with account(write=True) as (storage_db, owner_key, account_id):
+            if isinstance(owner_key, int):
+                return reminder_jobs.duplicate_discord_reminder(
+                    storage_db,
+                    owner_key,
+                    account_id,
+                    reminder_id,
+                    request_id,
+                    now,
+                )
+            item = owned_reminder(storage_db, owner_key, reminder_id)
+            return _duplicate_standalone(storage_db, item, request_id, now)
