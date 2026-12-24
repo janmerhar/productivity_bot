@@ -1,12 +1,16 @@
+from pathlib import Path
+
 from pydantic import AnyHttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from config.mongo_env import MongoSettings
 
 DEVELOPMENT_USER_ID = "development"
 
 
 class McpSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=Path(__file__).resolve().parents[1] / ".env.mcp",
         env_file_encoding="utf-8",
         env_ignore_empty=True,
         extra="ignore",
@@ -17,8 +21,16 @@ class McpSettings(BaseSettings):
         hide_input_in_errors=True,
     )
 
-    mcp_mongo_uri: SecretStr
-    mcp_mongo_db: str
+    mcp_mongo_uri: SecretStr | None = None
+    mongo_db: str | None = None
+
+    @model_validator(mode="after")
+    def resolve_mongo(self):
+        overrides = {"mongo_uri": self.mcp_mongo_uri.get_secret_value()} if self.mcp_mongo_uri else {}
+        mongo = MongoSettings(**overrides)
+        self.mcp_mongo_uri = SecretStr(mongo.mongo_uri)
+        self.mongo_db = mongo.mongo_db
+        return self
 
 
 class WebhookSettings(BaseSettings):

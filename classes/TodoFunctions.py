@@ -9,7 +9,6 @@ from pymongo import ReturnDocument
 from classes.DailyJob import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from config.db import mongo_db
 from services.due_datetime import DueDateService
-from services.todo_service import list_personal
 from services.todo_service import guarded_item_update, guarded_item_delete, guarded_insert, guarded_lists, default_personal_list
 
 
@@ -1674,10 +1673,28 @@ class TodoFunctions:
         user_id: int,
         sort: str = "ascending",
     ) -> List[Dict[str, Any]]:
-        return [
-            TodoFunctions._item_with_list_context(item, todo_list)
-            for item, todo_list in list_personal(mongo_db, user_id, sort=sort)
-        ]
+        sort_direction = 1 if sort == "ascending" else -1
+        list_docs = list(
+            mongo_db["todo_lists"].find(
+                {"scope": "personal", "user_id": user_id},
+                {"_id": 1, "name": 1, "scope": 1, "list_type": 1, "user_id": 1},
+            )
+        )
+        list_map = TodoFunctions._list_map_by_id(list_docs)
+        if not list_map:
+            return []
+
+        cursor = (
+            mongo_db["todos"]
+            .find({"list_id": {"$in": list(list_map)}})
+            .sort("created_at", sort_direction)
+        )
+        items = []
+        for item in cursor:
+            list_id = item.get("list_id")
+            todo_list = list_map.get(list_id) if isinstance(list_id, ObjectId) else None
+            items.append(TodoFunctions._item_with_list_context(item, todo_list))
+        return items
 
     @staticmethod
     def autocomplete_items_for_scope(
