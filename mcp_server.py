@@ -25,13 +25,15 @@ from services.todo_service import ensure_mcp_indexes
 
 SERVER_VERSION = "0.1.0"
 SERVER_DESCRIPTION = (
-    "Private task management for personal todo lists, standalone reminders, Pomodoro timers, and settings."
+    "Private task management for personal todo lists, reminders, Pomodoro timers, and settings."
 )
 SERVER_INSTRUCTIONS = (
     "Use these tools only for the signed-in user's private tasks, lists, reminders, timers, and settings. "
     "Dates and times are returned in UTC unless an input takes a timezone or cron expression. "
     "Generate a fresh request_id for each intended creation and reuse it only for identical retries. "
     "Use get_settings and set_timezone to read or update the signed-in user's saved IANA timezone. "
+    "For linked Discord accounts, todo reminders and personal reminders use the shared Discord scheduler and DMs; "
+    "otherwise they require event monitoring. "
     "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
     "confirmation; pass the current revision and confirm=true only after the user agrees. "
     "If a tool reports that monitoring is required, subscribe to the relevant event in the current "
