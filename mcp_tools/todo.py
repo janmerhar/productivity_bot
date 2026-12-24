@@ -9,17 +9,18 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 from pymongo import ReturnDocument
 from pymongo.database import Database
-from pymongo.errors import DuplicateKeyError, PyMongoError
+from pymongo.errors import DuplicateKeyError
 
+from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
+from mcp_tools.common import CREATE, Description, Limit, MODIFY, Offset, READ, RequestId, Revision, Title
 from mcp_tools.reminders import (
     MONITOR_FIRST,
-    parse_time,
     reminder_changes,
     reminder_time,
     schedule_reminder,
-    stored_time,
 )
+from mcp_tools.time_utils import parse_time, stored_time
 from mcp_tools.todo_lists import (
     TodoList,
     TodoListPage,
@@ -29,15 +30,13 @@ from mcp_tools.todo_lists import (
     save_list,
 )
 from services.todo_service import (
-    TodoValidationError,
     _unchanged_item,
-    resolve_todo_account,
-    ensure_shared_indexes,
-    guarded_item_update,
     create_in_list,
     default_personal_list,
     delete_personal,
+    ensure_shared_indexes,
     get_personal,
+    guarded_item_update,
     list_items,
     list_personal,
     update_personal,
@@ -80,14 +79,7 @@ def _todo(item: dict, parent: dict) -> Todo:
     }
 
 
-READ = {"readOnlyHint": True, "openWorldHint": False, "destructiveHint": False}
-CREATE = {"readOnlyHint": False, "openWorldHint": False, "destructiveHint": False}
-MODIFY = {"readOnlyHint": False, "openWorldHint": False, "destructiveHint": True}
-Title = Annotated[str, Field(min_length=1, max_length=100)]
-Description = Annotated[str, Field(max_length=800)]
-Limit = Annotated[int, Field(ge=1, le=50)]
-Offset = Annotated[int, Field(ge=0, le=2147483647)]
-Minutes = Annotated[int, Field(ge=0, strict=True)]
+RemindBeforeMinutes = Annotated[int, Field(ge=0, strict=True)]
 
 
 def register_todo_tools(
@@ -100,18 +92,10 @@ def register_todo_tools(
     def account(
         *, write: bool = False, create: bool = False, for_list: bool = False, scheduling: bool = False
     ):
-        identity = current_identity()
-        if write and not identity.can_write:
-            raise ToolError("Task write access required.")
-        try:
-            with resolve_todo_account(mcp_db, identity, discord_db, create=create) as resolved:
-                yield from_account(resolved, write, for_list, scheduling)
-        except PyMongoError:
-            raise ToolError("Todo database unavailable.") from None
-        except TodoValidationError as exc:
-            raise ToolError(str(exc)) from None
+        with todo_account(current_identity, mcp_db, discord_db, write=write, create=create) as resolved:
+            yield _prepare_account(resolved, write=write, for_list=for_list, scheduling=scheduling)
 
-    def from_account(resolved, write, for_list, scheduling):
+    def _prepare_account(resolved, *, write: bool, for_list: bool, scheduling: bool):
         task_db, user_id, internal = resolved
         if user_id is None and scheduling:
             raise ToolError(MONITOR_FIRST)
@@ -200,11 +184,11 @@ def register_todo_tools(
     @mcp.tool(annotations=CREATE)
     def create_todo(
         title: Title,
-        request_id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")],
+        request_id: RequestId,
         description: Description | None = None,
         due_at: str | None = None,
         list_id: str | None = None,
-        remind_before_minutes: Minutes | None = None,
+        remind_before_minutes: RemindBeforeMinutes | None = None,
         remind_at: str | None = None,
     ) -> Todo:
         """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
@@ -263,7 +247,7 @@ def register_todo_tools(
         description: Description | None = None,
         due_at: str | None = None,
         list_id: str | None = None,
-        remind_before_minutes: Minutes | None = None,
+        remind_before_minutes: RemindBeforeMinutes | None = None,
         remind_at: str | None = None,
     ) -> Todo:
         """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
@@ -345,7 +329,7 @@ def register_todo_tools(
 
     @mcp.tool(annotations=MODIFY)
     def delete_todo(
-        todo_id: str, revision: Annotated[int, Field(ge=0)], confirm: bool = False
+        todo_id: str, revision: Revision, confirm: bool = False
     ) -> dict[str, str]:
         """Permanently delete one task. Ask the user to confirm the specific task first.
         Supply the revision shown and set confirm to true only after explicit confirmation.

@@ -1,84 +1,41 @@
+import logging
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from datetime import datetime, timedelta
+from threading import Event
+from typing import Literal
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bson import ObjectId
-from croniter import croniter
+from cryptography.fernet import InvalidToken
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import Field
 from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
-from mcp_tools.events import _now, active_reminder_subscription
-from mcp_tools.reminders import parse_time, stored_time
-from mcp_tools.todo import CREATE, MODIFY, READ, Description, Limit, Offset, Title
-from services.todo_service import _check_text, TodoValidationError, resolve_todo_account
+from mcp_tools.common import CREATE, Description, Limit, MODIFY, Offset, READ, RequestId, Revision, Title
+from mcp_tools.events import active_reminder_subscription, reminder_due_event
+from mcp_tools.reminder_delivery import (
+    RETRY_DELAYS,
+    delete_subscription,
+    retry_delay,
+    send_delivery,
+)
+from mcp_tools.standalone_schedule import (
+    merged_schedule as _merged_schedule,
+    next_occurrence,
+    occurrence,
+    public_reminder,
+    schedule_values,
+)
+from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
+from services.todo_service import _check_text
 
 
-def occurrence(subscription: dict, when: datetime) -> dict:
-    return {
-        "event_id": uuid4().hex, "subscription_id": subscription["_id"],
-        "generation": subscription["generation"], "state": "pending", "attempts": 0,
-        "next_attempt_at": when,
-    }
-
-
-def schedule_values(remind_at, cron, timezone, expires_at) -> dict:
-    if remind_at is not None:
-        if cron is not None or timezone is not None:
-            raise ToolError("Choose remind_at or cron with timezone.")
-        schedule = {"remind_at": parse_time(remind_at).isoformat()}
-    else:
-        if not cron or not timezone or len(cron.split()) != 5 or not croniter.is_valid(cron):
-            raise ToolError("Provide a five-field cron expression and IANA timezone.")
-        try:
-            ZoneInfo(timezone)
-        except (ValueError, ZoneInfoNotFoundError):
-            raise ToolError("Use a valid IANA timezone.") from None
-        schedule = {"cron": " ".join(cron.split()), "timezone": timezone}
-    schedule["expires_at"] = parse_time(expires_at).isoformat() if expires_at else None
-    return schedule
-
-
-def next_occurrence(schedule: dict, after: datetime) -> datetime | None:
-    if schedule.get("remind_at"):
-        candidate = parse_time(schedule["remind_at"])
-        if candidate <= after:
-            return None
-    else:
-        zone = ZoneInfo(schedule["timezone"])
-        # Iterate naive wall times so DST gaps and folds are resolved explicitly.
-        iterator = croniter(schedule["cron"], after.astimezone(zone).replace(tzinfo=None),
-                            max_years_between_matches=8)
-        try:
-            while True:
-                wall = iterator.get_next(datetime)
-                candidate = wall.replace(tzinfo=zone, fold=0).astimezone(UTC)
-                if candidate > after and candidate.astimezone(zone).replace(tzinfo=None) == wall:
-                    break
-        except ValueError:
-            raise ToolError("No matching cron occurrence within eight years.") from None
-    expiry = schedule.get("expires_at")
-    return None if expiry and candidate >= parse_time(expiry) else candidate
-
-
-def public_reminder(item: dict) -> dict:
-    when = stored_time(item.get("next_occurrence"))
-    return {
-        "id": str(item["_id"]), "revision": item["revision"],
-        "title": item["title"], "description": item.get("description"),
-        "status": item["status"], "next_occurrence": when.isoformat() if when else None,
-        "remind_at": item["schedule"].get("remind_at"),
-        "cron": item["schedule"].get("cron"), "timezone": item["schedule"].get("timezone"),
-        "expires_at": item["schedule"].get("expires_at"),
-        "paused_until": stored_time(item["paused_until"]).isoformat() if item.get("paused_until") else None,
-    }
+logger = logging.getLogger(__name__)
 
 
 def owned_reminder(db: Database, owner: ObjectId | None, reminder_id: str) -> dict:
@@ -133,29 +90,164 @@ def resumed_changes(db: Database, item: dict, now: datetime) -> dict:
             "delivery": occurrence(subscription, when)}
 
 
+def _pause_reminder(db: Database, item: dict, until: str | None) -> dict:
+    when = parse_time(until) if until else None
+    if when and when <= _now():
+        raise ToolError("Choose a future pause end.")
+    if item["status"] not in ("active", "paused"):
+        return item
+    if item["status"] == "paused" and stored_time(item.get("paused_until")) == when:
+        return item
+    delivery = {
+        **item["delivery"], "event_id": uuid4().hex, "state": "paused", "claim_token": None,
+    }
+    if when:
+        delivery["next_attempt_at"] = when
+    return conditional_change(db, item, {"status": "paused", "paused_until": when, "delivery": delivery})
+
+
+def _due_standalone_query(cutoff: datetime) -> dict:
+    return {"$or": [
+        {"status": "active", "delivery.state": "pending",
+         "delivery.next_attempt_at": {"$lte": cutoff}},
+        {"status": "paused", "paused_until": {"$type": "date", "$lte": cutoff},
+         "delivery.next_attempt_at": {"$lte": cutoff}},
+    ]}
+
+
+def deliver_standalone(
+    db: Database, now: datetime | None, send: Callable[[dict, dict], int],
+    *, stop: Event | None = None, now_fn: Callable[[], datetime] | None = None,
+) -> int:
+    clock = now_fn or _now
+    attempted = failed = 0
+    cutoff = now or clock()
+    for _ in range(50):
+        if stop and stop.is_set():
+            break
+        started = now or clock()
+        item = db.mcp_reminders.find_one_and_update(
+            _due_standalone_query(cutoff),
+            {"$set": {"delivery.claim_token": uuid4().hex,
+                      "delivery.next_attempt_at": started + timedelta(seconds=60)}},
+            sort=[("delivery.next_attempt_at", 1)], return_document=ReturnDocument.AFTER,
+        )
+        if not item:
+            break
+        delivery = item["delivery"]
+        claim = {
+            "_id": item["_id"], "owner": item["owner"], "revision": item["revision"],
+            "status": item["status"], "delivery.event_id": delivery["event_id"],
+            "delivery.claim_token": delivery["claim_token"],
+        }
+        try:
+            current = db.mcp_reminders.find_one(claim)
+            if not current:
+                continue
+            stamp = now or clock()
+            expiry = current["schedule"].get("expires_at")
+            if expiry and parse_time(expiry) <= stamp:
+                db.mcp_reminders.update_one(claim, {"$set": {
+                    "status": "expired", "next_occurrence": None,
+                    "delivery.state": "cancelled", "delivery.claim_token": None,
+                }})
+                continue
+            if item["status"] == "paused":
+                changes = resumed_changes(db, current, stamp)
+                db.mcp_reminders.update_one(claim, {"$set": changes})
+                continue
+            subscription = active_reminder_subscription(db, current["owner"], stamp)
+            if not subscription or (subscription["_id"], subscription["generation"]) != (
+                delivery["subscription_id"], delivery["generation"]
+            ):
+                db.mcp_reminders.update_one(claim, {"$set": {
+                    "status": "cancelled", "delivery.state": "cancelled",
+                }})
+                continue
+            scheduled = stored_time(current["next_occurrence"])
+            if current["schedule"].get("cron") and delivery["attempts"] == 0 and scheduled < stamp - timedelta(seconds=60):
+                future = next_occurrence(current["schedule"], stamp)
+                changes = (
+                    {"next_occurrence": future, "delivery": occurrence(subscription, future)}
+                    if future else {"status": "expired", "next_occurrence": None, "delivery.state": "cancelled"}
+                )
+                db.mcp_reminders.update_one(claim, {"$set": changes})
+                continue
+            if delivery["attempts"] > len(RETRY_DELAYS):
+                db.mcp_reminders.update_one(claim, {"$set": {"status": "failed", "delivery.state": "failed"}})
+                failed += 1
+                continue
+            ready = db.mcp_reminders.find_one_and_update(
+                {
+                    **{key: value for key, value in claim.items() if key != "revision"},
+                    "delivery.state": "pending", "delivery.next_attempt_at": {"$gt": now or clock()},
+                },
+                {"$inc": {"delivery.attempts": 1}},
+            )
+            if not ready:
+                continue
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
+            logger.warning("Standalone reminder verification unavailable. Deferring delivery.")
+            continue
+        except ToolError:
+            db.mcp_reminders.update_one(claim, {"$set": {"status": "cancelled", "delivery.state": "cancelled"}})
+            continue
+        attempted += 1
+        status = send_delivery(send, subscription, lambda: reminder_due_event(ready))
+        attempt = delivery["attempts"]
+        delay = retry_delay(status, attempt)
+        changes = {}
+        if 200 <= status < 300:
+            if ready["schedule"].get("cron"):
+                try:
+                    future = next_occurrence(ready["schedule"], now or clock())
+                    changes = (
+                        {"next_occurrence": future, "delivery": occurrence(subscription, future)}
+                        if future else {"status": "expired", "next_occurrence": None, "delivery.state": "accepted"}
+                    )
+                except ToolError:
+                    changes = {"status": "failed", "delivery.state": "failed"}
+            else:
+                changes = {"status": "delivered", "next_occurrence": None, "delivery.state": "accepted"}
+        elif delay is not None:
+            changes = {"delivery.next_attempt_at": (now or clock()) + delay}
+        else:
+            changes = {"status": "failed", "delivery.state": "failed"}
+        # Replacing delivery also removes the old lease, so do not $unset its child.
+        if "delivery" not in changes:
+            changes["delivery.claim_token"] = None
+        # A text edit during HTTP must not lose acceptance of this same occurrence.
+        outcome = {key: value for key, value in claim.items() if key != "revision"}
+        result = db.mcp_reminders.update_one(outcome, {"$set": changes})
+        if result.matched_count and changes.get("status") == "failed":
+            failed += 1
+            if status == 410:
+                delete_subscription(db.mcp_reminder_subscriptions, ready["owner"], subscription)
+    if failed:
+        logger.warning("Standalone reminder deliveries failed permanently: %d", failed)
+    return attempted
+
+
 def register_reminder_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity],
     *, discord_db: Database | None = None,
 ) -> None:
     @contextmanager
     def account(*, write=False, create=False):
-        identity = current_identity()
-        if write and not identity.can_write:
-            raise ToolError("Task write access required.")
-        try:
+        def ensure_index():
             if create:
                 db.mcp_reminders.create_index([("owner", 1), ("request_id", 1)], unique=True)
-            with resolve_todo_account(db, identity, discord_db, create=create) as (_, _, owner):
-                yield owner
-        except PyMongoError:
-            raise ToolError("Reminder database unavailable.") from None
-        except TodoValidationError as exc:
-            raise ToolError(str(exc)) from None
+
+        with todo_account(
+            current_identity, db, discord_db, write=write, create=create,
+            unavailable="Reminder database unavailable.", before=ensure_index,
+        ) as (_, _, owner):
+            yield owner
 
     @mcp.tool(annotations=CREATE)
     def create_reminder(
         title: Title,
-        request_id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")],
+        request_id: RequestId,
         remind_at: str | None = None,
         description: Description | None = None,
         cron: str | None = None, timezone: str | None = None, expires_at: str | None = None,
@@ -237,34 +329,28 @@ def register_reminder_tools(
             if description is not None:
                 changes["description"] = description.strip() or None
             _check_text(changes.get("title", item["title"]), changes.get("description", item["description"]))
-            if any(value is not None for value in (remind_at, cron, timezone, expires_at)):
-                old = item["schedule"]
-                schedule = schedule_values(
-                    remind_at if remind_at is not None else (old.get("remind_at") if cron is None and timezone is None else None),
-                    cron if cron is not None else (old.get("cron") if remind_at is None else None),
-                    timezone if timezone is not None else (old.get("timezone") if remind_at is None else None),
-                    expires_at if expires_at is not None else old.get("expires_at"),
-                )
-                if schedule != item["schedule"]:
-                    now = _now()
-                    when = next_occurrence(schedule, now)
-                    if when is None:
-                        raise ToolError("Choose a future reminder time before expiration.")
-                    subscription = require_subscription(db, owner, now)
-                    if subscription["_id"] != item["delivery"]["subscription_id"] or subscription["generation"] != item["delivery"]["generation"]:
-                        raise ToolError("Monitoring changed. Create a new reminder in this chat.")
-                    changes.update(schedule=schedule, next_occurrence=when,
-                                   delivery=occurrence(subscription, when), status="active")
-                    if item["status"] == "paused":
-                        changes["status"] = "paused"
-                        changes["delivery"]["state"] = "paused"
-                        if item.get("paused_until"):
-                            changes["delivery"]["next_attempt_at"] = item["paused_until"]
+            schedule = _merged_schedule(item["schedule"], remind_at, cron, timezone, expires_at)
+            if schedule != item["schedule"]:
+                now = _now()
+                when = next_occurrence(schedule, now)
+                if when is None:
+                    raise ToolError("Choose a future reminder time before expiration.")
+                subscription = require_subscription(db, owner, now)
+                if subscription["_id"] != item["delivery"]["subscription_id"] or subscription["generation"] != item["delivery"]["generation"]:
+                    raise ToolError("Monitoring changed. Create a new reminder in this chat.")
+                delivery = occurrence(subscription, when)
+                status = "active"
+                if item["status"] == "paused":
+                    status = "paused"
+                    delivery["state"] = "paused"
+                    if item.get("paused_until"):
+                        delivery["next_attempt_at"] = item["paused_until"]
+                changes.update(schedule=schedule, next_occurrence=when, delivery=delivery, status=status)
             return public_reminder(conditional_change(db, item, changes))
 
     @mcp.tool(annotations=MODIFY)
     def delete_reminder(
-        reminder_id: str, revision: Annotated[int, Field(ge=0)], confirm: bool = False,
+        reminder_id: str, revision: Revision, confirm: bool = False,
     ) -> dict:
         """Permanently delete a personal reminder. Show it and ask for confirmation first.
         Pass its revision and confirm=true only after explicit user confirmation.
@@ -282,26 +368,11 @@ def register_reminder_tools(
                 raise ToolError("Reminder changed. Refresh and confirm deletion again.")
             return {"deleted_id": reminder_id}
 
-    def pause(item, until):
-        when = parse_time(until) if until else None
-        if when and when <= _now():
-            raise ToolError("Choose a future pause end.")
-        if item["status"] not in ("active", "paused"):
-            return item
-        if item["status"] == "paused" and stored_time(item.get("paused_until")) == when:
-            return item
-        delivery = {
-            **item["delivery"], "event_id": uuid4().hex, "state": "paused", "claim_token": None,
-        }
-        if when:
-            delivery["next_attempt_at"] = when
-        return conditional_change(db, item, {"status": "paused", "paused_until": when, "delivery": delivery})
-
     @mcp.tool(annotations=MODIFY)
     def pause_reminder(reminder_id: str, until: str | None = None) -> dict:
         """Pause one reminder indefinitely or until a future offset-aware ISO timestamp."""
         with account(write=True) as owner:
-            return public_reminder(pause(owned_reminder(db, owner, reminder_id), until))
+            return public_reminder(_pause_reminder(db, owned_reminder(db, owner, reminder_id), until))
 
     @mcp.tool(annotations=MODIFY)
     def resume_reminder(reminder_id: str) -> dict:
@@ -321,7 +392,7 @@ def register_reminder_tools(
             count = 0
             if owner is not None:
                 for item in db.mcp_reminders.find({"owner": owner, "status": "active"}):
-                    pause(item, until)
+                    _pause_reminder(db, item, until)
                     count += 1
             return {"changed_count": count}
 

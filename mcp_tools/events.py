@@ -4,7 +4,6 @@ import json
 import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 
 from bson import ObjectId
 from cryptography.fernet import Fernet, InvalidToken
@@ -14,155 +13,31 @@ from fastmcp.server.dependencies import get_access_token
 from mcp import Method
 from mcp.shared.exceptions import MCPError
 from mcp.types import EmptyResult
-from pydantic import BaseModel, Field, SecretStr, field_validator
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from config.mcp_env import WebhookSettings
 from mcp_tools.auth import Identity
-from mcp_tools.webhook import signing_key, verify_callback
+from mcp_tools.event_catalog import (
+    POMODORO_COMPLETED,
+    REMINDER_DUE,
+    TODO_DUE,
+    Callback,
+    EventCatalog,
+    EventParams,
+    SignedCallback,
+    Subscribe,
+    Subscription,
+    Unsubscribe,
+    _EVENT_COLLECTIONS,
+    pomodoro_completed_event,
+    reminder_due_event,
+    subscription_collection,
+    todo_due_event,
+)
+from mcp_tools.time_utils import utc_now as _now
+from mcp_tools.webhook import verify_callback
 from services.todo_service import account_id
-
-
-class EventParams(BaseModel, extra="forbid"):
-    meta: dict | None = Field(default=None, alias="_meta")
-
-
-class EventCatalog(BaseModel):
-    events: list[dict]
-
-
-class Callback(BaseModel, extra="forbid"):
-    mode: Literal["webhook"]
-    url: str = Field(min_length=1, max_length=8192, repr=False)
-
-
-class SignedCallback(Callback):
-    secret: SecretStr
-
-    @field_validator("secret")
-    @classmethod
-    def valid_secret(cls, value: SecretStr) -> SecretStr:
-        signing_key(value.get_secret_value())
-        return value
-
-
-class Unsubscribe(EventParams):
-    name: Literal["todo.due", "reminder.due", "pomodoro.completed"]
-    arguments: dict = Field(default_factory=dict, max_length=0)
-    delivery: Callback
-
-
-class Subscribe(Unsubscribe):
-    delivery: SignedCallback
-    cursor: None = None
-    ttl_ms: int | None = Field(default=None, alias="ttlMs", strict=True, gt=0)
-
-
-class Subscription(BaseModel):
-    id: str
-    refresh_before: datetime = Field(alias="refreshBefore")
-    cursor: None
-    truncated: bool = False
-
-
-TODO_DUE = {
-    "name": "todo.due",
-    "description": "A scheduled reminder for a personal task is due. Both times are UTC.",
-    "delivery": ["webhook"],
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    "payloadSchema": {
-        "type": "object",
-        "properties": {
-            "todo_id": {"type": "string"},
-            "title": {"type": "string"},
-            "due_at": {"type": "string", "format": "date-time"},
-            "remind_at": {"type": "string", "format": "date-time"},
-        },
-        "required": ["todo_id", "title", "due_at", "remind_at"],
-        "additionalProperties": False,
-    },
-}
-
-REMINDER_DUE = {
-    "name": "reminder.due",
-    "description": "A scheduled personal standalone reminder is due.",
-    "delivery": ["webhook"],
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    "payloadSchema": {
-        "type": "object",
-        "properties": {
-            "reminder_id": {"type": "string"}, "title": {"type": "string"},
-            "scheduled_at": {"type": "string", "format": "date-time"},
-        },
-        "required": ["reminder_id", "title", "scheduled_at"],
-        "additionalProperties": False,
-    },
-}
-
-
-POMODORO_COMPLETED = {
-    "name": "pomodoro.completed",
-    "description": "A personal focus or break phase has completed at its scheduled UTC end.",
-    "delivery": ["webhook"],
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    "payloadSchema": {
-        "type": "object",
-        "properties": {
-            "session_id": {"type": "string"}, "mode": {"type": "string", "enum": ["focus", "break"]},
-            "completed_at": {"type": "string", "format": "date-time"},
-        },
-        "required": ["session_id", "mode", "completed_at"], "additionalProperties": False,
-    },
-}
-
-
-def subscription_collection(db: Database, name: str):
-    collections = {
-        "todo.due": "mcp_subscriptions", "reminder.due": "mcp_reminder_subscriptions",
-        "pomodoro.completed": "mcp_pomodoro_subscriptions",
-    }
-    if name not in collections:
-        raise ValueError("Unknown event name.")
-    return db[collections[name]]
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
-
-
-def todo_due_event(item: dict, due_at: datetime, remind_at: datetime) -> dict:
-    return {
-        "eventId": item["reminder"]["event_id"],
-        "name": TODO_DUE["name"],
-        "timestamp": remind_at.isoformat(),
-        "cursor": None,
-        "data": {
-            "todo_id": str(item["_id"]),
-            "title": item["title"],
-            "due_at": due_at.isoformat(),
-            "remind_at": remind_at.isoformat(),
-        },
-    }
-
-
-def reminder_due_event(item: dict) -> dict:
-    when = item["next_occurrence"].replace(tzinfo=UTC).isoformat()
-    return {
-        "eventId": item["delivery"]["event_id"], "name": REMINDER_DUE["name"],
-        "timestamp": when, "cursor": None,
-        "data": {"reminder_id": str(item["_id"]), "title": item["title"], "scheduled_at": when},
-    }
-
-
-def pomodoro_completed_event(notification: dict) -> dict:
-    when = notification["completed_at"].replace(tzinfo=UTC).isoformat()
-    return {
-        "eventId": notification["event_id"], "name": POMODORO_COMPLETED["name"],
-        "timestamp": when, "cursor": None,
-        "data": {"session_id": notification["session_id"], "mode": notification["mode"],
-                 "completed_at": when},
-    }
 
 
 def _subscription_id(identity: Identity, params: Unsubscribe) -> str:
@@ -204,6 +79,16 @@ def active_reminder_subscription(db: Database, user_id: ObjectId, now: datetime)
     return active_subscription(db, user_id, now, name="reminder.due")
 
 
+def _require_todo_link(db: Database, identity: Identity, user_id: ObjectId | None) -> None:
+    binding = (
+        db.account_identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}})
+        if user_id else None
+    )
+    if binding and binding.get("discord_link_state") in ("active", "migrating"):
+        if binding.get("discord_link_state") != "active" or identity.discord_user_id != binding["discord_user_id"]:
+            raise MCPError(-32602, "Reconnect with the approved Discord sharing consent before monitoring shared tasks.")
+
+
 def _subscribe(
     db: Database,
     identity: Identity,
@@ -214,10 +99,8 @@ def _subscribe(
     now = _now()
     # Using the account as _id enforces one chat and allows atomic replacement after expiry.
     user_id = account_id(db, identity.issuer, identity.subject, create=False)
-    binding = db.account_identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}}) if user_id else None
-    if params.name == "todo.due" and binding and binding.get("discord_link_state") in ("active", "migrating"):
-        if binding.get("discord_link_state") != "active" or identity.discord_user_id != binding["discord_user_id"]:
-            raise MCPError(-32602, "Reconnect with the approved Discord sharing consent before monitoring shared tasks.")
+    if params.name == "todo.due":
+        _require_todo_link(db, identity, user_id)
     collection = subscription_collection(db, params.name)
     old = collection.find_one({"_id": user_id}) if user_id else None
     subscription_id = _subscription_id(identity, params)
@@ -284,8 +167,11 @@ def _unsubscribe(db: Database, identity: Identity, params: Unsubscribe) -> Empty
     return EmptyResult()
 
 
-def register_events(mcp: FastMCP, db: Database, current_identity: Callable[[], Identity]) -> None:
-    key = WebhookSettings().mcp_webhook_key
+def register_events(
+    mcp: FastMCP, db: Database, current_identity: Callable[[], Identity],
+    *, webhook_key: SecretStr | None = None,
+) -> None:
+    key = webhook_key if webhook_key is not None else WebhookSettings().mcp_webhook_key
     if not key:
         return
     cipher = Fernet(key.get_secret_value())

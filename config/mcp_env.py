@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from config.mongo_env import MongoSettings
 
 
-class McpSettings(BaseSettings):
+class McpEnvSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[1] / ".env.mcp",
         env_file_encoding="utf-8",
@@ -19,6 +19,8 @@ class McpSettings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+
+class McpSettings(McpEnvSettings):
     mongo_uri: SecretStr | None = None
 
     @model_validator(mode="after")
@@ -29,9 +31,7 @@ class McpSettings(BaseSettings):
         return self
 
 
-class WebhookSettings(BaseSettings):
-    model_config = McpSettings.model_config
-
+class WebhookSettings(McpEnvSettings):
     mcp_webhook_key: SecretStr | None = None
 
 

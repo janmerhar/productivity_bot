@@ -1,7 +1,7 @@
 import argparse
 import asyncio
-from collections.abc import Callable
-from contextlib import ExitStack, asynccontextmanager
+from collections.abc import Callable, Sequence
+from contextlib import asynccontextmanager
 from threading import Event
 
 from fastmcp import FastMCP
@@ -22,6 +22,28 @@ from mcp_tools.todo import register_todo_tools
 from services.todo_service import ensure_mcp_indexes
 
 
+def register_tools(
+    mcp: FastMCP, db: Database, current_identity: Callable[[], Identity], *, discord_db: Database,
+) -> None:
+    register_todo_tools(mcp, db, current_identity, discord_db=discord_db)
+    register_reminder_tools(mcp, db, current_identity, discord_db=discord_db)
+    register_pomodoro_tools(mcp, db, current_identity, discord_db=discord_db)
+
+
+def _worker_lifespan(db: Database, discord_db: Database):
+    @asynccontextmanager
+    async def lifespan(server):
+        stop = Event()
+        worker = asyncio.create_task(asyncio.to_thread(run_worker, db, stop, discord_db=discord_db))
+        try:
+            yield {}
+        finally:
+            stop.set()
+            await worker
+
+    return lifespan
+
+
 def create_server(
     db: Database,
     current_identity: Callable[[], Identity] | None = None,
@@ -36,32 +58,36 @@ def create_server(
     if discord_db is None:
         discord_db = db
 
-    @asynccontextmanager
-    async def lifespan(server):
-        stop = Event()
-        worker = asyncio.create_task(asyncio.to_thread(run_worker, db, stop, discord_db=discord_db))
-        try:
-            yield {}
-        finally:
-            stop.set()
-            await worker
-
-    events_enabled = WebhookSettings().mcp_webhook_key is not None
+    webhook_key = WebhookSettings().mcp_webhook_key
+    events_enabled = webhook_key is not None
     mcp = FastMCP(
         "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True,
-        lifespan=lifespan if events_enabled else None,
+        lifespan=_worker_lifespan(db, discord_db) if events_enabled else None,
     )
-    register_todo_tools(mcp, db, current_identity, discord_db=discord_db)
-    register_reminder_tools(mcp, db, current_identity, discord_db=discord_db)
-    register_pomodoro_tools(mcp, db, current_identity, discord_db=discord_db)
+    register_tools(mcp, db, current_identity, discord_db=discord_db)
     if events_enabled:
-        register_events(mcp, db, current_identity)
+        register_events(mcp, db, current_identity, webhook_key=webhook_key)
     return mcp
 
 
-if __name__ == "__main__":
+def serve(settings: RemoteMcpSettings, auth: AuthProvider) -> None:
+    with MongoClient(settings.mongo_uri.get_secret_value()) as client:
+        db = client.get_default_database(DEFAULT_MONGO_DB)
+        ensure_mcp_indexes(db)
+        create_server(db, auth=auth).run(
+            transport="http",
+            host="127.0.0.1",
+            port=8000,
+            path="/mcp",
+            stateless_http=True,
+            allowed_hosts=[settings.mcp_base_url.host],
+            uvicorn_config={"access_log": False},
+        )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.parse_args()
+    parser.parse_args(argv)
 
     try:
         settings = RemoteMcpSettings()
@@ -70,21 +96,12 @@ if __name__ == "__main__":
         parser.error(str(exc))
 
     try:
-        with ExitStack() as stack:
-            client = stack.enter_context(MongoClient(settings.mongo_uri.get_secret_value()))
-            db = client.get_default_database(DEFAULT_MONGO_DB)
-            ensure_mcp_indexes(db)
-            server = create_server(db, auth=auth)
-            server.run(
-                transport="http",
-                host="127.0.0.1",
-                port=8000,
-                path="/mcp",
-                stateless_http=True,
-                allowed_hosts=[settings.mcp_base_url.host],
-                uvicorn_config={"access_log": False},
-            )
+        serve(settings, auth)
     except PyMongoError:
         parser.error("Cannot initialize MongoDB. Check MONGO_URI, network access and credentials.")
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    main()
