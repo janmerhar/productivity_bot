@@ -48,7 +48,7 @@ class SignedCallback(Callback):
 
 
 class Unsubscribe(EventParams):
-    name: Literal["todo.due"]
+    name: Literal["todo.due", "reminder.due"]
     arguments: dict = Field(default_factory=dict, max_length=0)
     delivery: Callback
 
@@ -84,6 +84,26 @@ TODO_DUE = {
     },
 }
 
+REMINDER_DUE = {
+    "name": "reminder.due",
+    "description": "A scheduled personal standalone reminder is due.",
+    "delivery": ["webhook"],
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "payloadSchema": {
+        "type": "object",
+        "properties": {
+            "reminder_id": {"type": "string"}, "title": {"type": "string"},
+            "scheduled_at": {"type": "string", "format": "date-time"},
+        },
+        "required": ["reminder_id", "title", "scheduled_at"],
+        "additionalProperties": False,
+    },
+}
+
+
+def subscription_collection(db: Database, name: str):
+    return db.mcp_subscriptions if name == "todo.due" else db.mcp_reminder_subscriptions
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -104,6 +124,15 @@ def todo_due_event(item: dict, due_at: datetime, remind_at: datetime) -> dict:
     }
 
 
+def reminder_due_event(item: dict) -> dict:
+    when = item["next_occurrence"].replace(tzinfo=UTC).isoformat()
+    return {
+        "eventId": item["delivery"]["event_id"], "name": REMINDER_DUE["name"],
+        "timestamp": when, "cursor": None,
+        "data": {"reminder_id": str(item["_id"]), "title": item["title"], "scheduled_at": when},
+    }
+
+
 def _subscription_id(identity: Identity, params: Unsubscribe) -> str:
     fields = [identity.issuer, identity.subject, params.delivery.url, params.name, params.arguments]
     canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))
@@ -117,9 +146,11 @@ def _delivery(record: dict, cipher: Fernet, now: datetime) -> dict:
     return delivery
 
 
-def active_subscription(db: Database, user_id: ObjectId, now: datetime) -> dict | None:
+def active_subscription(
+    db: Database, user_id: ObjectId, now: datetime, *, name: str = "todo.due"
+) -> dict | None:
     # Missing or revoked access is final. Let database and key failures propagate for retry.
-    record = db.mcp_subscriptions.find_one({
+    record = subscription_collection(db, name).find_one({
         "_id": user_id, "expires_at": {"$gt": now}, "verified_at": {"$type": "date"},
     })
     if not record or account_id(db, record["issuer"], record["subject"], create=False) != user_id:
@@ -129,6 +160,10 @@ def active_subscription(db: Database, user_id: ObjectId, now: datetime) -> dict 
         raise RuntimeError("Webhook key unavailable.")
     delivery = _delivery(record, Fernet(key.get_secret_value()), now)
     return {"_id": record["subscription_id"], "generation": record["generation"], **delivery}
+
+
+def active_reminder_subscription(db: Database, user_id: ObjectId, now: datetime) -> dict | None:
+    return active_subscription(db, user_id, now, name="reminder.due")
 
 
 def _subscribe(
@@ -141,7 +176,7 @@ def _subscribe(
     now = _now()
     # Using the account as _id enforces one chat and allows atomic replacement after expiry.
     user_id = account_id(db, identity.issuer, identity.subject, create=False)
-    collection = db.mcp_subscriptions
+    collection = subscription_collection(db, params.name)
     old = collection.find_one({"_id": user_id}) if user_id else None
     subscription_id = _subscription_id(identity, params)
     delivery = {"url": params.delivery.url, "secret": params.delivery.secret.get_secret_value()}
@@ -199,7 +234,7 @@ def _subscribe(
 def _unsubscribe(db: Database, identity: Identity, params: Unsubscribe) -> EmptyResult:
     user_id = account_id(db, identity.issuer, identity.subject, create=False)
     if user_id is not None:
-        db.mcp_subscriptions.delete_one({
+        subscription_collection(db, params.name).delete_one({
             "_id": user_id, "subscription_id": _subscription_id(identity, params),
         })
     return EmptyResult()
@@ -228,7 +263,7 @@ def register_events(mcp: FastMCP, db: Database, current_identity: Callable[[], I
                 return await asyncio.to_thread(_subscribe, db, identity, params, cipher, expiry)
             if isinstance(params, Unsubscribe):
                 return await asyncio.to_thread(_unsubscribe, db, identity, params)
-            return EventCatalog(events=[TODO_DUE])
+            return EventCatalog(events=[TODO_DUE, REMINDER_DUE])
         except ToolError:
             raise MCPError(-32602, "Task read access required.") from None
         except (PyMongoError, InvalidToken):

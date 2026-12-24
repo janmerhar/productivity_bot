@@ -16,6 +16,7 @@ from config.mcp_env import DEVELOPMENT_USER_ID, LocalMcpSettings, RemoteMcpSetti
 from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
 from mcp_tools.events import register_events
 from mcp_tools.reminders import run_worker
+from mcp_tools.standalone_reminders import register_reminder_tools
 from mcp_tools.todo import register_todo_tools
 from services.todo_service import ensure_mcp_indexes
 
@@ -49,6 +50,7 @@ def create_server(
         lifespan=lifespan if events_enabled else None,
     )
     register_todo_tools(mcp, db, current_identity)
+    register_reminder_tools(mcp, db, current_identity)
     if events_enabled:
         register_events(mcp, db, current_identity)
     return mcp

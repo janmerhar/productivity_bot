@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,15 +15,10 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from mcp_tools.auth import Identity
-from mcp_tools.events import _now
+from mcp_tools.events import _now, active_reminder_subscription
 from mcp_tools.reminders import parse_time, stored_time
 from mcp_tools.todo import CREATE, MODIFY, READ, Description, Limit, Offset, Title
 from services.todo_service import _check_text, account_id, TodoValidationError
-
-
-def active_reminder_subscription(db: Database, owner: ObjectId, now: datetime) -> dict | None:
-    # Management stays unregistered until the independent event subscription is available.
-    return None
 
 
 def occurrence(subscription: dict, when: datetime) -> dict:
@@ -118,7 +113,11 @@ def conditional_change(db: Database, item: dict, changes: dict) -> dict:
 
 
 def resumed_changes(db: Database, item: dict, now: datetime) -> dict:
-    when = next_occurrence(item["schedule"], now)
+    ended = stored_time(item.get("paused_until"))
+    cutoff = ended if ended and ended <= now else now
+    when = next_occurrence(item["schedule"], cutoff)
+    if when and item["schedule"].get("cron") and when < now - timedelta(seconds=60):
+        when = next_occurrence(item["schedule"], now)
     if when is None:
         return {
             "status": "expired", "next_occurrence": None, "paused_until": None,
@@ -137,14 +136,14 @@ def resumed_changes(db: Database, item: dict, now: datetime) -> dict:
 def register_reminder_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity]
 ) -> None:
-    db.mcp_reminders.create_index([("owner", 1), ("request_id", 1)], unique=True)
-
     @contextmanager
     def account(*, write=False, create=False):
         identity = current_identity()
         if write and not identity.can_write:
             raise ToolError("Task write access required.")
         try:
+            if create:
+                db.mcp_reminders.create_index([("owner", 1), ("request_id", 1)], unique=True)
             yield account_id(db, identity.issuer, identity.subject, create=create)
         except PyMongoError:
             raise ToolError("Reminder database unavailable.") from None
@@ -257,6 +256,8 @@ def register_reminder_tools(
                     if item["status"] == "paused":
                         changes["status"] = "paused"
                         changes["delivery"]["state"] = "paused"
+                        if item.get("paused_until"):
+                            changes["delivery"]["next_attempt_at"] = item["paused_until"]
             return public_reminder(conditional_change(db, item, changes))
 
     @mcp.tool(annotations=MODIFY)
@@ -290,6 +291,8 @@ def register_reminder_tools(
         delivery = {
             **item["delivery"], "event_id": uuid4().hex, "state": "paused", "claim_token": None,
         }
+        if when:
+            delivery["next_attempt_at"] = when
         return conditional_change(db, item, {"status": "paused", "paused_until": when, "delivery": delivery})
 
     @mcp.tool(annotations=MODIFY)
@@ -322,11 +325,16 @@ def register_reminder_tools(
 
     @mcp.tool(annotations=MODIFY)
     def resume_all_reminders() -> dict:
-        """Resume all paused personal standalone reminders. Skip missed runs."""
+        """Resume all paused personal standalone reminders. Skip missed runs.
+        Return skipped_count for reminders needing a monitoring change or a refreshed edit.
+        """
         with account(write=True) as owner:
-            count = 0
+            count = skipped = 0
             if owner is not None:
                 for item in db.mcp_reminders.find({"owner": owner, "status": "paused"}):
-                    conditional_change(db, item, resumed_changes(db, item, _now()))
-                    count += 1
-            return {"changed_count": count}
+                    try:
+                        conditional_change(db, item, resumed_changes(db, item, _now()))
+                        count += 1
+                    except ToolError:
+                        skipped += 1
+            return {"changed_count": count, "skipped_count": skipped}

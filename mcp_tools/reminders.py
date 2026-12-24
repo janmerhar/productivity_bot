@@ -11,7 +11,7 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
-from mcp_tools.events import _now, active_subscription, todo_due_event
+from mcp_tools.events import _now, active_subscription, reminder_due_event, todo_due_event
 from mcp_tools.webhook import send_event
 from services.todo_service import get_personal
 
@@ -258,14 +258,152 @@ def deliver_due(
     return attempted
 
 
+def deliver_standalone(
+    db: Database, now: datetime | None, send: Callable[[dict, dict], int],
+    *, stop: Event | None = None,
+) -> int:
+    # Imported here because management reuses time parsing from this module.
+    from mcp_tools.standalone_reminders import (
+        active_reminder_subscription, next_occurrence, occurrence, resumed_changes,
+    )
+
+    attempted = failed = 0
+    cutoff = now or _now()
+    for _ in range(50):
+        if stop and stop.is_set():
+            break
+        started = now or _now()
+        item = db.mcp_reminders.find_one_and_update(
+            {"$or": [
+                {"status": "active", "delivery.state": "pending",
+                 "delivery.next_attempt_at": {"$lte": cutoff}},
+                {"status": "paused", "paused_until": {"$type": "date", "$lte": cutoff},
+                 "delivery.next_attempt_at": {"$lte": cutoff}},
+            ]},
+            {"$set": {"delivery.claim_token": uuid4().hex,
+                      "delivery.next_attempt_at": started + timedelta(seconds=60)}},
+            sort=[("delivery.next_attempt_at", 1)], return_document=ReturnDocument.AFTER,
+        )
+        if not item:
+            break
+        delivery = item["delivery"]
+        claim = {
+            "_id": item["_id"], "owner": item["owner"], "revision": item["revision"],
+            "status": item["status"], "delivery.event_id": delivery["event_id"],
+            "delivery.claim_token": delivery["claim_token"],
+        }
+        try:
+            current = db.mcp_reminders.find_one(claim)
+            if not current:
+                continue
+            stamp = now or _now()
+            expiry = current["schedule"].get("expires_at")
+            if expiry and parse_time(expiry) <= stamp:
+                db.mcp_reminders.update_one(claim, {"$set": {
+                    "status": "expired", "next_occurrence": None,
+                    "delivery.state": "cancelled", "delivery.claim_token": None,
+                }})
+                continue
+            if item["status"] == "paused":
+                changes = resumed_changes(db, current, stamp)
+                db.mcp_reminders.update_one(claim, {"$set": changes})
+                continue
+            subscription = active_reminder_subscription(db, current["owner"], stamp)
+            if not subscription or (subscription["_id"], subscription["generation"]) != (
+                delivery["subscription_id"], delivery["generation"]
+            ):
+                db.mcp_reminders.update_one(claim, {"$set": {
+                    "status": "cancelled", "delivery.state": "cancelled",
+                }})
+                continue
+            scheduled = stored_time(current["next_occurrence"])
+            if current["schedule"].get("cron") and delivery["attempts"] == 0 and scheduled < stamp - timedelta(seconds=60):
+                future = next_occurrence(current["schedule"], stamp)
+                changes = (
+                    {"next_occurrence": future, "delivery": occurrence(subscription, future)}
+                    if future else {"status": "expired", "next_occurrence": None, "delivery.state": "cancelled"}
+                )
+                db.mcp_reminders.update_one(claim, {"$set": changes})
+                continue
+            if delivery["attempts"] > len(RETRY_DELAYS):
+                db.mcp_reminders.update_one(claim, {"$set": {"status": "failed", "delivery.state": "failed"}})
+                failed += 1
+                continue
+            ready = db.mcp_reminders.find_one_and_update(
+                {
+                    **{key: value for key, value in claim.items() if key != "revision"},
+                    "delivery.state": "pending", "delivery.next_attempt_at": {"$gt": now or _now()},
+                },
+                {"$inc": {"delivery.attempts": 1}},
+            )
+            if not ready:
+                continue
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
+            logger.warning("Standalone reminder verification unavailable. Deferring delivery.")
+            continue
+        except ToolError:
+            db.mcp_reminders.update_one(claim, {"$set": {"status": "cancelled", "delivery.state": "cancelled"}})
+            continue
+        attempted += 1
+        try:
+            status = send(subscription, reminder_due_event(ready))
+        except OSError:
+            status = 503
+        except ValueError:
+            status = 400
+        attempt = delivery["attempts"]
+        changes = {}
+        if 200 <= status < 300:
+            if ready["schedule"].get("cron"):
+                try:
+                    future = next_occurrence(ready["schedule"], now or _now())
+                    changes = (
+                        {"next_occurrence": future, "delivery": occurrence(subscription, future)}
+                        if future else {"status": "expired", "next_occurrence": None, "delivery.state": "accepted"}
+                    )
+                except ToolError:
+                    changes = {"status": "failed", "delivery.state": "failed"}
+            else:
+                changes = {"status": "delivered", "next_occurrence": None, "delivery.state": "accepted"}
+        elif (status in (408, 429) or 500 <= status < 600) and attempt < len(RETRY_DELAYS):
+            changes = {"delivery.next_attempt_at": (now or _now()) + timedelta(seconds=RETRY_DELAYS[attempt])}
+        else:
+            changes = {"status": "failed", "delivery.state": "failed"}
+        # Replacing delivery also removes the old lease, so do not $unset its child.
+        if "delivery" not in changes:
+            changes["delivery.claim_token"] = None
+        # A text edit during HTTP must not lose acceptance of this same occurrence.
+        outcome = {key: value for key, value in claim.items() if key != "revision"}
+        result = db.mcp_reminders.update_one(outcome, {"$set": changes})
+        if result.matched_count and changes.get("status") == "failed":
+            failed += 1
+            if status == 410:
+                db.mcp_reminder_subscriptions.delete_one({
+                    "_id": ready["owner"], "subscription_id": subscription["_id"],
+                    "generation": subscription["generation"],
+                })
+    if failed:
+        logger.warning("Standalone reminder deliveries failed permanently: %d", failed)
+    return attempted
+
+
 def run_worker(db: Database, stop: Event) -> None:
-    indexed = False
+    todo_indexed = standalone_indexed = False
     while not stop.is_set():
         try:
-            if not indexed:
+            if not todo_indexed:
                 db.todos.create_index([("reminder.state", 1), ("reminder.next_attempt_at", 1)])
-                indexed = True
+                todo_indexed = True
             deliver_due(db, None, send_event, stop=stop)
         except PyMongoError:
             logger.warning("Reminder database unavailable. Retrying next scan.")
+        if not stop.is_set():
+            try:
+                if not standalone_indexed:
+                    db.mcp_reminders.create_index([("status", 1), ("delivery.next_attempt_at", 1)])
+                    db.mcp_reminders.create_index([("status", 1), ("paused_until", 1)])
+                    standalone_indexed = True
+                deliver_standalone(db, None, send_event, stop=stop)
+            except PyMongoError:
+                logger.warning("Standalone reminder database unavailable. Retrying next scan.")
         stop.wait(30)
