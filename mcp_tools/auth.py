@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import re
 
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.auth0 import Auth0MCPProvider
@@ -12,6 +13,7 @@ class Identity:
     issuer: str
     subject: str
     can_write: bool
+    discord_user_id: int | None = None
 
 
 class TodoAuthProvider(Auth0MCPProvider):
@@ -31,7 +33,7 @@ class TodoAuthProvider(Auth0MCPProvider):
         return self.scopes_supported if required_scopes is None else required_scopes
 
 
-def auth0_identity() -> Identity:
+def auth0_identity(*, discord_claim: str | None = None, discord_client_id: str | None = None) -> Identity:
     token = get_access_token()
     if token is None or token.expires_at is None:
         raise ToolError("Sign in to access your tasks.")
@@ -51,4 +53,9 @@ def auth0_identity() -> Identity:
     scopes = scope.split() if isinstance(scope, str) else []
     if "read:todos" not in scopes:
         raise ToolError("Task read access required.")
-    return Identity(issuer, subject, "write:todos" in scopes)
+    discord_id = None
+    if discord_claim and discord_client_id and token.claims.get("azp") == discord_client_id:
+        value = token.claims.get(discord_claim)
+        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) <= 2**63 - 1:
+            discord_id = int(value)
+    return Identity(issuer, subject, "write:todos" in scopes, discord_id)

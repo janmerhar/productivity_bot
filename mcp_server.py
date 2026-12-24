@@ -1,7 +1,7 @@
 import argparse
 import asyncio
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from threading import Event
 
@@ -31,6 +31,7 @@ def create_server(
     current_identity: Callable[[], Identity] | None = None,
     *,
     auth: AuthProvider | None = None,
+    discord_db: Database | None = None,
 ) -> FastMCP:
     if current_identity is None:
         current_identity = auth0_identity if auth is not None else local_identity
@@ -38,7 +39,7 @@ def create_server(
     @asynccontextmanager
     async def lifespan(server):
         stop = Event()
-        worker = asyncio.create_task(asyncio.to_thread(run_worker, db, stop))
+        worker = asyncio.create_task(asyncio.to_thread(run_worker, db, stop, discord_db=discord_db))
         try:
             yield {}
         finally:
@@ -50,7 +51,7 @@ def create_server(
         "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True,
         lifespan=lifespan if events_enabled else None,
     )
-    register_todo_tools(mcp, db, current_identity)
+    register_todo_tools(mcp, db, current_identity, discord_db=discord_db)
     register_reminder_tools(mcp, db, current_identity)
     register_pomodoro_tools(mcp, db, current_identity, remote=auth is not None)
     if events_enabled:
@@ -73,17 +74,26 @@ if __name__ == "__main__":
             allowed_hosts = ["127.0.0.1", "localhost"]
         else:
             settings = RemoteMcpSettings()
-            current_identity = None
+            current_identity = partial(
+                auth0_identity,
+                discord_claim=str(settings.mcp_base_url).rstrip("/") + "/discord_user_id",
+                discord_client_id=settings.mcp_discord_client_id,
+            )
             auth = TodoAuthProvider(settings)
             allowed_hosts = [settings.mcp_base_url.host]
     except ValidationError as exc:
         parser.error(str(exc))
 
     try:
-        with MongoClient(settings.mcp_mongo_uri.get_secret_value()) as client:
+        with ExitStack() as stack:
+            client = stack.enter_context(MongoClient(settings.mcp_mongo_uri.get_secret_value()))
             db = client[settings.mcp_mongo_db]
             ensure_mcp_indexes(db)
-            server = create_server(db, current_identity, auth=auth)
+            discord_db = None
+            if isinstance(settings, RemoteMcpSettings) and settings.mcp_discord_mongo_uri is not None:
+                discord_client = stack.enter_context(MongoClient(settings.mcp_discord_mongo_uri.get_secret_value()))
+                discord_db = discord_client[settings.mcp_discord_mongo_db]
+            server = create_server(db, current_identity, auth=auth, discord_db=discord_db)
             server.run(
                 transport="http",
                 host="127.0.0.1",

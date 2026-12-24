@@ -187,6 +187,12 @@ def active_subscription(
     })
     if not record or account_id(db, record["issuer"], record["subject"], create=False) != user_id:
         return None
+    if name == "todo.due":
+        link = db.account_identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}})
+        if link and (link.get("discord_link_state") == "migrating" or (
+            link.get("discord_link_state") == "active" and record.get("discord_user_id") != link["discord_user_id"]
+        )):
+            return None
     key = WebhookSettings().mcp_webhook_key
     if not key:
         raise RuntimeError("Webhook key unavailable.")
@@ -208,6 +214,10 @@ def _subscribe(
     now = _now()
     # Using the account as _id enforces one chat and allows atomic replacement after expiry.
     user_id = account_id(db, identity.issuer, identity.subject, create=False)
+    binding = db.account_identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}}) if user_id else None
+    if params.name == "todo.due" and binding and binding.get("discord_link_state") in ("active", "migrating"):
+        if binding.get("discord_link_state") != "active" or identity.discord_user_id != binding["discord_user_id"]:
+            raise MCPError(-32602, "Reconnect with the approved Discord sharing consent before monitoring shared tasks.")
     collection = subscription_collection(db, params.name)
     old = collection.find_one({"_id": user_id}) if user_id else None
     subscription_id = _subscription_id(identity, params)
@@ -250,6 +260,8 @@ def _subscribe(
         "verified_at": verified_at,
         "expires_at": expires,
     }
+    if params.name == "todo.due" and identity.discord_user_id is not None:
+        record["discord_user_id"] = identity.discord_user_id
     # Match the exact snapshot so an in-flight refresh cannot undo an unsubscribe or rotation.
     if old:
         result = collection.replace_one({"_id": user_id, "delivery": old["delivery"]}, record)

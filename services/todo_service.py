@@ -1,4 +1,6 @@
 from datetime import UTC, datetime
+from contextlib import contextmanager, nullcontext
+from uuid import uuid4
 
 from bson import ObjectId
 from pymongo import ReturnDocument
@@ -45,6 +47,60 @@ def account_id(db: Database, issuer: str, subject: str, *, create: bool) -> Obje
     return identity["account_id"] if identity else None
 
 
+@contextmanager
+def account_guard(db: Database, owner: ObjectId):
+    key = {"_id": {"account_guard": owner}}
+    db.account_identities.update_one(key, {"$setOnInsert": {"task_lock": None}}, upsert=True)
+    token = uuid4().hex
+    if not db.account_identities.update_one({**key, "task_lock": None}, {"$set": {"task_lock": token}}).matched_count:
+        raise TodoValidationError("Account is busy or paused for maintenance. Retry later.")
+    try:
+        yield
+    finally:
+        db.account_identities.update_one({**key, "task_lock": token}, {"$set": {"task_lock": None}})
+
+
+@contextmanager
+def resolve_todo_account(db: Database, identity, discord_db: Database | None, *, create: bool = False):
+    claim = identity.discord_user_id if identity.issuer != "local" else None
+    owner = account_id(db, identity.issuer, identity.subject, create=create or (claim is not None and discord_db is not None))
+    if owner is None:
+        yield db, None, None
+        return
+    with account_guard(db, owner) if identity.issuer != "local" else nullcontext():
+        binding = db.account_identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
+        if not binding and claim is not None and discord_db is not None:
+            db.account_identities.create_index("discord_user_id", unique=True,
+                partialFilterExpression={"discord_user_id": {"$exists": True}})
+            db.account_identities.create_index("account_id", unique=True,
+                partialFilterExpression={"discord_user_id": {"$exists": True}}, name="one_discord_link_per_account")
+            state = "pending" if db.todo_lists.find_one({"user_id": owner}) else "active"
+            try:
+                binding = db.account_identities.find_one_and_update(
+                    {"_id": {"issuer": identity.issuer, "subject": identity.subject},
+                     "account_id": owner, "discord_user_id": {"$exists": False}},
+                    {"$set": {"discord_user_id": claim, "discord_link_state": state}},
+                    return_document=ReturnDocument.AFTER,
+                )
+            except DuplicateKeyError:
+                raise TodoValidationError("Discord account already linked. Prove both accounts before importing.") from None
+            if binding is None:
+                raise TodoValidationError("Account link changed. Reconnect and retry.")
+        if binding:
+            if claim != binding["discord_user_id"] or discord_db is None:
+                raise TodoValidationError("Discord sharing requires the original verified Discord login and configured storage.")
+            if binding["discord_link_state"] == "active":
+                # Check the configured store before routing; never substitute an empty private workspace.
+                discord_db.todo_lists.find_one({"scope": "personal", "user_id": claim}, {"_id": 1})
+                yield discord_db, claim, owner
+                return
+            if db.mcp_todo_imports.find_one({"_id": owner, "state": "migrating"}):
+                raise TodoValidationError("Account import needs recovery. Keep access paused.")
+            if binding["discord_link_state"] != "pending":
+                raise TodoValidationError("Account import is paused. Contact the operator.")
+        yield db, owner, owner
+
+
 def list_personal(
     db: Database,
     user_id: int | ObjectId,
@@ -55,7 +111,7 @@ def list_personal(
     offset: int = 0,
 ) -> list[tuple[dict, dict]]:
     lists = db.todo_lists.find(
-        {"scope": "personal", "user_id": user_id},
+        personal_query(user_id),
         {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
     )
     parents = {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
@@ -104,7 +160,7 @@ def get_personal(db: Database, user_id: int | ObjectId, todo_id: str) -> tuple[d
         return None
 
     parent = db.todo_lists.find_one(
-        {"_id": item["list_id"], "scope": "personal", "user_id": user_id}
+        {**personal_query(user_id), "_id": item["list_id"]}
     )
     if parent is None:
         return None
@@ -118,10 +174,45 @@ def _check_text(title: str, body: str | None) -> None:
         raise TodoValidationError("Title and description together must be at most 800 characters.")
 
 
-def default_personal_list(db: Database, user_id: ObjectId) -> dict:
+def personal_query(user_id: int | ObjectId) -> dict:
+    return {
+        "_id": {"$type": "objectId"},
+        "scope": {"$eq": "personal", "$not": {"$type": "array"}},
+        "user_id": {"$eq": user_id, "$not": {"$type": "array"}},
+        "guild_id": {"$eq": None, "$not": {"$type": "array"}},
+        "channel_id": {"$eq": None, "$not": {"$type": "array"}},
+    }
+
+
+def personal_list_type(parent: dict) -> str:
+    return parent.get("list_type") or ("default" if parent.get("name_key") == "personal" or parent.get("name") == "Personal" else "custom")
+
+
+def default_personal_list(db: Database, user_id: int | ObjectId, *, create: bool = True) -> dict | None:
+    if isinstance(user_id, int):
+        candidates = list(db.todo_lists.find({**personal_query(user_id), "$or": [
+            {"name_key": "personal"}, {"name": "Personal", "list_type": {"$exists": False}}, {"list_type": "default"},
+        ]}))
+        if len(candidates) > 1 or (candidates and personal_list_type(candidates[0]) != "default"):
+            raise TodoValidationError("Personal list is ambiguous. Resolve it in Discord first.")
+        if candidates:
+            return candidates[0]
+        if not create:
+            return None
+        query = {**personal_query(user_id), "name_key": "personal"}
+        query.pop("_id")
+        fields = {"name": "Personal", "name_key": "personal", "list_type": "default", "scope": "personal",
+                  "user_id": user_id, "guild_id": None, "channel_id": None, "created_at": datetime.now(UTC)}
+        try:
+            db.todo_lists.update_one(query, {"$setOnInsert": fields}, upsert=True)
+        except DuplicateKeyError:
+            pass
+        return default_personal_list(db, user_id, create=False)
+    if not create:
+        return db.todo_lists.find_one({**personal_query(user_id), "list_type": "default"})
     return db.todo_lists.find_one_and_update(
-        {"user_id": user_id, "scope": "personal", "list_type": "default"},
-        {"$setOnInsert": {"name": "Personal", "name_key": "personal"}},
+        {**personal_query(user_id), "list_type": "default"},
+        {"$setOnInsert": {"name": "Personal", "name_key": "personal", "user_id": user_id, "scope": "personal"}},
         upsert=True,
         return_document=ReturnDocument.AFTER,
     )
@@ -140,31 +231,34 @@ def create_in_list(
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     request = {
-        "list_id": parent["_id"],
-        "request_id": request_id,
+        "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
+        "request_id": {"$eq": request_id, "$not": {"$type": "array"}},
         "title": title,
         "body": body,
         "due_at": due_at,
         "remind_at": remind_at,
     }
-    initial = {"status": "todo", "created_at": datetime.now(UTC)}
+    initial = {"status": "todo", "created_at": datetime.now(UTC), "updated_at": datetime.now(UTC),
+               "title_key": title.lower(), "created_by_user_id": parent["user_id"], "assignee_id": None,
+               "completed_at": None, "revision": 0}
     if reminder is not None:
         request["reminder.remind_before_minutes"] = reminder["remind_before_minutes"]
         initial["reminder"] = reminder
-    try:
-        item = db.todos.find_one_and_update(
-            request,
-            {"$setOnInsert": initial},
-            upsert=True,
-            return_document=ReturnDocument.AFTER,
-        )
-    except DuplicateKeyError:
-        # A concurrent retry may have inserted the same request already.
-        item = db.todos.find_one(request)
-        if item is None:
-            raise TodoValidationError(
-                "This request_id is already used for a different task."
-            ) from None
+    with guarded_lists(db, parent["_id"]):
+        try:
+            item = db.todos.find_one_and_update(
+                request,
+                {"$setOnInsert": initial},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            # A concurrent retry may have inserted the same request already.
+            item = db.todos.find_one(request)
+            if item is None:
+                raise TodoValidationError(
+                    "This request_id is already used for a different task."
+                ) from None
     return item, parent
 
 
@@ -206,7 +300,7 @@ def update_personal(
     if expected_reminder_state is not None:
         # Delivery changes reminder state without incrementing the task revision.
         query["reminder.state"] = expected_reminder_state
-    updated = db.todos.find_one_and_update(
+    updated = guarded_item_update(db,
         query,
         {"$set": changes, "$inc": {"revision": 1}},
         return_document=ReturnDocument.AFTER,
@@ -223,5 +317,75 @@ def delete_personal(db: Database, user_id: ObjectId, todo_id: str, revision: int
     item, parent = row
     if item.get("revision", 0) != revision:
         raise TodoValidationError("Task changed. Refresh and confirm deletion again.")
-    result = db.todos.delete_one(_unchanged_item(item, parent))
+    result = guarded_item_delete(db, _unchanged_item(item, parent))
     return result.deleted_count == 1
+
+
+def ensure_shared_indexes(db: Database) -> None:
+    db.todo_lists.create_index([("scope", 1), ("user_id", 1), ("name_key", 1)], unique=True,
+        partialFilterExpression={"scope": "personal"}, name="todo_lists_personal_name_unique")
+    db.todos.create_index([("list_id", 1), ("request_id", 1)], unique=True,
+        partialFilterExpression={"request_id": {"$exists": True}})
+
+
+@contextmanager
+def guarded_lists(db: Database, *list_ids):
+    held = []
+    token = uuid4().hex
+    try:
+        for list_id in sorted({value for value in list_ids if isinstance(value, ObjectId)}):
+            parent = db.todo_lists.find_one({"_id": list_id})
+            if parent is None:
+                raise TodoValidationError("List no longer exists.")
+            if parent.get("scope") != "personal" or not isinstance(parent.get("user_id"), int):
+                continue
+            locked = db.todo_lists.update_one({"_id": list_id, "mcp_write_token": None},
+                                             {"$set": {"mcp_write_token": token}})
+            if not locked.matched_count:
+                raise TodoValidationError("List is busy. Refresh and retry.")
+            held.append(list_id)
+        yield
+    finally:
+        for list_id in held:
+            db.todo_lists.update_one({"_id": list_id, "mcp_write_token": token}, {"$unset": {"mcp_write_token": ""}})
+
+
+def guarded_item_update(db: Database, query: dict, update: dict, *, bot_write=False, **kwargs):
+    item = db.todos.find_one(query)
+    if item is None:
+        return None
+    changes = dict(update.get("$set", {}))
+    with guarded_lists(db, item.get("list_id"), changes.get("list_id")):
+        parent = db.todo_lists.find_one({"_id": item.get("list_id")})
+        target = db.todo_lists.find_one({"_id": changes["list_id"]}) if "list_id" in changes else parent
+        if parent and parent.get("scope") == "personal" and target and (
+            target.get("scope") != "personal" or target.get("user_id") != parent.get("user_id")
+        ):
+            raise TodoValidationError("Destination must belong to the same personal owner.")
+        if "title" in changes:
+            changes["title_key"] = changes["title"].strip().lower()
+        if bot_write and item.get("reminder") and (changes.get("status") == "done" or (
+            "due_at" in changes and changes["due_at"] != item.get("due_at") and "reminder" not in changes
+        )):
+            changes.update(reminder=None, remind_at=None)
+        return db.todos.find_one_and_update(
+            {**query, "list_id": item.get("list_id"), "revision": item.get("revision")},
+            {**update, "$set": changes, "$inc": {**update.get("$inc", {}), "revision": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+
+def guarded_item_delete(db: Database, query: dict):
+    item = db.todos.find_one(query)
+    with guarded_lists(db, item.get("list_id") if item else None):
+        return db.todos.delete_one({**query, **({"list_id": item.get("list_id"), "revision": item.get("revision")} if item else {})})
+
+
+def guarded_insert(db: Database, parent: dict, document: dict):
+    with guarded_lists(db, parent["_id"]):
+        current = db.todo_lists.find_one({"_id": parent["_id"]})
+        if current is None or current.get("user_id") != parent.get("user_id"):
+            raise TodoValidationError("List changed. Refresh and retry.")
+        result = db.todos.insert_one(document)
+        db.todo_lists.update_one({"_id": parent["_id"]}, {"$inc": {"task_generation": 1}})
+        return result

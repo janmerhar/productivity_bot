@@ -31,7 +31,9 @@ from mcp_tools.todo_lists import (
 from services.todo_service import (
     TodoValidationError,
     _unchanged_item,
-    account_id,
+    resolve_todo_account,
+    ensure_shared_indexes,
+    guarded_item_update,
     create_in_list,
     default_personal_list,
     delete_personal,
@@ -89,7 +91,7 @@ Minutes = Annotated[int, Field(ge=0, strict=True)]
 
 
 def register_todo_tools(
-    mcp: FastMCP, db: Database, current_identity: Callable[[], Identity]
+    mcp: FastMCP, mcp_db: Database, current_identity: Callable[[], Identity], *, discord_db: Database | None = None,
 ) -> None:
     # shortcut: serialize moves and list deletion in this server, use transactions for multiple workers.
     list_move_lock = Lock()
@@ -102,23 +104,29 @@ def register_todo_tools(
         if write and not identity.can_write:
             raise ToolError("Task write access required.")
         try:
-            user_id = account_id(db, identity.issuer, identity.subject, create=create)
-            if user_id is None and scheduling:
-                raise ToolError(MONITOR_FIRST)
-            if user_id is None and (write or for_list):
-                raise ToolError("List not found." if for_list else "Todo not found.")
-            yield user_id
+            with resolve_todo_account(mcp_db, identity, discord_db, create=create) as resolved:
+                yield from_account(resolved, write, for_list, scheduling)
         except PyMongoError:
             raise ToolError("Todo database unavailable.") from None
         except TodoValidationError as exc:
             raise ToolError(str(exc)) from None
+
+    def from_account(resolved, write, for_list, scheduling):
+        task_db, user_id, internal = resolved
+        if user_id is None and scheduling:
+            raise ToolError(MONITOR_FIRST)
+        if user_id is None and (write or for_list):
+            raise ToolError("List not found." if for_list else "Todo not found.")
+        if write and isinstance(user_id, int):
+            ensure_shared_indexes(task_db)
+        return resolved
 
     @mcp.tool(annotations=READ)
     def browse_todo_lists(limit: Limit = 50, offset: Offset = 0) -> TodoListPage:
         """Browse personal lists with IDs, revisions and counts including completed tasks.
         Personal comes first, then custom lists by name. Increase offset to page through results.
         """
-        with account() as user_id:
+        with account() as (db, user_id, internal):
             if user_id is None:
                 return {"items": [], "has_more": False}
             return browse_lists(db, user_id, limit, offset)
@@ -126,13 +134,13 @@ def register_todo_tools(
     @mcp.tool(annotations=CREATE)
     def create_todo_list(name: str) -> TodoList:
         """Create a custom personal list with a unique name of 1 to 80 characters."""
-        with account(write=True, create=True) as user_id:
+        with account(write=True, create=True) as (db, user_id, internal):
             return save_list(db, user_id, name)
 
     @mcp.tool(annotations=MODIFY)
     def edit_todo_list(list_id: str, name: str) -> TodoList:
         """Rename a custom personal list. Use a unique name of 1 to 80 characters."""
-        with account(write=True, for_list=True) as user_id:
+        with account(write=True, for_list=True) as (db, user_id, internal):
             return save_list(db, user_id, name, list_id)
 
     @mcp.tool(annotations=MODIFY)
@@ -141,7 +149,7 @@ def register_todo_tools(
         Show the list name and task count from browse_todo_lists. Only after explicit user
         confirmation, pass that revision and confirm=true. Confirm again if it has changed.
         """
-        with account(write=True, for_list=True) as user_id:
+        with account(write=True, for_list=True) as (db, user_id, internal):
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=False)
         return {"list_id": list_id, "removed_count": count}
 
@@ -151,7 +159,7 @@ def register_todo_tools(
         Show the list name and task count from browse_todo_lists. Only after explicit user
         confirmation, pass that revision and confirm=true. Confirm again if it has changed.
         """
-        with account(write=True, for_list=True) as user_id, list_move_lock:
+        with account(write=True, for_list=True) as (db, user_id, internal), list_move_lock:
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=True)
         return {"deleted_id": list_id, "removed_count": count}
 
@@ -166,7 +174,7 @@ def register_todo_tools(
         Optionally filter by list_id from browse_todo_lists. If has_more is true, add the
         number returned to offset for the next page.
         """
-        with account(for_list=list_id is not None) as user_id:
+        with account(for_list=list_id is not None) as (db, user_id, internal):
             if user_id is None:
                 return {"items": [], "has_more": False}
             filters = {"sort": "descending", "status": status, "limit": limit + 1, "offset": offset}
@@ -183,7 +191,7 @@ def register_todo_tools(
     @mcp.tool(annotations=READ)
     def get_todo(todo_id: str) -> Todo:
         """Get a personal task by ID, including completed tasks."""
-        with account() as user_id:
+        with account() as (db, user_id, internal):
             row = get_personal(db, user_id, todo_id) if user_id is not None else None
         if row is None:
             raise ToolError("Todo not found.")
@@ -212,15 +220,13 @@ def register_todo_tools(
         with account(
             write=True, create=list_id is None and not scheduling,
             for_list=list_id is not None, scheduling=scheduling,
-        ) as user_id:
+        ) as (db, user_id, internal):
             parent = owned_list(db, user_id, list_id) if list_id is not None else None
             alert = reminder = None
             if scheduling:
                 alert = reminder_time(due, remind_before_minutes, remind_at)
                 if parent is None:
-                    parent = db.todo_lists.find_one({
-                        "user_id": user_id, "scope": "personal", "list_type": "default",
-                    })
+                    parent = default_personal_list(db, user_id, create=False)
                 # A retry can arrive after delivery or after monitoring has expired.
                 if parent:
                     existing = db.todos.find_one({
@@ -231,13 +237,15 @@ def register_todo_tools(
                     })
                     if existing:
                         return _todo(existing, parent)
-                reminder = schedule_reminder(db, user_id, alert, due, remind_before_minutes)
+                reminder = schedule_reminder(mcp_db, internal, alert, due, remind_before_minutes)
+                if isinstance(user_id, int):
+                    reminder.update(account_id=internal, discord_user_id=user_id)
             if parent is None:
                 parent = default_personal_list(db, user_id)
             item, parent = create_in_list(
                 db, parent, request_id, title, body, due, remind_at=alert, reminder=reminder,
             )
-            if parent["list_type"] == "custom":
+            if parent.get("list_type") == "custom":
                 # A concurrent list deletion must see this insert or lose its conditional delete.
                 result = db.todo_lists.update_one(
                     {"_id": parent["_id"], "user_id": user_id, "scope": "personal"},
@@ -271,7 +279,7 @@ def register_todo_tools(
         if due_at is not None:
             changes["due_at"] = parse_time(due_at) if due_at else None
         with (
-            account(write=True) as user_id,
+            account(write=True) as (db, user_id, internal),
             list_move_lock if list_id is not None else nullcontext(),
         ):
             destination = owned_list(db, user_id, list_id) if list_id is not None else None
@@ -284,7 +292,9 @@ def register_todo_tools(
                 item, parent = row
                 revision = item.get("revision", 0)
                 due = changes.get("due_at", stored_time(item.get("due_at")))
-                changes.update(reminder_changes(db, user_id, item, due, remind_before_minutes, remind_at))
+                changes.update(reminder_changes(mcp_db, internal, item, due, remind_before_minutes, remind_at))
+                if isinstance(user_id, int) and changes.get("reminder"):
+                    changes["reminder"].update(account_id=internal, discord_user_id=user_id)
                 if changes.get("reminder") and item.get("reminder"):
                     reminder_state = item["reminder"]["state"]
                 if not changes and destination is None:
@@ -303,7 +313,7 @@ def register_todo_tools(
     @mcp.tool(annotations=MODIFY)
     def set_todo_status(todo_id: str, status: Literal["todo", "in_progress", "done"]) -> Todo:
         """Set a personal task's status. Use todo or in_progress to reopen a completed task."""
-        with account(write=True) as user_id:
+        with account(write=True) as (db, user_id, internal):
             row = get_personal(db, user_id, todo_id)
             if row is None:
                 raise ToolError("Todo not found.")
@@ -319,7 +329,7 @@ def register_todo_tools(
             }
             if status == "done" and item.get("reminder"):
                 changes.update(remind_at=None, reminder=None)
-            updated = db.todos.find_one_and_update(
+            updated = guarded_item_update(db,
                 _unchanged_item(item, parent),
                 {"$set": changes, "$inc": {"revision": 1}},
                 return_document=ReturnDocument.AFTER,
@@ -343,7 +353,7 @@ def register_todo_tools(
         """
         if not confirm:
             raise ToolError("Confirm permanent deletion of this specific task first.")
-        with account(write=True) as user_id:
+        with account(write=True) as (db, user_id, internal):
             if not delete_personal(db, user_id, todo_id, revision):
                 raise ToolError("Todo not found.")
         return {"deleted_id": todo_id}

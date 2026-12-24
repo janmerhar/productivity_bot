@@ -8,7 +8,7 @@ from pymongo import DeleteOne, ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
-from services.todo_service import _unchanged_item, default_personal_list
+from services.todo_service import _unchanged_item, default_personal_list, personal_query, personal_list_type, guarded_lists
 
 
 class TodoList(TypedDict):
@@ -28,7 +28,7 @@ def owned_list(db: Database, user_id: ObjectId, list_id: str) -> dict:
     if not ObjectId.is_valid(list_id):
         raise ToolError("List not found.")
     parent = db.todo_lists.find_one(
-        {"_id": ObjectId(list_id), "scope": "personal", "user_id": user_id}
+        {**personal_query(user_id), "_id": ObjectId(list_id)}
     )
     if parent is None:
         raise ToolError("List not found.")
@@ -52,20 +52,17 @@ def _summary(parent: dict, items: list[dict]) -> TodoList:
     return {
         "id": str(parent["_id"]),
         "name": parent["name"],
-        "list_type": parent["list_type"],
+        "list_type": personal_list_type(parent),
         "item_count": len(items),
         "revision": revision.hexdigest(),
     }
 
 
 def browse_lists(db: Database, user_id: ObjectId, limit: int, offset: int) -> TodoListPage:
-    query = {"scope": "personal", "user_id": user_id, "_id": {"$type": "objectId"}}
-    parents = list(
-        db.todo_lists.find(query)
-        .sort([("list_type", -1), ("name_key", 1), ("_id", 1)])
-        .skip(offset)
-        .limit(limit + 1)
-    )
+    query = personal_query(user_id)
+    parents = sorted(db.todo_lists.find(query), key=lambda parent: (
+        personal_list_type(parent) != "default", parent.get("name_key", parent["name"].lower()), parent["_id"],
+    ))[offset:offset + limit + 1]
     page = parents[:limit]
     items = _items_by_list(db, page)
     return {
@@ -79,7 +76,7 @@ def save_list(db: Database, user_id: ObjectId, name: str, list_id: str | None = 
     if not name or len(name) > 80:
         raise ToolError("Provide a list name of 1 to 80 characters.")
     fields = {"name": name, "name_key": name.lower()}
-    custom = {"scope": "personal", "user_id": user_id, "list_type": "custom"}
+    custom = {"scope": "personal", "user_id": user_id, "list_type": "custom", "guild_id": None, "channel_id": None}
     try:
         if list_id is None:
             default_personal_list(db, user_id)
@@ -88,7 +85,7 @@ def save_list(db: Database, user_id: ObjectId, name: str, list_id: str | None = 
             return _summary(parent, [])
 
         parent = owned_list(db, user_id, list_id)
-        if parent["list_type"] != "custom":
+        if personal_list_type(parent) != "custom":
             raise ToolError("Only custom lists can be renamed.")
         updated = db.todo_lists.find_one_and_update(
             {**custom, "_id": parent["_id"]},
@@ -107,30 +104,32 @@ def remove_list_items(
 ) -> int:
     if not confirm:
         raise ToolError("Confirm the list and permanent removal of all its tasks first.")
-    parent = owned_list(db, user_id, list_id)
-    if delete and parent["list_type"] != "custom":
-        raise ToolError("Only custom lists can be deleted.")
-    items = _items_by_list(db, [parent])[parent["_id"]]
-    if _summary(parent, items)["revision"] != revision:
-        raise ToolError("List or tasks changed. Browse and confirm again.")
+    owned_list(db, user_id, list_id)
+    with guarded_lists(db, ObjectId(list_id)):
+        parent = owned_list(db, user_id, list_id)
+        if delete and personal_list_type(parent) != "custom":
+            raise ToolError("Only custom lists can be deleted.")
+        items = _items_by_list(db, [parent])[parent["_id"]]
+        if _summary(parent, items)["revision"] != revision:
+            raise ToolError("List or tasks changed. Browse and confirm again.")
 
-    if items:
-        result = db.todos.bulk_write([DeleteOne(_unchanged_item(item, parent)) for item in items])
-        if result.deleted_count != len(items):
-            raise ToolError("Some tasks changed during removal. Browse and check remaining tasks.")
-    if delete:
-        remaining = {"list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}}}
-        unchanged = {
-            "_id": parent["_id"],
-            "user_id": user_id,
-            "scope": "personal",
-            "list_type": "custom",
-            "name": parent["name"],
-            "task_generation": parent.get("task_generation"),
-        }
-        if (
-            db.todos.find_one(remaining, {"_id": 1})
-            or not db.todo_lists.delete_one(unchanged).deleted_count
-        ):
-            raise ToolError("List changed during removal. Browse and check remaining tasks.")
-    return len(items)
+        if items:
+            result = db.todos.bulk_write([DeleteOne(_unchanged_item(item, parent)) for item in items])
+            if result.deleted_count != len(items):
+                raise ToolError("Some tasks changed during removal. Browse and check remaining tasks.")
+        if delete:
+            remaining = {"list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}}}
+            unchanged = {
+                "_id": parent["_id"],
+                "user_id": user_id,
+                "scope": "personal",
+                "list_type": "custom",
+                "name": parent["name"],
+                "task_generation": parent.get("task_generation"),
+            }
+            if (
+                db.todos.find_one(remaining, {"_id": 1})
+                or not db.todo_lists.delete_one(unchanged).deleted_count
+            ):
+                raise ToolError("List changed during removal. Browse and check remaining tasks.")
+        return len(items)

@@ -1,4 +1,4 @@
-from pydantic import AnyHttpUrl, SecretStr, field_validator
+from pydantic import AnyHttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEVELOPMENT_USER_ID = "development"
@@ -37,6 +37,15 @@ class LocalMcpSettings(McpSettings):
 class RemoteMcpSettings(McpSettings):
     mcp_base_url: AnyHttpUrl
     mcp_auth0_issuer: AnyHttpUrl
+    mcp_discord_client_id: str | None = None
+    mcp_discord_mongo_uri: SecretStr | None = None
+    mcp_discord_mongo_db: str | None = None
+
+    @model_validator(mode="after")
+    def discord_storage_pair(self):
+        if bool(self.mcp_discord_mongo_uri) != bool(self.mcp_discord_mongo_db):
+            raise ValueError("Set both MCP_DISCORD_MONGO_URI and MCP_DISCORD_MONGO_DB.")
+        return self
 
     @field_validator("mcp_base_url", "mcp_auth0_issuer")
     @classmethod

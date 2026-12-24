@@ -100,6 +100,7 @@ def schedule_reminder(
         "attempts": 0,
         "next_attempt_at": remind_at,
         "remind_before_minutes": minutes,
+        "due_at": due_at,
     }
 
 
@@ -122,25 +123,48 @@ def reminder_changes(
         minutes = previous["remind_before_minutes"]
         if minutes is None:
             validate_reminder(stored_time(item["remind_at"]), due, _now())
-            return {}
+            return {"reminder": {**previous, "due_at": due}}
 
     if item.get("status") == "done":
         raise ToolError("Reopen the task before scheduling a reminder.")
     alert = reminder_time(due, minutes, fixed)
     reminder = schedule_reminder(db, user_id, alert, due, minutes, item)
     if reminder is previous:
-        return {}
+        return {"reminder": {**previous, "due_at": due}} if stored_time(previous.get("due_at")) != due else {}
     return {"remind_at": alert, "reminder": reminder}
 
 
-def _delivery_target(db: Database, item: dict, now: datetime | None) -> tuple[ObjectId, dict, dict] | None:
+def _delivery_target(db: Database, item: dict, now: datetime | None, accounts_db: Database | None = None) -> tuple[ObjectId, dict, dict] | None:
     reminder = item["reminder"]
     if not isinstance(item.get("list_id"), ObjectId):
         return None
     parent = db.todo_lists.find_one({"_id": item["list_id"], "scope": "personal"})
-    if not parent or not isinstance(parent.get("user_id"), ObjectId):
+    if not parent:
         return None
     owner = parent["user_id"]
+    account_db = db if accounts_db is None else accounts_db
+    account = owner
+    if accounts_db is not None:
+        account = reminder.get("account_id")
+        if not isinstance(account, ObjectId) or not isinstance(owner, int) or reminder.get("discord_user_id") != owner:
+            return None
+        link = account_db.account_identities.find_one({"account_id": account, "discord_user_id": owner})
+        if link and link.get("discord_link_state") == "migrating":
+            raise RuntimeError("Account maintenance.")
+        if link and link.get("discord_link_state") != "active" and account_db.mcp_todo_imports.find_one({"_id": account, "state": "migrating"}):
+            raise RuntimeError("Account import needs recovery.")
+        if not link or link.get("discord_link_state") != "active":
+            return None
+    elif not isinstance(owner, ObjectId):
+        return None
+    else:
+        link = account_db.account_identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
+        if link and link.get("discord_link_state") == "migrating":
+            raise RuntimeError("Account maintenance.")
+        if link and account_db.mcp_todo_imports.find_one({"_id": owner, "state": "migrating"}):
+            raise RuntimeError("Account import needs recovery.")
+        if link and link.get("discord_link_state") == "active":
+            return None
     row = get_personal(db, owner, str(item["_id"]))
     if not row:
         return None
@@ -156,7 +180,9 @@ def _delivery_target(db: Database, item: dict, now: datetime | None) -> tuple[Ob
         or not alert or not due or alert > due or alert > (now or _now())
     ):
         return None
-    subscription = active_subscription(db, owner, now or _now())
+    if reminder.get("due_at") and stored_time(reminder["due_at"]) != due:
+        return None
+    subscription = active_subscription(account_db, account, now or _now())
     if (
         not subscription
         or subscription["_id"] != reminder["subscription_id"]
@@ -166,7 +192,7 @@ def _delivery_target(db: Database, item: dict, now: datetime | None) -> tuple[Ob
     # A list can disappear independently of the todo during authorization.
     if not db.todo_lists.find_one({"_id": current["list_id"], "user_id": owner, "scope": "personal"}):
         return None
-    return owner, subscription, current
+    return account, subscription, current
 
 
 def deliver_due(
@@ -175,6 +201,7 @@ def deliver_due(
     send: Callable[[dict, dict], int],
     *,
     stop: Event | None = None,
+    accounts_db: Database | None = None,
 ) -> int:
     attempted = failed = 0
     cutoff = now or _now()
@@ -185,7 +212,15 @@ def deliver_due(
         started = now or _now()
         token = uuid4().hex
         item = db.todos.find_one_and_update(
-            {"reminder.state": "pending", "reminder.next_attempt_at": {"$lte": cutoff}},
+            {"reminder.state": "pending", "reminder.next_attempt_at": {"$lte": cutoff}, **({
+                "reminder": {"$type": "object", "$not": {"$type": "array"}},
+                "reminder.account_id": {"$type": "objectId", "$not": {"$type": "array"}},
+                "reminder.discord_user_id": {"$type": ["int", "long"], "$not": {"$type": "array"}},
+                "reminder.event_id": {"$type": "string", "$not": {"$type": "array"}},
+                "reminder.generation": {"$type": "string", "$not": {"$type": "array"}},
+                "reminder.subscription_id": {"$type": "string", "$not": {"$type": "array"}},
+                "reminder.attempts": {"$type": ["int", "long"], "$not": {"$type": "array"}, "$gte": 0},
+            } if accounts_db is not None else {})},
             {"$set": {
                 "reminder.next_attempt_at": started + timedelta(seconds=60),
                 "reminder.claim_token": token,
@@ -206,7 +241,7 @@ def deliver_due(
             failed += 1
             continue
         try:
-            target = _delivery_target(db, item, now)
+            target = _delivery_target(db, item, now, accounts_db)
         except (PyMongoError, InvalidToken, RuntimeError, ValueError):
             logger.warning("Reminder verification unavailable. Deferring delivery.")
             continue
@@ -249,7 +284,7 @@ def deliver_due(
         if result.matched_count and changes.get("reminder.state") == "failed":
             failed += 1
             if status == 410:
-                db.mcp_subscriptions.delete_one({
+                (db if accounts_db is None else accounts_db).mcp_subscriptions.delete_one({
                     "_id": owner, "subscription_id": subscription["_id"],
                     "generation": subscription["generation"],
                 })
@@ -470,7 +505,7 @@ def deliver_pomodoros(
     return attempted
 
 
-def run_worker(db: Database, stop: Event) -> None:
+def run_worker(db: Database, stop: Event, *, discord_db: Database | None = None) -> None:
     todo_indexed = standalone_indexed = pomodoro_indexed = False
     while not stop.is_set():
         try:
@@ -480,6 +515,12 @@ def run_worker(db: Database, stop: Event) -> None:
             deliver_due(db, None, send_event, stop=stop)
         except PyMongoError:
             logger.warning("Reminder database unavailable. Retrying next scan.")
+        if not stop.is_set():
+            if discord_db is not None:
+                try:
+                    deliver_due(discord_db, None, send_event, stop=stop, accounts_db=db)
+                except PyMongoError:
+                    logger.warning("Shared todo database unavailable. Retrying next scan.")
         if not stop.is_set():
             try:
                 if not standalone_indexed:
