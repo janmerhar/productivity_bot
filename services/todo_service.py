@@ -1,14 +1,52 @@
+from datetime import UTC, datetime
+
 from bson import ObjectId
+from pymongo import ReturnDocument
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
+
+
+class TodoValidationError(ValueError):
+    """Task validation failures safe to display to the caller."""
+
+
+def ensure_mcp_indexes(db: Database) -> None:
+    db.todo_lists.create_index(
+        [("user_id", 1), ("scope", 1), ("list_type", 1)],
+        unique=True,
+        partialFilterExpression={"scope": "personal", "list_type": "default"},
+    )
+    db.todos.create_index([("list_id", 1), ("created_at", -1), ("_id", -1)])
+    db.todos.create_index(
+        [("list_id", 1), ("request_id", 1)],
+        unique=True,
+        partialFilterExpression={"request_id": {"$exists": True}},
+    )
+
+
+def account_id(db: Database, issuer: str, subject: str, *, create: bool) -> ObjectId | None:
+    # Multiple verified logins can later point to the same internal account.
+    key = {"_id": {"issuer": issuer, "subject": subject}}
+    if create:
+        identity = db.account_identities.find_one_and_update(
+            key,
+            {"$setOnInsert": {"account_id": ObjectId()}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+    else:
+        identity = db.account_identities.find_one(key)
+    return identity["account_id"] if identity else None
 
 
 def list_personal(
     db: Database,
-    user_id: int,
+    user_id: int | ObjectId,
     *,
     sort: str = "ascending",
     status: str = "all",
     limit: int | None = None,
+    offset: int = 0,
 ) -> list[tuple[dict, dict]]:
     lists = db.todo_lists.find(
         {"scope": "personal", "user_id": user_id},
@@ -27,13 +65,19 @@ def list_personal(
     elif status != "all":
         raise ValueError("Invalid Todo status filter.")
 
-    cursor = db.todos.find(query).sort("created_at", 1 if sort == "ascending" else -1)
+    direction = 1 if sort == "ascending" else -1
+    ordering = [("created_at", direction)]
+    if limit is not None:
+        ordering.append(("_id", direction))  # Break ties between pages.
+    cursor = db.todos.find(query).sort(ordering)
+    if offset:
+        cursor = cursor.skip(offset)
     if limit is not None:
         cursor = cursor.limit(limit)
     return [(item, parents[item["list_id"]]) for item in cursor]
 
 
-def get_personal(db: Database, user_id: int, todo_id: str) -> tuple[dict, dict] | None:
+def get_personal(db: Database, user_id: int | ObjectId, todo_id: str) -> tuple[dict, dict] | None:
     if not isinstance(todo_id, str) or not ObjectId.is_valid(todo_id):
         return None
 
@@ -47,3 +91,92 @@ def get_personal(db: Database, user_id: int, todo_id: str) -> tuple[dict, dict] 
     if parent is None:
         return None
     return item, parent
+
+
+def _check_text(title: str, body: str | None) -> None:
+    if not title or len(title) > 100 or "\n" in title or "\r" in title:
+        raise TodoValidationError("Provide a single-line title of 1 to 100 characters.")
+    if len(title) + len(body or "") > 800:
+        raise TodoValidationError("Title and description together must be at most 800 characters.")
+
+
+def create_personal(
+    db: Database,
+    user_id: ObjectId,
+    request_id: str,
+    title: str,
+    body: str | None,
+    due_at: datetime | None,
+) -> tuple[dict, dict]:
+    _check_text(title, body)
+    parent = db.todo_lists.find_one_and_update(
+        {"user_id": user_id, "scope": "personal", "list_type": "default"},
+        {"$setOnInsert": {"name": "Personal", "name_key": "personal"}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    request = {
+        "list_id": parent["_id"],
+        "request_id": request_id,
+        "title": title,
+        "body": body,
+        "due_at": due_at,
+    }
+    try:
+        item = db.todos.find_one_and_update(
+            request,
+            {"$setOnInsert": {"status": "todo", "created_at": datetime.now(UTC)}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        # A concurrent retry may have inserted the same request already.
+        item = db.todos.find_one(request)
+        if item is None:
+            raise TodoValidationError(
+                "This request_id is already used for a different task."
+            ) from None
+    return item, parent
+
+
+def _unchanged_item(item: dict, parent: dict) -> dict:
+    # Recheck the list and revision so a concurrent move or edit cannot invalidate the check.
+    return {
+        "_id": item["_id"],
+        "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
+        "revision": item.get("revision"),
+    }
+
+
+def update_personal(
+    db: Database, user_id: ObjectId, todo_id: str, changes: dict
+) -> tuple[dict, dict] | None:
+    if not changes or changes.keys() - {"title", "body", "due_at", "status"}:
+        raise TodoValidationError("Supply at least one editable task field.")
+    row = get_personal(db, user_id, todo_id)
+    if row is None:
+        return None
+    item, parent = row
+    if "title" in changes or "body" in changes:
+        _check_text(changes.get("title", item["title"]), changes.get("body", item.get("body")))
+    if changes == {"status": "done"} and item.get("status") == "done":
+        return row
+    updated = db.todos.find_one_and_update(
+        _unchanged_item(item, parent),
+        {"$set": changes, "$inc": {"revision": 1}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        raise TodoValidationError("Task changed. Refresh and retry.")
+    return updated, parent
+
+
+def delete_personal(db: Database, user_id: ObjectId, todo_id: str, revision: int) -> bool:
+    row = get_personal(db, user_id, todo_id)
+    if row is None:
+        return False
+    item, parent = row
+    if item.get("revision", 0) != revision:
+        raise TodoValidationError("Task changed. Refresh and confirm deletion again.")
+    result = db.todos.delete_one(_unchanged_item(item, parent))
+    return result.deleted_count == 1

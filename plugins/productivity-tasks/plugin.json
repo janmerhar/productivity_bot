@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "productivity-tasks",
+  "version": "0.1.0",
+  "description": "Keep a private task list across conversations. Save tasks with due dates, review details, edit, complete and delete tasks.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Productivity Tasks",
+        "shortDescription": "Manage your personal task list across conversations.",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "defaultPrompt": [
+          "Show my open tasks.",
+          "Add a task to renew my library card.",
+          "Show my completed tasks."
+        ]
+      }
+    }
+  }
+}

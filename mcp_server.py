@@ -1,41 +1,75 @@
 import argparse
 from collections.abc import Callable
+from functools import partial
 
 from fastmcp import FastMCP
+from fastmcp.server.auth import AuthProvider
 from pydantic import ValidationError
 from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
-from config.mcp_env import McpSettings
+from config.mcp_env import DEVELOPMENT_USER_ID, LocalMcpSettings, RemoteMcpSettings
+from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
 from mcp_tools.todo import register_todo_tools
+from services.todo_service import ensure_mcp_indexes
 
 
-def create_server(db: Database, current_user_id: Callable[[], int]) -> FastMCP:
-    mcp = FastMCP("Productivity Bot", mask_error_details=True, strict_input_validation=True)
-    register_todo_tools(mcp, db, current_user_id)
+def local_identity(user_id: str = DEVELOPMENT_USER_ID) -> Identity:
+    return Identity("local", user_id, can_write=True)
+
+
+def create_server(
+    db: Database,
+    current_identity: Callable[[], Identity] | None = None,
+    *,
+    auth: AuthProvider | None = None,
+) -> FastMCP:
+    if current_identity is None:
+        current_identity = auth0_identity if auth is not None else local_identity
+    mcp = FastMCP(
+        "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True
+    )
+    register_todo_tools(mcp, db, current_identity)
     return mcp
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--local", action="store_true", required=True, help="Run on loopback only")
-    parser.parse_args()
+    parser.add_argument(
+        "--local", action="store_true", help="Force local mode even when Auth0 is configured"
+    )
+    args = parser.parse_args()
 
     try:
-        settings = McpSettings()
+        settings = LocalMcpSettings()
+        if args.local or not (settings.mcp_base_url or settings.mcp_auth0_issuer):
+            current_identity = partial(local_identity, settings.mcp_local_user_id)
+            auth = None
+            allowed_hosts = ["127.0.0.1", "localhost"]
+        else:
+            settings = RemoteMcpSettings()
+            current_identity = None
+            auth = TodoAuthProvider(settings)
+            allowed_hosts = [settings.mcp_base_url.host]
     except ValidationError as exc:
         parser.error(str(exc))
 
-    user_id = settings.mcp_discord_user_id
-    if user_id is None:
-        parser.error("--local requires MCP_DISCORD_USER_ID")
-
     try:
-        with MongoClient(settings.mongo_uri) as client:
-            server = create_server(client[settings.mongo_db], lambda: user_id)
-            server.run(transport="http", host="127.0.0.1", port=8000, path="/mcp")
+        with MongoClient(settings.mcp_mongo_uri.get_secret_value()) as client:
+            db = client[settings.mcp_mongo_db]
+            ensure_mcp_indexes(db)
+            server = create_server(db, current_identity, auth=auth)
+            server.run(
+                transport="http",
+                host="127.0.0.1",
+                port=8000,
+                path="/mcp",
+                stateless_http=True,
+                allowed_hosts=allowed_hosts,
+                uvicorn_config={"access_log": False},
+            )
     except PyMongoError:
-        parser.error("Cannot initialize MongoDB. Check MONGO_URI and MONGO_DB.")
+        parser.error("Cannot initialize MongoDB. Check MCP_MONGO_URI and MCP_MONGO_DB.")
     except KeyboardInterrupt:
         pass
