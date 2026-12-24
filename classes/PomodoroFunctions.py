@@ -12,6 +12,7 @@ from classes.PomodoroVoiceManager import PomodoroVoiceManager
 from config.db import mongo_db
 from schemas.pomodoro import (
     PomodoroExtendResult,
+    PomodoroJobData,
     PomodoroPauseResult,
     PomodoroResumeResult,
     PomodoroState,
@@ -184,18 +185,15 @@ class PomodoroFunctions:
         ).replace(microsecond=0)
 
         schedule = OneTimeSchedule2(datetime=end_time.isoformat())
-        data: Dict[str, Any] = {
-            "mode": normalized_mode,
-            "duration": str(resolved_duration),
-            "total_duration_minutes": str(resolved_duration),
-            "user": str(user_id),
-            "auto_cycle": False,
-            "streak": streak,
-        }
-        if focus_duration is not None:
-            data["focus_duration"] = str(focus_duration)
-        if break_duration is not None:
-            data["break_duration"] = str(break_duration)
+        data = PomodoroJobData(
+            mode=normalized_mode,
+            duration=str(resolved_duration),
+            total_duration_minutes=str(resolved_duration),
+            user=str(user_id),
+            streak=streak,
+            focus_duration=str(focus_duration) if focus_duration is not None else None,
+            break_duration=str(break_duration) if break_duration is not None else None,
+        ).model_dump(exclude_none=True)
 
         return end_time, resolved_duration, data, schedule
 

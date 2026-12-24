@@ -1,7 +1,20 @@
 import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class PomodoroJobData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["focus", "break"]
+    duration: str = Field(min_length=1)
+    total_duration_minutes: str = Field(min_length=1)
+    user: str = Field(min_length=1)
+    auto_cycle: bool = False
+    streak: int = 0
+    focus_duration: str | None = None
+    break_duration: str | None = None
 
 
 class PomodoroStopResult(BaseModel):
