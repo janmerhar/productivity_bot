@@ -17,6 +17,7 @@ from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
 from mcp_tools.events import register_events
 from mcp_tools.pomodoro import register_pomodoro_tools
 from mcp_tools.reminders import run_worker
+from mcp_tools.settings import register_settings_tools
 from mcp_tools.standalone_reminders import register_reminder_tools
 from mcp_tools.todo import register_todo_tools
 from services.todo_service import ensure_mcp_indexes
@@ -24,12 +25,13 @@ from services.todo_service import ensure_mcp_indexes
 
 SERVER_VERSION = "0.1.0"
 SERVER_DESCRIPTION = (
-    "Private task management for personal todo lists, standalone reminders, and Pomodoro timers."
+    "Private task management for personal todo lists, standalone reminders, Pomodoro timers, and settings."
 )
 SERVER_INSTRUCTIONS = (
-    "Use these tools only for the signed-in user's private tasks, lists, reminders, and timers. "
+    "Use these tools only for the signed-in user's private tasks, lists, reminders, timers, and settings. "
     "Dates and times are returned in UTC unless an input takes a timezone or cron expression. "
     "Generate a fresh request_id for each intended creation and reuse it only for identical retries. "
+    "Use get_settings and set_timezone to read or update the signed-in user's saved IANA timezone. "
     "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
     "confirmation; pass the current revision and confirm=true only after the user agrees. "
     "If a tool reports that monitoring is required, subscribe to the relevant event in the current "
@@ -43,6 +45,7 @@ def register_tools(
     register_todo_tools(mcp, db, current_identity, discord_db=discord_db)
     register_reminder_tools(mcp, db, current_identity, discord_db=discord_db)
     register_pomodoro_tools(mcp, db, current_identity, discord_db=discord_db)
+    register_settings_tools(mcp, db, current_identity, discord_db=discord_db)
 
 
 def _worker_lifespan(db: Database, discord_db: Database):
