@@ -10,6 +10,7 @@ from pymongo import ReturnDocument
 from classes.OpenAIFunctions import OpenAIFunctions, DEFAULT_OPENAI_MODEL
 from classes.UserSettings import UserSettings
 from config.db import mongo_db
+from services.account_service import owner_account_id
 
 
 _TIMEZONE_ALIASES = {
@@ -77,11 +78,13 @@ class UserSettingsFunctions:
             raise ValueError("Invalid timezone identifier.")
 
         now = datetime.datetime.utcnow().isoformat()
+        account_id = owner_account_id(mongo_db, key)
         updated_doc = UserSettingsFunctions._collection().find_one_and_update(
             {"user_id": key},
             {
                 "$set": {
                     "user_id": key,
+                    "account_id": account_id,
                     "timezone": resolved,
                     "updated_at": now,
                 },
@@ -138,11 +141,13 @@ class UserSettingsFunctions:
                 raise ValueError("Workspace id must be an integer.") from exc
 
         now = datetime.datetime.utcnow().isoformat()
+        account_id = owner_account_id(mongo_db, key)
         updated_doc = UserSettingsFunctions._collection().find_one_and_update(
             {"user_id": key},
             {
                 "$set": {
                     "user_id": key,
+                    "account_id": account_id,
                     "toggl_api_key": cleaned,
                     "toggl_workspace_id": cleaned_workspace_id,
                     "updated_at": now,
@@ -167,11 +172,13 @@ class UserSettingsFunctions:
             raise ValueError("Workspace id must be an integer.") from exc
 
         now = datetime.datetime.utcnow().isoformat()
+        account_id = owner_account_id(mongo_db, key)
         updated_doc = UserSettingsFunctions._collection().find_one_and_update(
             {"user_id": key},
             {
                 "$set": {
                     "user_id": key,
+                    "account_id": account_id,
                     "toggl_workspace_id": cleaned_workspace_id,
                     "updated_at": now,
                 },

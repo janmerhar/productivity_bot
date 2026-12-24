@@ -1,11 +1,12 @@
 """Maintenance-window import. Run as python -m scripts.link_discord_todos."""
 import argparse
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from bson import ObjectId, encode
-from services.todo_service import account_guard, default_personal_list, ensure_shared_indexes, personal_query, personal_list_type
+from services.todo_service import default_personal_list, ensure_shared_indexes, personal_query, personal_list_type
 
 
 def _rollback(db, target, binding, journal):
@@ -19,13 +20,13 @@ def _rollback(db, target, binding, journal):
     for parent in journal["lists"]:
         target.todo_lists.delete_one({"_id": journal["mapping"][str(parent["_id"])] , "mcp_import_id": token})
         db.todo_lists.update_one({"_id": parent["_id"]}, {"$setOnInsert": parent}, upsert=True)
-    db.account_identities.update_one({"_id": binding["_id"], "discord_link_state": "migrating"},
+    db.identities.update_one({"_id": binding["_id"], "discord_link_state": "migrating"},
                                     {"$set": {"discord_link_state": "pending"}})
     db.mcp_todo_imports.update_one({"_id": binding["account_id"]}, {"$set": {"state": "rolled_back"}})
 
 
 def import_account(db, target, owner, *, apply=False, consent=False, maintenance=False, backup_path=None, rollback=False):
-    binding = db.account_identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
+    binding = db.identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
     if not binding or binding["_id"].get("issuer") == "local":
         raise ValueError("A verified non-local pending Discord binding is required.")
     if binding["discord_link_state"] == "active":
@@ -69,8 +70,9 @@ def import_account(db, target, owner, *, apply=False, consent=False, maintenance
         if not record or key is None or account_id(db, record["issuer"], record["subject"], create=False) != owner:
             raise ValueError("Renew todo monitoring with the approved Discord sharing client before importing pending alerts.")
         _delivery(record, Fernet(key.get_secret_value()), now)
-    with account_guard(db, owner):
-        binding = db.account_identities.find_one({"_id": binding["_id"], "account_id": owner,
+    # Maintenance requires both clients stopped; no account-wide lock is taken.
+    with nullcontext():
+        binding = db.identities.find_one({"_id": binding["_id"], "account_id": owner,
             "discord_user_id": binding["discord_user_id"], "discord_link_state": {"$in": ["pending", "migrating"]}})
         if not binding:
             raise ValueError("Link changed. Keep maintenance enabled and inspect the journal.")
@@ -104,7 +106,7 @@ def import_account(db, target, owner, *, apply=False, consent=False, maintenance
                     if personal_list_type(parent) == "default" else ObjectId()
                 )
             db.mcp_todo_imports.replace_one({"_id": owner}, journal, upsert=True)
-        changed = db.account_identities.update_one({"_id": binding["_id"], "discord_link_state": {"$in": ["pending", "migrating"]}},
+        changed = db.identities.update_one({"_id": binding["_id"], "discord_link_state": {"$in": ["pending", "migrating"]}},
             {"$set": {"discord_link_state": "migrating"}})
         if not changed.matched_count:
             raise ValueError("Link changed. Check maintenance state.")
@@ -122,14 +124,14 @@ def import_account(db, target, owner, *, apply=False, consent=False, maintenance
                     suffix += 1
                     name = parent["name"][:70] + f" ({suffix})"
                 target.todo_lists.insert_one({**parent, "_id": target_id, "name": name, "name_key": name.lower(),
-                    "user_id": binding["discord_user_id"], "mcp_import_id": journal["token"]})
+                    "user_id": binding["discord_user_id"], "account_id": owner, "mcp_import_id": journal["token"]})
             for task in tasks:
                 parent = next(p for p in parents if p["_id"] == task["list_id"])
                 mapped_id = journal["mapping"][str(task["list_id"])]
                 mapped = target.todo_lists.find_one({**personal_query(binding["discord_user_id"]), "_id": mapped_id})
                 if not mapped or personal_list_type(mapped) != personal_list_type(parent):
                     raise ValueError("Mapped target ownership or type changed.")
-                copied = {**task, "list_id": journal["mapping"][str(task["list_id"])],
+                copied = {**task, "list_id": journal["mapping"][str(task["list_id"])], "account_id": owner,
                           "created_by_user_id": binding["discord_user_id"], "mcp_import_id": journal["token"]}
                 if copied.get("reminder"):
                     copied["reminder"] = {**copied["reminder"], "account_id": owner,
@@ -145,7 +147,7 @@ def import_account(db, target, owner, *, apply=False, consent=False, maintenance
                 raise ValueError("Source verification failed.")
             # Once activation is attempted an uncertain acknowledgement cannot justify deleting shared data.
             activation_attempted = True
-            activated = db.account_identities.update_one({"_id": binding["_id"], "discord_link_state": "migrating"}, {"$set": {"discord_link_state": "active"}})
+            activated = db.identities.update_one({"_id": binding["_id"], "discord_link_state": "migrating"}, {"$set": {"discord_link_state": "active"}})
             if not activated.matched_count:
                 raise ValueError("Activation conflict. Keep both stores and inspect the journal.")
             db.mcp_todo_imports.update_one({"_id": owner}, {"$set": {"state": "active"}})

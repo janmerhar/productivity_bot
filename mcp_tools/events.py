@@ -63,7 +63,7 @@ def active_subscription(
     if not record or account_id(db, record["issuer"], record["subject"], create=False) != user_id:
         return None
     if name == "todo.due":
-        link = db.account_identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}})
+        link = db.identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}})
         if link and (link.get("discord_link_state") == "migrating" or (
             link.get("discord_link_state") == "active" and record.get("discord_user_id") != link["discord_user_id"]
         )):
@@ -81,7 +81,7 @@ def active_reminder_subscription(db: Database, user_id: ObjectId, now: datetime)
 
 def _require_todo_link(db: Database, identity: Identity, user_id: ObjectId | None) -> None:
     binding = (
-        db.account_identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}})
+        db.identities.find_one({"account_id": user_id, "discord_user_id": {"$exists": True}})
         if user_id else None
     )
     if binding and binding.get("discord_link_state") in ("active", "migrating"):

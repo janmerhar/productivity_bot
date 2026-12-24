@@ -11,6 +11,7 @@ from classes.DailyJob import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from classes.OpenAIFunctions import OpenAIFunctions
 from config.db import mongo_db
 from config.env import settings
+from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
 from services.time_input import normalize_dotted_time_notation, parse_clock_time
 
@@ -214,6 +215,7 @@ class HabitFunctions:
             type="habit",
             data={"habit_id": habit_id},
             schedule=schedule,
+            account_id=habit.get("account_id") or owner_account_id(mongo_db, habit.get("user_id")),
         )
 
     @staticmethod
@@ -256,6 +258,7 @@ class HabitFunctions:
         document.pop("_id", None)
         document["created"] = datetime.datetime.now().isoformat()
         document["completitions"] = []
+        document["account_id"] = document.get("account_id") or owner_account_id(mongo_db, user_id)
 
         result = mongo_db["habits"].insert_one(document)
         document["_id"] = result.inserted_id
@@ -273,6 +276,7 @@ class HabitFunctions:
                 type=job.type,
                 data=copied_data,
                 schedule=copied_schedule,
+                account_id=document.get("account_id"),
             )
 
         return document
@@ -342,6 +346,7 @@ class HabitFunctions:
             "scope": scope_value,
             "guild_id": None if scope_value == "personal" else guild_id,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "channel_id": None if scope_value == "personal" else channel_id,
             "name": cleaned_name,
             "description": cleaned_description,

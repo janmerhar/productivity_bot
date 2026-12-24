@@ -8,6 +8,7 @@ from pymongo import ReturnDocument
 
 from classes.DailyJob import CronSchedule, OneTimeSchedule2, ScheduleConfig
 from config.db import mongo_db
+from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
 from services.todo_service import guarded_item_update, guarded_item_delete, guarded_insert, guarded_lists, default_personal_list
 
@@ -67,6 +68,16 @@ class TodoFunctions:
         if normalized not in TodoFunctions._TODO_REMINDER_DELIVERIES:
             return "auto"
         return normalized
+
+    @staticmethod
+    def _account_id_for_item(todo: Dict[str, Any]):
+        existing = todo.get("account_id")
+        if isinstance(existing, ObjectId):
+            return existing
+        return owner_account_id(
+            mongo_db,
+            todo.get("created_by_user_id") or todo.get("user_id"),
+        )
 
     @staticmethod
     def _normalize_scope(scope: str) -> str:
@@ -606,6 +617,7 @@ class TodoFunctions:
             "guild_id": guild_id,
             "channel_id": channel_id,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
             "created_at": TodoFunctions._utc_now(),
         }
@@ -668,6 +680,7 @@ class TodoFunctions:
             "guild_id": guild_id,
             "channel_id": None,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "list_type": TodoFunctions._DEFAULT_LIST_TYPE,
             "created_at": TodoFunctions._utc_now(),
         }
@@ -779,6 +792,7 @@ class TodoFunctions:
             type="todo",
             data=data,
             schedule=schedule,
+            account_id=TodoFunctions._account_id_for_item(todo),
         )
 
     @staticmethod
@@ -888,6 +902,7 @@ class TodoFunctions:
                 "guild_id": guild_id,
                 "channel_id": channel_id,
                 "data": data,
+                "account_id": TodoFunctions._account_id_for_item(enriched_item),
                 "schedule": {
                     "datetime": schedule.datetime,
                     "mode": schedule.mode,
@@ -906,6 +921,7 @@ class TodoFunctions:
             type="todo",
             data=data,
             schedule=schedule,
+            account_id=TodoFunctions._account_id_for_item(enriched_item),
         )
         return "created"
 
@@ -959,7 +975,13 @@ class TodoFunctions:
         document.pop("_id", None)
         for field in ("request_id", "reminder", "remind_at"):
             document.pop(field, None)
-        result = guarded_insert(mongo_db, todo_list, document) if todo_list else mongo_db["todos"].insert_one(document)
+        if todo_list:
+            result = guarded_insert(mongo_db, todo_list, document)
+        else:
+            account_id = TodoFunctions._account_id_for_item(document)
+            if account_id is not None:
+                document["account_id"] = account_id
+            result = mongo_db["todos"].insert_one(document)
         document["_id"] = result.inserted_id
 
         manager = DailyJobManager()
@@ -983,6 +1005,7 @@ class TodoFunctions:
                 type=job.type,
                 data=copied_data,
                 schedule=copied_schedule,
+                account_id=TodoFunctions._account_id_for_item(document),
             )
 
         return TodoFunctions._item_with_list_context(document, todo_list)
@@ -1186,6 +1209,7 @@ class TodoFunctions:
             "guild_id": stored_guild_id,
             "channel_id": stored_channel_id,
             "user_id": user_id,
+            "account_id": owner_account_id(mongo_db, user_id),
             "list_type": TodoFunctions._CUSTOM_LIST_TYPE,
             "created_at": TodoFunctions._utc_now(),
         }

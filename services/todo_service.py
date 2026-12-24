@@ -1,11 +1,13 @@
 from datetime import UTC, datetime
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from uuid import uuid4
 
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
+
+from services.account_service import account_id, ensure_identity_indexes, owner_account_id
 
 
 class TodoValidationError(ValueError):
@@ -21,6 +23,7 @@ def ensure_shared_indexes(db: Database) -> None:
 
 def ensure_mcp_indexes(db: Database) -> None:
     ensure_shared_indexes(db)
+    ensure_identity_indexes(db)
     db.todo_lists.create_index(
         [("user_id", 1), ("scope", 1), ("list_type", 1)],
         unique=True,
@@ -29,73 +32,80 @@ def ensure_mcp_indexes(db: Database) -> None:
     db.todos.create_index([("list_id", 1), ("created_at", -1), ("_id", -1)])
 
 
-def account_id(db: Database, issuer: str, subject: str, *, create: bool) -> ObjectId | None:
-    # Multiple verified logins can later point to the same internal account.
-    key = {"_id": {"issuer": issuer, "subject": subject}}
-    if create:
-        identity = db.account_identities.find_one_and_update(
-            key,
-            {"$setOnInsert": {"account_id": ObjectId()}},
-            upsert=True,
-            return_document=ReturnDocument.AFTER,
-        )
-    else:
-        identity = db.account_identities.find_one(key)
-    return identity["account_id"] if identity else None
-
-
-@contextmanager
-def account_guard(db: Database, owner: ObjectId):
-    key = {"_id": {"account_guard": owner}}
-    db.account_identities.update_one(key, {"$setOnInsert": {"task_lock": None}}, upsert=True)
-    token = uuid4().hex
-    if not db.account_identities.update_one({**key, "task_lock": None}, {"$set": {"task_lock": token}}).matched_count:
-        raise TodoValidationError("Account is busy or paused for maintenance. Retry later.")
-    try:
-        yield
-    finally:
-        db.account_identities.update_one({**key, "task_lock": token}, {"$set": {"task_lock": None}})
-
-
 @contextmanager
 def resolve_todo_account(db: Database, identity, discord_db: Database | None, *, create: bool = False):
     claim = identity.discord_user_id if identity.issuer != "local" else None
-    owner = account_id(db, identity.issuer, identity.subject, create=create or (claim is not None and discord_db is not None))
+    create_identity = create or (claim is not None and discord_db is not None)
+    existing_identity = db.identities.find_one(
+        {"_id": {"issuer": identity.issuer, "subject": identity.subject}},
+        {"account_id": 1},
+    )
+    initial_account_id = None
+    if (
+        existing_identity is None
+        and create_identity
+        and claim is not None
+        and discord_db is not None
+    ):
+        existing_link = db.identities.find_one(
+            {"discord_user_id": claim},
+            {"account_id": 1},
+        )
+        if existing_link:
+            discord_account = db.identities.find_one(
+                {"_id": {"issuer": "discord", "subject": str(claim)}},
+                {"account_id": 1},
+            )
+            has_auth_login = db.identities.find_one(
+                {
+                    "account_id": existing_link["account_id"],
+                    "_id.issuer": {"$ne": "discord"},
+                },
+                {"_id": 1},
+            )
+            if discord_account and not has_auth_login:
+                initial_account_id = discord_account["account_id"]
+    owner = (
+        existing_identity["account_id"]
+        if existing_identity
+        else account_id(
+            db,
+            identity.issuer,
+            identity.subject,
+            create=create_identity,
+            initial_account_id=initial_account_id,
+        )
+    )
     if owner is None:
         yield db, None, None
         return
-    with account_guard(db, owner) if identity.issuer != "local" else nullcontext():
-        binding = db.account_identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
-        if not binding and claim is not None and discord_db is not None:
-            db.account_identities.create_index("discord_user_id", unique=True,
-                partialFilterExpression={"discord_user_id": {"$exists": True}})
-            db.account_identities.create_index("account_id", unique=True,
-                partialFilterExpression={"discord_user_id": {"$exists": True}}, name="one_discord_link_per_account")
-            state = "active"
-            try:
-                binding = db.account_identities.find_one_and_update(
-                    {"_id": {"issuer": identity.issuer, "subject": identity.subject},
-                     "account_id": owner, "discord_user_id": {"$exists": False}},
-                    {"$set": {"discord_user_id": claim, "discord_link_state": state}},
-                    return_document=ReturnDocument.AFTER,
-                )
-            except DuplicateKeyError:
-                raise TodoValidationError("Discord account already linked. Prove both accounts before importing.") from None
-            if binding is None:
-                raise TodoValidationError("Account link changed. Reconnect and retry.")
-        if binding:
-            if claim != binding["discord_user_id"] or discord_db is None:
-                raise TodoValidationError("Discord sharing requires the original verified Discord login and configured storage.")
-            if binding["discord_link_state"] == "active":
-                # Check the configured store before routing; never substitute an empty private workspace.
-                discord_db.todo_lists.find_one({"scope": "personal", "user_id": claim}, {"_id": 1})
-                yield discord_db, claim, owner
-                return
-            if db.mcp_todo_imports.find_one({"_id": owner, "state": "migrating"}):
-                raise TodoValidationError("Account import needs recovery. Keep access paused.")
-            if binding["discord_link_state"] != "pending":
-                raise TodoValidationError("Account import is paused. Contact the operator.")
-        yield db, owner, owner
+    binding = db.identities.find_one({"account_id": owner, "discord_user_id": {"$exists": True}})
+    if not binding and claim is not None and discord_db is not None:
+        ensure_identity_indexes(db)
+        try:
+            binding = db.identities.find_one_and_update(
+                {"_id": {"issuer": identity.issuer, "subject": identity.subject},
+                 "account_id": owner, "discord_user_id": {"$exists": False}},
+                {"$set": {"discord_user_id": claim, "discord_link_state": "active"}},
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            raise TodoValidationError("Discord account already linked. Prove both accounts before importing.") from None
+        if binding is None:
+            raise TodoValidationError("Account link changed. Reconnect and retry.")
+    if binding:
+        if claim != binding["discord_user_id"] or discord_db is None:
+            raise TodoValidationError("Discord sharing requires the original verified Discord login and configured storage.")
+        if binding.get("discord_link_state", "active") == "active":
+            # Check the configured store before routing; never substitute an empty private workspace.
+            discord_db.todo_lists.find_one({"scope": "personal", "user_id": claim}, {"_id": 1})
+            yield discord_db, claim, owner
+            return
+        if db.mcp_todo_imports.find_one({"_id": owner, "state": "migrating"}):
+            raise TodoValidationError("Account import needs recovery. Keep access paused.")
+        if binding["discord_link_state"] != "pending":
+            raise TodoValidationError("Account import is paused. Contact the operator.")
+    yield db, owner, owner
 
 
 def list_personal(
@@ -199,7 +209,8 @@ def default_personal_list(db: Database, user_id: int | ObjectId, *, create: bool
         query = {**personal_query(user_id), "name_key": "personal"}
         query.pop("_id")
         fields = {"name": "Personal", "name_key": "personal", "list_type": "default", "scope": "personal",
-                  "user_id": user_id, "guild_id": None, "channel_id": None, "created_at": datetime.now(UTC)}
+                  "user_id": user_id, "account_id": owner_account_id(db, user_id),
+                  "guild_id": None, "channel_id": None, "created_at": datetime.now(UTC)}
         try:
             db.todo_lists.update_one(query, {"$setOnInsert": fields}, upsert=True)
         except DuplicateKeyError:
@@ -209,7 +220,10 @@ def default_personal_list(db: Database, user_id: int | ObjectId, *, create: bool
         return db.todo_lists.find_one({**personal_query(user_id), "list_type": "default"})
     return db.todo_lists.find_one_and_update(
         {**personal_query(user_id), "list_type": "default"},
-        {"$setOnInsert": {"name": "Personal", "name_key": "personal", "user_id": user_id, "scope": "personal"}},
+        {"$setOnInsert": {
+            "name": "Personal", "name_key": "personal", "user_id": user_id, "scope": "personal",
+            "account_id": owner_account_id(db, user_id),
+        }},
         upsert=True,
         return_document=ReturnDocument.AFTER,
     )
@@ -227,6 +241,7 @@ def create_in_list(
     reminder: dict | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
+    account_id = parent.get("account_id") or owner_account_id(db, parent.get("user_id"))
     request = {
         "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
         "request_id": {"$eq": request_id, "$not": {"$type": "array"}},
@@ -238,6 +253,8 @@ def create_in_list(
     initial = {"status": "todo", "created_at": datetime.now(UTC), "updated_at": datetime.now(UTC),
                "title_key": title.lower(), "created_by_user_id": parent["user_id"], "assignee_id": None,
                "completed_at": None, "revision": 0}
+    if account_id is not None:
+        initial["account_id"] = account_id
     if reminder is not None:
         request["reminder.remind_before_minutes"] = reminder["remind_before_minutes"]
         initial["reminder"] = reminder
@@ -327,11 +344,13 @@ def guarded_lists(db: Database, *list_ids):
             parent = db.todo_lists.find_one({"_id": list_id})
             if parent is None:
                 raise TodoValidationError("List no longer exists.")
-            if parent.get("scope") != "personal" or not isinstance(parent.get("user_id"), int):
+            if parent.get("scope") != "personal":
                 continue
             locked = db.todo_lists.update_one({"_id": list_id, "mcp_write_token": None},
                                              {"$set": {"mcp_write_token": token}})
             if not locked.matched_count:
+                if db.todo_lists.find_one({"_id": list_id}, {"_id": 1}) is None:
+                    raise TodoValidationError("List no longer exists.")
                 raise TodoValidationError("List is busy. Refresh and retry.")
             held.append(list_id)
         yield
@@ -372,6 +391,9 @@ def guarded_item_delete(db: Database, query: dict):
 
 
 def guarded_insert(db: Database, parent: dict, document: dict):
+    account_id = parent.get("account_id") or owner_account_id(db, parent.get("user_id"))
+    if account_id is not None:
+        document["account_id"] = account_id
     with guarded_lists(db, parent["_id"]):
         current = db.todo_lists.find_one({"_id": parent["_id"]})
         if current is None or current.get("user_id") != parent.get("user_id"):
