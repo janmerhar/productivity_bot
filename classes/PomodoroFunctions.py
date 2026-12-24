@@ -3,7 +3,6 @@
 import asyncio
 import datetime
 import math
-from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from embeds.PomodoroEmbeds import PomodoroEmbeds
@@ -11,58 +10,15 @@ from classes.DailyJob import DailyJob, OneTimeSchedule2, ScheduleConfig
 from classes.DailyJobManager import DailyJobManager
 from classes.PomodoroVoiceManager import PomodoroVoiceManager
 from config.db import mongo_db
+from schemas.pomodoro import (
+    PomodoroExtendResult,
+    PomodoroPauseResult,
+    PomodoroResumeResult,
+    PomodoroState,
+    PomodoroStopResult,
+)
 from services.account_service import owner_account_id
 import discord
-
-
-@dataclass
-class PomodoroStopResult:
-    ok: bool
-    message: str
-    streak: int = 0
-    focus_duration: Optional[int] = None
-    break_duration: Optional[int] = None
-
-
-@dataclass
-class PomodoroExtendResult:
-    ok: bool
-    message: str
-    end_time: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
-    mode: Optional[str] = None
-
-
-@dataclass
-class PomodoroPauseResult:
-    ok: bool
-    message: str
-    mode: Optional[str] = None
-    duration_minutes: Optional[int] = None
-    remaining_minutes: Optional[int] = None
-    remaining_seconds: Optional[int] = None
-
-
-@dataclass
-class PomodoroResumeResult:
-    ok: bool
-    message: str
-    mode: Optional[str] = None
-    end_time: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
-
-
-@dataclass
-class PomodoroState:
-    exists: bool
-    mode: str = "focus"
-    end_time: Optional[datetime.datetime] = None
-    duration_minutes: Optional[int] = None
-    is_paused: bool = False
-    auto_cycle_enabled: bool = False
-    focus_duration: Optional[int] = None
-    break_duration: Optional[int] = None
-    streak: int = 0
 
 
 class PomodoroFunctions:
