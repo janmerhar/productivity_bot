@@ -212,15 +212,21 @@ def deliver_due(
         started = now or _now()
         token = uuid4().hex
         item = db.todos.find_one_and_update(
-            {"reminder.state": "pending", "reminder.next_attempt_at": {"$lte": cutoff}, **({
+            {
+                "reminder.state": "pending", "reminder.next_attempt_at": {"$lte": cutoff},
                 "reminder": {"$type": "object", "$not": {"$type": "array"}},
-                "reminder.account_id": {"$type": "objectId", "$not": {"$type": "array"}},
-                "reminder.discord_user_id": {"$type": ["int", "long"], "$not": {"$type": "array"}},
                 "reminder.event_id": {"$type": "string", "$not": {"$type": "array"}},
                 "reminder.generation": {"$type": "string", "$not": {"$type": "array"}},
                 "reminder.subscription_id": {"$type": "string", "$not": {"$type": "array"}},
                 "reminder.attempts": {"$type": ["int", "long"], "$not": {"$type": "array"}, "$gte": 0},
-            } if accounts_db is not None else {})},
+                **({
+                    "reminder.account_id": {"$type": "objectId", "$not": {"$type": "array"}},
+                    "reminder.discord_user_id": {"$type": ["int", "long"], "$not": {"$type": "array"}},
+                } if accounts_db is not None else {
+                    "reminder.account_id": {"$exists": False},
+                    "reminder.discord_user_id": {"$exists": False},
+                }),
+            },
             {"$set": {
                 "reminder.next_attempt_at": started + timedelta(seconds=60),
                 "reminder.claim_token": token,

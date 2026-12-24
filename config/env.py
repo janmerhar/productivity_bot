@@ -1,23 +1,11 @@
 from __future__ import annotations
 
-from typing import Annotated
+from pydantic import ValidationError, model_validator
 
-from pydantic import StringConstraints, ValidationError, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+from config.mongo_env import MongoSettings, NonEmptyStr
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        env_ignore_empty=True,
-        extra="ignore",
-        alias_generator=str.upper,
-        populate_by_name=True,
-    )
-
+class Settings(MongoSettings):
     discord_token: NonEmptyStr
 
     dev_mode: bool = False
@@ -40,9 +28,6 @@ class Settings(BaseSettings):
     stock_disabled: bool = True
     crypto_disabled: bool = True
     jobs_commands_disabled: bool = True
-
-    mongo_uri: NonEmptyStr
-    mongo_db: str = "productivity_bot"
 
     app_log_level: str = "INFO"
     lib_log_level: str = "WARNING"

@@ -87,7 +87,7 @@ if __name__ == "__main__":
     try:
         with ExitStack() as stack:
             client = stack.enter_context(MongoClient(settings.mcp_mongo_uri.get_secret_value()))
-            db = client[settings.mcp_mongo_db]
+            db = client[settings.mongo_db]
             ensure_mcp_indexes(db)
             discord_db = None
             if isinstance(settings, RemoteMcpSettings) and settings.mcp_discord_mongo_uri is not None:
@@ -104,6 +104,6 @@ if __name__ == "__main__":
                 uvicorn_config={"access_log": False},
             )
     except PyMongoError:
-        parser.error("Cannot initialize MongoDB. Check MCP_MONGO_URI and MCP_MONGO_DB.")
+        parser.error("Cannot initialize MongoDB. Check MONGO_URI, MONGO_DB, and any MCP connection settings.")
     except KeyboardInterrupt:
         pass

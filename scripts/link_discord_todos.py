@@ -172,6 +172,6 @@ if __name__ == "__main__":
     if settings.mcp_discord_mongo_uri is None:
         parser.error("Configure the separate Discord storage pair first.")
     with MongoClient(settings.mcp_mongo_uri.get_secret_value()) as private, MongoClient(settings.mcp_discord_mongo_uri.get_secret_value()) as shared:
-        print(import_account(private[settings.mcp_mongo_db], shared[settings.mcp_discord_mongo_db],
+        print(import_account(private[settings.mongo_db], shared[settings.mcp_discord_mongo_db],
             args.account_id, apply=args.apply, consent=args.consent, maintenance=args.maintenance,
             backup_path=args.backup_path, rollback=args.rollback))
