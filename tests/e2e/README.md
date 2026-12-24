@@ -16,7 +16,7 @@ Create a dedicated Discord test server, add the bot, and create one test channel
 ```powershell
 DEV_MODE=true
 DEV_GUILD_ID=<test guild id>
-MONGO_DB=productivity_bot_e2e
+MONGO_URI=mongodb://localhost:27017/productivity_bot_e2e
 ```
 
 Then start the bot:

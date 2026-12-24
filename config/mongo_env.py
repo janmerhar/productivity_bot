@@ -5,6 +5,7 @@ from pydantic import Field, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+DEFAULT_MONGO_DB = "productivity_bot"
 
 
 class MongoSettings(BaseSettings):
@@ -19,4 +20,3 @@ class MongoSettings(BaseSettings):
     )
 
     mongo_uri: NonEmptyStr = Field(repr=False)
-    mongo_db: str = "productivity_bot"

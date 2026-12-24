@@ -5,9 +5,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from bson import ObjectId, encode
-from pymongo import MongoClient
-
-from config.mcp_env import RemoteMcpSettings
 from services.todo_service import account_guard, default_personal_list, ensure_shared_indexes, personal_query, personal_list_type
 
 
@@ -160,18 +157,7 @@ def import_account(db, target, owner, *, apply=False, consent=False, maintenance
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("account_id", type=ObjectId)
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--consent", action="store_true")
-    parser.add_argument("--maintenance", action="store_true")
-    parser.add_argument("--backup-path")
-    parser.add_argument("--rollback", action="store_true")
-    args = parser.parse_args()
-    settings = RemoteMcpSettings()
-    if settings.mcp_discord_mongo_uri is None:
-        parser.error("Configure the separate Discord storage pair first.")
-    with MongoClient(settings.mcp_mongo_uri.get_secret_value()) as private, MongoClient(settings.mcp_discord_mongo_uri.get_secret_value()) as shared:
-        print(import_account(private[settings.mongo_db], shared[settings.mcp_discord_mongo_db],
-            args.account_id, apply=args.apply, consent=args.consent, maintenance=args.maintenance,
-            backup_path=args.backup_path, rollback=args.rollback))
+    argparse.ArgumentParser(description=__doc__).error(
+        "This cross-database migration is retired. Shared storage uses one MongoDB database; "
+        "existing private MCP records need a separately reviewed in-database migration."
+    )

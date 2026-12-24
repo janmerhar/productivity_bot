@@ -18,7 +18,7 @@ from mcp_tools.auth import Identity
 from mcp_tools.events import _now, active_reminder_subscription
 from mcp_tools.reminders import parse_time, stored_time
 from mcp_tools.todo import CREATE, MODIFY, READ, Description, Limit, Offset, Title
-from services.todo_service import _check_text, account_id, TodoValidationError
+from services.todo_service import _check_text, TodoValidationError, resolve_todo_account
 
 
 def occurrence(subscription: dict, when: datetime) -> dict:
@@ -134,7 +134,8 @@ def resumed_changes(db: Database, item: dict, now: datetime) -> dict:
 
 
 def register_reminder_tools(
-    mcp: FastMCP, db: Database, current_identity: Callable[[], Identity]
+    mcp: FastMCP, db: Database, current_identity: Callable[[], Identity],
+    *, discord_db: Database | None = None,
 ) -> None:
     @contextmanager
     def account(*, write=False, create=False):
@@ -144,7 +145,8 @@ def register_reminder_tools(
         try:
             if create:
                 db.mcp_reminders.create_index([("owner", 1), ("request_id", 1)], unique=True)
-            yield account_id(db, identity.issuer, identity.subject, create=create)
+            with resolve_todo_account(db, identity, discord_db, create=create) as (_, _, owner):
+                yield owner
         except PyMongoError:
             raise ToolError("Reminder database unavailable.") from None
         except TodoValidationError as exc:

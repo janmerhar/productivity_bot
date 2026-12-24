@@ -16,7 +16,7 @@ from mcp_tools.auth import Identity
 from mcp_tools.events import _now, active_subscription
 from mcp_tools.reminders import stored_time
 from mcp_tools.todo import CREATE, MODIFY, READ
-from services.todo_service import account_id
+from services.todo_service import TodoValidationError, resolve_todo_account
 
 
 Mode = Literal["focus", "break"]
@@ -75,16 +75,14 @@ def change_timer(db: Database, item: dict, changes: dict) -> dict:
     return result
 
 
-def bind_subscription(db: Database, owner, now: datetime, required: bool) -> dict | None:
+def bind_subscription(db: Database, owner, now: datetime) -> dict:
     try:
         subscription = active_subscription(db, owner, now, name="pomodoro.completed")
     except (RuntimeError, ValueError):
         raise ToolError("Pomodoro monitoring unavailable. Ask ChatGPT to monitor pomodoro.completed first.") from None
     if subscription:
         return {"subscription_id": subscription["_id"], "generation": subscription["generation"]}
-    if required:
-        raise ToolError("Ask ChatGPT to monitor pomodoro.completed in this chat first.")
-    return None
+    raise ToolError("Ask ChatGPT to monitor pomodoro.completed in this chat first.")
 
 
 def reconcile(db: Database, item: dict | None, now: datetime, *, fail_on_conflict: bool = False) -> dict | None:
@@ -146,7 +144,7 @@ def replay_start(db: Database, owner, request_id: str, arguments: dict, item: di
 
 def register_pomodoro_tools(
     mcp: FastMCP, db: Database, current_identity: Callable[[], Identity],
-    *, remote: bool = False,
+    *, discord_db: Database | None = None,
 ) -> None:
     @contextmanager
     def account(*, write=False, create=False):
@@ -154,18 +152,20 @@ def register_pomodoro_tools(
         if write and not identity.can_write:
             raise ToolError("Task write access required.")
         try:
-            owner = account_id(db, identity.issuer, identity.subject, create=create)
-            now = _now()
-            now = now.replace(microsecond=now.microsecond // 1000 * 1000)
-            yield owner, now
+            with resolve_todo_account(db, identity, discord_db, create=create) as (_, _, owner):
+                now = _now()
+                now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+                yield owner, now
         except PyMongoError:
             raise ToolError("Pomodoro database unavailable.") from None
+        except TodoValidationError as exc:
+            raise ToolError(str(exc)) from None
 
     @mcp.tool(annotations=CREATE)
     def start_pomodoro(request_id: RequestId, mode: Mode = "focus", duration_minutes: Minutes | None = None) -> dict:
         """Start a personal timer (focus 30 minutes, break 5). One running or paused session
         per account. Generate a fresh UUID request_id; reuse it only to retry the same start.
-        Timers and streaks are independent of Discord. Local mode has no outbound worker.
+        Monitor pomodoro.completed first. Timers and streaks are independent of Discord.
         """
         with account(write=True, create=True) as (owner, now):
             args = {"mode": mode, "duration_minutes": duration_minutes}
@@ -189,7 +189,7 @@ def register_pomodoro_tools(
                 "best_streak": old["best_streak"] if old else 0,
                 "auto_cycle": False, "focus_minutes": 30, "break_minutes": 5,
                 **phase(mode, duration_minutes, now),
-                "binding": bind_subscription(db, owner, now, remote),
+                "binding": bind_subscription(db, owner, now),
             }
             result = public_timer(item, now)
             item["request"] = {"request_id": request_id, "arguments": args, "result": result}
@@ -249,7 +249,7 @@ def register_pomodoro_tools(
             return public_timer(change_timer(db, item, {
                 "state": "running", "end_at": now + timedelta(seconds=item["remaining_seconds"]),
                 "remaining_seconds": 0,
-                "binding": bind_subscription(db, owner, now, remote),
+                "binding": bind_subscription(db, owner, now),
             }), now)
 
     @mcp.tool(annotations=MODIFY)
@@ -281,7 +281,7 @@ def register_pomodoro_tools(
         with account(write=True) as (owner, now):
             item = controlled(owner, now, ("completed",))
             return public_timer(change_timer(db, item, {
-                **phase(mode, duration_minutes, now), "binding": bind_subscription(db, owner, now, remote),
+                **phase(mode, duration_minutes, now), "binding": bind_subscription(db, owner, now),
             }), now)
 
     @mcp.tool(annotations=MODIFY)
