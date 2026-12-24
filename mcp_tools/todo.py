@@ -12,6 +12,14 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from mcp_tools.auth import Identity
+from mcp_tools.reminders import (
+    MONITOR_FIRST,
+    parse_time,
+    reminder_changes,
+    reminder_time,
+    schedule_reminder,
+    stored_time,
+)
 from mcp_tools.todo_lists import (
     TodoList,
     TodoListPage,
@@ -43,6 +51,8 @@ class Todo(TypedDict):
     list_id: str
     list_name: str
     due_at: str | None
+    remind_at: str | None
+    remind_before_minutes: int | None
 
 
 class TodoPage(TypedDict):
@@ -50,21 +60,10 @@ class TodoPage(TypedDict):
     has_more: bool
 
 
-def _due_at(value: datetime | str | None) -> str | None:
-    if isinstance(value, str):
-        try:
-            value = datetime.fromisoformat(value.strip())
-        except ValueError:
-            return None
-    if not isinstance(value, datetime):
-        return None
-    # PyMongo returns naive UTC datetimes by default.
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat()
-
-
 def _todo(item: dict, parent: dict) -> Todo:
+    due = stored_time(item.get("due_at"))
+    reminder = item.get("reminder") or {}
+    remind_at = stored_time(item.get("remind_at"))
     return {
         "id": str(item["_id"]),
         "revision": item.get("revision", 0),
@@ -73,7 +72,9 @@ def _todo(item: dict, parent: dict) -> Todo:
         "status": item.get("status") or "todo",
         "list_id": str(parent["_id"]),
         "list_name": parent["name"],
-        "due_at": _due_at(item.get("due_at")),
+        "due_at": due.isoformat() if due else None,
+        "remind_at": remind_at.isoformat() if remind_at else None,
+        "remind_before_minutes": reminder.get("remind_before_minutes"),
     }
 
 
@@ -84,18 +85,7 @@ Title = Annotated[str, Field(min_length=1, max_length=100)]
 Description = Annotated[str, Field(max_length=800)]
 Limit = Annotated[int, Field(ge=1, le=50)]
 Offset = Annotated[int, Field(ge=0, le=2147483647)]
-
-
-def _parse_due(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        due = datetime.fromisoformat(value)
-        if due.tzinfo is not None:
-            return due.astimezone(UTC)
-    except (ValueError, OverflowError):
-        pass
-    raise ToolError("Use an ISO 8601 date and time with a UTC offset or Z.")
+Minutes = Annotated[int, Field(ge=0, strict=True)]
 
 
 def register_todo_tools(
@@ -105,12 +95,16 @@ def register_todo_tools(
     list_move_lock = Lock()
 
     @contextmanager
-    def account(*, write: bool = False, create: bool = False, for_list: bool = False):
+    def account(
+        *, write: bool = False, create: bool = False, for_list: bool = False, scheduling: bool = False
+    ):
         identity = current_identity()
         if write and not identity.can_write:
             raise ToolError("Task write access required.")
         try:
             user_id = account_id(db, identity.issuer, identity.subject, create=create)
+            if user_id is None and scheduling:
+                raise ToolError(MONITOR_FIRST)
             if user_id is None and (write or for_list):
                 raise ToolError("List not found." if for_list else "Todo not found.")
             yield user_id
@@ -202,21 +196,46 @@ def register_todo_tools(
         description: Description | None = None,
         due_at: str | None = None,
         list_id: str | None = None,
+        remind_before_minutes: Minutes | None = None,
+        remind_at: str | None = None,
     ) -> Todo:
         """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
         for retries. Title and description combined allow 800 characters. Use ISO 8601 with
-        timezone for due_at. Due dates do not send reminders. Omit list_id for Personal
-        or choose a list ID from browse_todo_lists.
+        timezone for due_at. Omit list_id for Personal or use a list ID from browse_todo_lists.
+        Due dates are silent. Only on request, schedule one reminder with remind_before_minutes
+        (0 means at the deadline) or a timezone-aware remind_at. Monitoring must be active.
         """
-        due = _parse_due(due_at)
-        with account(write=True, create=list_id is None, for_list=list_id is not None) as user_id:
-            parent = (
-                default_personal_list(db, user_id)
-                if list_id is None
-                else owned_list(db, user_id, list_id)
-            )
+        due = parse_time(due_at) if due_at else None
+        scheduling = remind_before_minutes is not None or remind_at is not None
+        title = title.strip()
+        body = (description or "").strip() or None
+        with account(
+            write=True, create=list_id is None and not scheduling,
+            for_list=list_id is not None, scheduling=scheduling,
+        ) as user_id:
+            parent = owned_list(db, user_id, list_id) if list_id is not None else None
+            alert = reminder = None
+            if scheduling:
+                alert = reminder_time(due, remind_before_minutes, remind_at)
+                if parent is None:
+                    parent = db.todo_lists.find_one({
+                        "user_id": user_id, "scope": "personal", "list_type": "default",
+                    })
+                # A retry can arrive after delivery or after monitoring has expired.
+                if parent:
+                    existing = db.todos.find_one({
+                        "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
+                        "request_id": request_id,
+                        "title": title, "body": body, "due_at": due, "remind_at": alert,
+                        "reminder.remind_before_minutes": remind_before_minutes,
+                    })
+                    if existing:
+                        return _todo(existing, parent)
+                reminder = schedule_reminder(db, user_id, alert, due, remind_before_minutes)
+            if parent is None:
+                parent = default_personal_list(db, user_id)
             item, parent = create_in_list(
-                db, parent, request_id, title.strip(), (description or "").strip() or None, due
+                db, parent, request_id, title, body, due, remind_at=alert, reminder=reminder,
             )
             if parent["list_type"] == "custom":
                 # A concurrent list deletion must see this insert or lose its conditional delete.
@@ -236,10 +255,13 @@ def register_todo_tools(
         description: Description | None = None,
         due_at: str | None = None,
         list_id: str | None = None,
+        remind_before_minutes: Minutes | None = None,
+        remind_at: str | None = None,
     ) -> Todo:
         """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
         Omit unchanged fields. Use an empty string to clear a description or due date.
-        Use ISO 8601 with timezone for a new due date.
+        Use ISO 8601 with timezone for due_at and remind_at. With monitoring active, set
+        remind_before_minutes (0 means at the deadline) or remind_at. Clear either with remind_at="".
         """
         changes = {}
         if title is not None:
@@ -247,14 +269,31 @@ def register_todo_tools(
         if description is not None:
             changes["body"] = description.strip() or None
         if due_at is not None:
-            changes["due_at"] = _parse_due(due_at)
+            changes["due_at"] = parse_time(due_at) if due_at else None
         with (
             account(write=True) as user_id,
             list_move_lock if list_id is not None else nullcontext(),
         ):
             destination = owned_list(db, user_id, list_id) if list_id is not None else None
+            revision = None
+            reminder_state = None
+            if due_at is not None or remind_before_minutes is not None or remind_at is not None:
+                row = get_personal(db, user_id, todo_id)
+                if row is None:
+                    raise ToolError("Todo not found.")
+                item, parent = row
+                revision = item.get("revision", 0)
+                due = changes.get("due_at", stored_time(item.get("due_at")))
+                changes.update(reminder_changes(db, user_id, item, due, remind_before_minutes, remind_at))
+                if changes.get("reminder") and item.get("reminder"):
+                    reminder_state = item["reminder"]["state"]
+                if not changes and destination is None:
+                    return _todo(item, parent)
             try:
-                row = update_personal(db, user_id, todo_id, changes, destination=destination)
+                row = update_personal(
+                    db, user_id, todo_id, changes, destination=destination,
+                    expected_revision=revision, expected_reminder_state=reminder_state,
+                )
             except DuplicateKeyError:
                 raise ToolError("A task in that list already uses this request_id.") from None
         if row is None:
@@ -278,6 +317,8 @@ def register_todo_tools(
                 "updated_at": now,
                 "completed_at": now if status == "done" else None,
             }
+            if status == "done" and item.get("reminder"):
+                changes.update(remind_at=None, reminder=None)
             updated = db.todos.find_one_and_update(
                 _unchanged_item(item, parent),
                 {"$set": changes, "$inc": {"revision": 1}},

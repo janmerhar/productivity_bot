@@ -1,6 +1,9 @@
 import argparse
+import asyncio
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from functools import partial
+from threading import Event
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
@@ -9,9 +12,10 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
-from config.mcp_env import DEVELOPMENT_USER_ID, LocalMcpSettings, RemoteMcpSettings
+from config.mcp_env import DEVELOPMENT_USER_ID, LocalMcpSettings, RemoteMcpSettings, WebhookSettings
 from mcp_tools.auth import Identity, TodoAuthProvider, auth0_identity
 from mcp_tools.events import register_events
+from mcp_tools.reminders import run_worker
 from mcp_tools.todo import register_todo_tools
 from services.todo_service import ensure_mcp_indexes
 
@@ -28,11 +32,24 @@ def create_server(
 ) -> FastMCP:
     if current_identity is None:
         current_identity = auth0_identity if auth is not None else local_identity
+
+    @asynccontextmanager
+    async def lifespan(server):
+        stop = Event()
+        worker = asyncio.create_task(asyncio.to_thread(run_worker, db, stop))
+        try:
+            yield {}
+        finally:
+            stop.set()
+            await worker
+
+    events_enabled = auth is not None and WebhookSettings().mcp_webhook_key is not None
     mcp = FastMCP(
-        "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True
+        "Productivity Tasks", auth=auth, mask_error_details=True, strict_input_validation=True,
+        lifespan=lifespan if events_enabled else None,
     )
     register_todo_tools(mcp, db, current_identity)
-    if auth is not None:
+    if events_enabled:
         register_events(mcp, db, current_identity)
     return mcp
 

@@ -89,6 +89,21 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def todo_due_event(item: dict, due_at: datetime, remind_at: datetime) -> dict:
+    return {
+        "eventId": item["reminder"]["event_id"],
+        "name": TODO_DUE["name"],
+        "timestamp": remind_at.isoformat(),
+        "cursor": None,
+        "data": {
+            "todo_id": str(item["_id"]),
+            "title": item["title"],
+            "due_at": due_at.isoformat(),
+            "remind_at": remind_at.isoformat(),
+        },
+    }
+
+
 def _subscription_id(identity: Identity, params: Unsubscribe) -> str:
     fields = [identity.issuer, identity.subject, params.delivery.url, params.name, params.arguments]
     canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))

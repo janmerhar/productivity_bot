@@ -134,6 +134,9 @@ def create_in_list(
     title: str,
     body: str | None,
     due_at: datetime | None,
+    *,
+    remind_at: datetime | None = None,
+    reminder: dict | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     request = {
@@ -142,11 +145,16 @@ def create_in_list(
         "title": title,
         "body": body,
         "due_at": due_at,
+        "remind_at": remind_at,
     }
+    initial = {"status": "todo", "created_at": datetime.now(UTC)}
+    if reminder is not None:
+        request["reminder.remind_before_minutes"] = reminder["remind_before_minutes"]
+        initial["reminder"] = reminder
     try:
         item = db.todos.find_one_and_update(
             request,
-            {"$setOnInsert": {"status": "todo", "created_at": datetime.now(UTC)}},
+            {"$setOnInsert": initial},
             upsert=True,
             return_document=ReturnDocument.AFTER,
         )
@@ -176,22 +184,30 @@ def update_personal(
     changes: dict,
     *,
     destination: dict | None = None,
+    expected_revision: int | None = None,
+    expected_reminder_state: str | None = None,
 ) -> tuple[dict, dict] | None:
-    editable = {"title", "body", "due_at", "status"}
+    editable = {"title", "body", "due_at", "status", "remind_at", "reminder"}
     if (not changes and destination is None) or changes.keys() - editable:
         raise TodoValidationError("Supply at least one editable task field.")
     row = get_personal(db, user_id, todo_id)
     if row is None:
         return None
     item, parent = row
+    if expected_revision is not None and item.get("revision", 0) != expected_revision:
+        raise TodoValidationError("Task changed. Refresh and retry.")
     if "title" in changes or "body" in changes:
         _check_text(changes.get("title", item["title"]), changes.get("body", item.get("body")))
     if destination is not None and destination["_id"] != parent["_id"]:
         changes = {**changes, "list_id": destination["_id"], "updated_at": datetime.now(UTC)}
     if not changes or (changes == {"status": "done"} and item.get("status") == "done"):
         return row
+    query = _unchanged_item(item, parent)
+    if expected_reminder_state is not None:
+        # Delivery changes reminder state without incrementing the task revision.
+        query["reminder.state"] = expected_reminder_state
     updated = db.todos.find_one_and_update(
-        _unchanged_item(item, parent),
+        query,
         {"$set": changes, "$inc": {"revision": 1}},
         return_document=ReturnDocument.AFTER,
     )
