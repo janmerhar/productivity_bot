@@ -19,3 +19,20 @@ class TodoListCreate(BaseModel):
     channel_id: int | None = None
     account_id: ObjectId | None = None
     created_at: datetime | None = None
+
+
+class TodoList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    list_type: str
+    item_count: int
+    revision: str
+
+
+class TodoListPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[TodoList]
+    has_more: bool

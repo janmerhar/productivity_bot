@@ -26,3 +26,71 @@ class TodoCreate(BaseModel):
     revision: int = 0
     request_id: str | None = None
     account_id: ObjectId | None = None
+
+
+class TodoDiscordReminder(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["discord_dm"] = "discord_dm"
+    reminder_delivery: Literal["auto", "dm_me"]
+    remind_before_minutes: int | None
+    due_at: datetime
+
+
+class TodoMonitorReminder(BaseModel):
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    subscription_id: str
+    generation: str
+    event_id: str
+    state: Literal["pending"] = "pending"
+    attempts: int = 0
+    next_attempt_at: datetime
+    remind_before_minutes: int | None
+    due_at: datetime
+
+
+class Todo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    revision: int
+    title: str
+    description: str | None
+    status: str
+    list_id: str
+    list_name: str
+    due_at: str | None
+    remind_at: str | None
+    remind_before_minutes: int | None
+    reminder_delivery: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+
+class TodoPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[Todo]
+    has_more: bool
+
+
+class ClearedTodoList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    list_id: str
+    removed_count: int
+
+
+class DeletedTodoList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    deleted_id: str
+    removed_count: int
+
+
+class DeletedTodo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    deleted_id: str

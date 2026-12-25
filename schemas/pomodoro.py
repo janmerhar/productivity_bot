@@ -1,7 +1,7 @@
 import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 
 class PomodoroJobData(BaseModel):
@@ -70,3 +70,47 @@ class PomodoroState(BaseModel):
     focus_duration: int | None = None
     break_duration: int | None = None
     streak: int = 0
+
+
+class PomodoroNotification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str
+    session_id: str
+    mode: str
+    completed_at: str
+    state: str
+    attempts: int
+
+
+class NotificationFailure(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str
+    session_id: str
+    completed_at: str
+
+
+class Pomodoro(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+    session_id: str | None = None
+    mode: Literal["focus", "break"] | None = None
+    duration_minutes: int | None = None
+    end_at: str | None = None
+    remaining_seconds: int | None = None
+    streak: int | None = None
+    best_streak: int | None = None
+    auto_cycle: bool | None = None
+    focus_minutes: int | None = None
+    break_minutes: int | None = None
+    notifications: list[PomodoroNotification] = Field(default_factory=list)
+    notification_failure: NotificationFailure | None = None
+    notification_failure_count: int = 0
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        if self.state == "empty":
+            return {"state": "empty"}
+        return handler(self)
