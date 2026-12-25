@@ -21,6 +21,7 @@ from mcp_tools.reminder_delivery import (
 )
 from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
 from mcp_tools.webhook import send_event
+from schemas.todos import TodoMonitorReminder
 from services.todo_service import get_personal
 
 
@@ -73,16 +74,14 @@ def schedule_reminder(
             and stored_time(item["remind_at"]) == remind_at
         ):
             return previous
-    return {
-        "subscription_id": subscription["_id"],
-        "generation": subscription["generation"],
-        "event_id": uuid4().hex,
-        "state": "pending",
-        "attempts": 0,
-        "next_attempt_at": remind_at,
-        "remind_before_minutes": minutes,
-        "due_at": due_at,
-    }
+    return TodoMonitorReminder(
+        subscription_id=subscription["_id"],
+        generation=subscription["generation"],
+        event_id=uuid4().hex,
+        next_attempt_at=remind_at,
+        remind_before_minutes=minutes,
+        due_at=due_at,
+    ).model_dump()
 
 
 def reminder_changes(

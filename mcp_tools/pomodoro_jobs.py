@@ -10,8 +10,9 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
-from mcp_tools.pomodoro_state import Pomodoro, replay_start
-from schemas.pomodoro import PomodoroJobData
+from mcp_tools.pomodoro_state import replay_start
+from schemas.pomodoro import Pomodoro, PomodoroJobData
+from schemas.schedules import OneTimeSchedule2
 
 
 _locks: dict[tuple[int, str, int], Lock] = {}
@@ -207,22 +208,22 @@ def _build_public(
     focus_minutes: int = 30,
     break_minutes: int = 5,
 ) -> Pomodoro:
-    return {
-        "session_id": session_id,
-        "mode": mode,
-        "state": state,
-        "duration_minutes": duration_minutes,
-        "end_at": end_at.isoformat() if end_at is not None else None,
-        "remaining_seconds": remaining_seconds,
-        "streak": streak,
-        "best_streak": best_streak,
-        "auto_cycle": auto_cycle,
-        "focus_minutes": focus_minutes,
-        "break_minutes": break_minutes,
-        "notifications": [],
-        "notification_failure": None,
-        "notification_failure_count": 0,
-    }
+    return Pomodoro(
+        session_id=session_id,
+        mode=mode,
+        state=state,
+        duration_minutes=duration_minutes,
+        end_at=end_at.isoformat() if end_at is not None else None,
+        remaining_seconds=remaining_seconds,
+        streak=streak,
+        best_streak=best_streak,
+        auto_cycle=auto_cycle,
+        focus_minutes=focus_minutes,
+        break_minutes=break_minutes,
+        notifications=[],
+        notification_failure=None,
+        notification_failure_count=0,
+    )
 
 
 def _read_best(db: Database, user_id: int) -> int:
@@ -414,10 +415,7 @@ def _insert_task(
             break_duration=break_duration,
             auto_cycle=False,
         ),
-        "schedule": {
-            "datetime": end_local.isoformat(),
-            "mode": "one-time",
-        },
+        "schedule": OneTimeSchedule2(datetime=end_local.isoformat()).model_dump(),
         "last_run": None,
         "account_id": account_id,
         "revision": 0,
@@ -529,7 +527,7 @@ def _inspect(
         )
     if marker is not None:
         return "stopped", _stopped_public(marker, best), None
-    return "empty", {"state": "empty"}, None
+    return "empty", Pomodoro(state="empty"), None
 
 
 def get_linked(
@@ -582,7 +580,7 @@ def start_linked(
             "_id": {"owner": account_id, "request_id": request_id},
             "request_id": request_id,
             "arguments": args,
-            "result": result,
+            "result": result.model_dump(),
         }
         try:
             mcp_db.mcp_pomodoro_requests.insert_one(request_doc)
@@ -815,7 +813,7 @@ def restart_linked(
             account_id=account_id,
             mode=mode,
             duration_minutes=resolved_duration,
-            streak=completed["streak"],
+            streak=completed.streak or 0,
             focus_duration=values["raw_focus"],
             break_duration=values["raw_break"],
             now=now,
@@ -826,7 +824,7 @@ def restart_linked(
             db.tasks.delete_one({"_id": new_task["_id"]})
             raise
         stored_best = _read_best(db, user_id)
-        best = max(stored_best, completed["streak"])
+        best = max(stored_best, completed.streak or 0)
         if best > stored_best:
             _record_best(db, user_id, best, account_id)
         _clear_stopped_marker(db, user_id)

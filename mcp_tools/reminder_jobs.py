@@ -14,7 +14,16 @@ from pymongo.errors import DuplicateKeyError
 
 from mcp_tools.standalone_schedule import merged_schedule, next_occurrence
 from mcp_tools.time_utils import parse_time
-from schemas.reminders import ReminderEmbed, ReminderMessageData
+from schemas.reminders import (
+    BulkResumeResult,
+    ChangedCount,
+    DeletedReminder,
+    Reminder,
+    ReminderEmbed,
+    ReminderMessageData,
+    ReminderPage,
+)
+from schemas.schedules import CronSchedule, OneTimeSchedule2
 
 
 _MENTION_TOKEN = re.compile(r"(?:<@!?\d+>|<@&\d+>|@everyone|@here)")
@@ -286,15 +295,13 @@ def _logical_schedule(doc: dict) -> dict:
 
 def _task_schedule(schedule: dict) -> dict:
     if schedule.get("remind_at"):
-        return {
-            "mode": "one-time",
-            "datetime": _local_naive(parse_time(schedule["remind_at"])).isoformat(),
-        }
-    return {
-        "mode": "cron",
-        "expression": " ".join(str(schedule.get("cron") or "").split()),
-        "timezone": schedule.get("timezone"),
-    }
+        return OneTimeSchedule2(
+            datetime=_local_naive(parse_time(schedule["remind_at"])).isoformat(),
+        ).model_dump()
+    return CronSchedule(
+        expression=" ".join(str(schedule.get("cron") or "").split()),
+        timezone=schedule.get("timezone"),
+    ).model_dump()
 
 
 def _local_expiry(schedule: dict) -> str | None:
@@ -334,7 +341,7 @@ def _safe_next_after(schedule: dict, after: datetime) -> datetime | None:
         return None
 
 
-def public_discord_reminder(doc: dict, now: datetime) -> dict:
+def public_discord_reminder(doc: dict, now: datetime) -> Reminder:
     data = doc.get("data") or {}
     values = _content_values(doc)
     logical = _logical_schedule(doc)
@@ -354,23 +361,23 @@ def public_discord_reminder(doc: dict, now: datetime) -> dict:
     else:
         next_at = _safe_next_after(logical, now)
         next_occurrence_value = _utc_iso(next_at) if next_at else None
-    return {
-        "id": str(doc["_id"]),
-        "revision": _doc_revision(doc),
-        "title": values["title"],
-        "description": values["description"],
-        "status": "paused" if paused else "active",
-        "next_occurrence": next_occurrence_value,
-        "remind_at": logical.get("remind_at"),
-        "cron": logical.get("cron"),
-        "timezone": logical.get("timezone"),
-        "expires_at": logical.get("expires_at"),
-        "paused_until": (
+    return Reminder(
+        id=str(doc["_id"]),
+        revision=_doc_revision(doc),
+        title=values["title"],
+        description=values["description"],
+        status="paused" if paused else "active",
+        next_occurrence=next_occurrence_value,
+        remind_at=logical.get("remind_at"),
+        cron=logical.get("cron"),
+        timezone=logical.get("timezone"),
+        expires_at=logical.get("expires_at"),
+        paused_until=(
             _utc_iso(pause_until)
             if _as_bool(data.get("paused")) and pause_until
             else None
         ),
-    }
+    )
 
 
 def _search_text(doc: dict, logical: dict) -> str:
@@ -393,7 +400,7 @@ def get_discord_reminder(
     user_id: int,
     reminder_id: str,
     now: datetime,
-) -> dict:
+) -> Reminder:
     return public_discord_reminder(_owned_job(db, user_id, reminder_id), now)
 
 
@@ -407,13 +414,13 @@ def list_discord_reminders(
     limit: int,
     offset: int,
     now: datetime,
-) -> dict:
+) -> ReminderPage:
     if status not in ("all", "active", "paused"):
-        return {"items": [], "has_more": False}
+        return ReminderPage(items=[], has_more=False)
     direction = -1 if sort == "descending" else 1
     search = (query or "").strip().lower()
     seen = 0
-    page: list[dict] = []
+    page: list[Reminder] = []
     cursor = db.tasks.find(_user_filter(user_id)).sort("_id", direction)
     for doc in cursor:
         if not _is_reminder_doc(doc):
@@ -432,7 +439,7 @@ def list_discord_reminders(
         seen += 1
         if len(page) > limit:
             break
-    return {"items": page[:limit], "has_more": len(page) > limit}
+    return ReminderPage(items=page[:limit], has_more=len(page) > limit)
 
 
 def create_discord_reminder(
@@ -445,7 +452,7 @@ def create_discord_reminder(
     schedule: dict,
     request_id: str,
     now: datetime,
-) -> dict:
+) -> Reminder:
     _ensure_indexes(db)
     task_schedule = _task_schedule(schedule)
     data = _build_data(
@@ -518,7 +525,7 @@ def update_discord_reminder(
     expires_at: str | None,
     default_timezone: str | None,
     now: datetime,
-) -> dict:
+) -> Reminder:
     doc = _owned_job(db, user_id, reminder_id)
     existing_data = dict(doc.get("data") or {})
     values = _content_values(doc)
@@ -591,7 +598,7 @@ def delete_discord_reminder(
     *,
     revision: int,
     confirm: bool,
-) -> dict:
+) -> DeletedReminder:
     doc = _owned_job(db, user_id, reminder_id)
     if not confirm:
         raise ToolError("Confirm permanent deletion of this specific reminder first.")
@@ -605,7 +612,7 @@ def delete_discord_reminder(
     })
     if not result.deleted_count:
         raise ToolError("Reminder changed. Refresh and confirm deletion again.")
-    return {"deleted_id": reminder_id}
+    return DeletedReminder(deleted_id=reminder_id)
 
 
 def _pause_job(
@@ -640,7 +647,7 @@ def pause_discord_reminder(
     *,
     until: str | None,
     now: datetime,
-) -> dict:
+) -> Reminder:
     doc = _owned_job(db, user_id, reminder_id)
     until_time = parse_time(until) if until else None
     if until_time is not None and until_time <= now:
@@ -657,7 +664,7 @@ def pause_all_discord_reminders(
     *,
     until: str | None,
     now: datetime,
-) -> dict:
+) -> ChangedCount:
     until_time = parse_time(until) if until else None
     if until_time is not None and until_time <= now:
         raise ToolError("Choose a future pause end.")
@@ -668,7 +675,7 @@ def pause_all_discord_reminders(
         updated = _pause_job(db, doc, user_id, until_time, now)
         if updated is not doc:
             changed += 1
-    return {"changed_count": changed}
+    return ChangedCount(changed_count=changed)
 
 
 def resume_discord_reminder(
@@ -677,7 +684,7 @@ def resume_discord_reminder(
     reminder_id: str,
     *,
     now: datetime,
-) -> dict:
+) -> Reminder:
     doc = _owned_job(db, user_id, reminder_id)
     data = dict(doc.get("data") or {})
     had_pause_until = bool(str(data.get("pause_until") or "").strip())
@@ -694,7 +701,7 @@ def resume_all_discord_reminders(
     user_id: int,
     *,
     now: datetime,
-) -> dict:
+) -> BulkResumeResult:
     changed = skipped = 0
     for doc in db.tasks.find(_user_filter(user_id)):
         if not _is_reminder_doc(doc) or not _is_paused(doc, now):
@@ -708,7 +715,7 @@ def resume_all_discord_reminders(
             skipped += 1
             continue
         changed += 1
-    return {"changed_count": changed, "skipped_count": skipped}
+    return BulkResumeResult(changed_count=changed, skipped_count=skipped)
 
 
 def duplicate_discord_reminder(
@@ -718,7 +725,7 @@ def duplicate_discord_reminder(
     reminder_id: str,
     request_id: str,
     now: datetime,
-) -> dict:
+) -> Reminder:
     source = _owned_job(db, user_id, reminder_id)
     _ensure_indexes(db)
     existing = db.tasks.find_one({
