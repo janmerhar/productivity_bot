@@ -4,12 +4,11 @@ import hmac
 import json
 import secrets
 import socket
+import threading
 import time
 from ipaddress import ip_address, ip_network
 
 import aiohttp
-import dns.asyncresolver
-import dns.exception
 from mcp.shared.exceptions import MCPError
 from yarl import URL
 
@@ -20,20 +19,45 @@ _NON_PUBLIC = tuple(map(ip_network, (
 
 
 class _CallbackResolver(aiohttp.abc.AbstractResolver):
-    # asyncio.run waits for threaded getaddrinfo even after the HTTP timeout expires.
     async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+
+        def complete(outcome):
+            if result.done():
+                return
+            value, is_error = outcome
+            if is_error:
+                result.set_exception(value)
+            else:
+                result.set_result(value)
+
+        def lookup():
+            try:
+                outcome = (socket.getaddrinfo(host, port, family, socket.SOCK_STREAM), False)
+            except (OSError, UnicodeError) as exc:
+                outcome = (exc, True)
+            try:
+                loop.call_soon_threadsafe(complete, outcome)
+            except RuntimeError:
+                pass
+
+        # A daemon thread keeps a stalled system lookup from blocking asyncio.run shutdown.
+        threading.Thread(target=lookup, daemon=True).start()
         try:
-            answers = await dns.asyncresolver.resolve_name(host, family, lifetime=10, search=False)
-        except dns.exception.Timeout:
+            answers = await asyncio.wait_for(result, timeout=10)
+        except TimeoutError:
             raise TimeoutError("Callback lookup timed out.") from None
-        except dns.exception.DNSException:
+        except OSError:
             raise OSError("Callback lookup failed.") from None
         return [
             aiohttp.abc.ResolveResult(
-                hostname=host, host=ip, port=port, family=af, proto=socket.IPPROTO_TCP,
+                hostname=host, host=sockaddr[0], port=port, family=af,
+                proto=proto or socket.IPPROTO_TCP,
                 flags=socket.AI_NUMERICHOST,
             )
-            for ip, af in answers.addresses_and_families()
+            for af, _, proto, _, sockaddr in answers
+            if af in (socket.AF_INET, socket.AF_INET6)
         ]
 
     async def close(self):
