@@ -11,7 +11,6 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from mcp_tools.pomodoro_state import Pomodoro, replay_start
-from schemas.pomodoro import PomodoroJobData
 
 
 _locks: dict[tuple[int, str, int], Lock] = {}
@@ -364,7 +363,7 @@ def _phase_data(
     break_duration: int | None,
     auto_cycle: bool,
 ) -> dict:
-    data = PomodoroJobData(
+    data = dict(
         mode=mode,
         duration=str(duration_minutes),
         total_duration_minutes=str(duration_minutes),
@@ -377,8 +376,8 @@ def _phase_data(
         break_duration=(
             str(break_duration) if break_duration is not None else None
         ),
-    ).model_dump(exclude_none=True)
-    return data
+    )
+    return {key: value for key, value in data.items() if value is not None}
 
 
 def _insert_task(

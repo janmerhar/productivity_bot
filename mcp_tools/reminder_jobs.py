@@ -14,7 +14,6 @@ from pymongo.errors import DuplicateKeyError
 
 from mcp_tools.standalone_schedule import merged_schedule, next_occurrence
 from mcp_tools.time_utils import parse_time
-from schemas.reminders import ReminderEmbed, ReminderMessageData
 
 
 _MENTION_TOKEN = re.compile(r"(?:<@!?\d+>|<@&\d+>|@everyone|@here)")
@@ -218,18 +217,20 @@ def _build_data(
         message_lines.append(title)
     embed = None
     if body or thumbnail:
-        embed = ReminderEmbed(
+        embed = dict(
             title=title,
             description=body,
             thumbnail_url=thumbnail,
-        ).model_dump(exclude_none=True)
-    data = ReminderMessageData(
+        )
+        embed = {key: value for key, value in embed.items() if value is not None}
+    data = dict(
         message="\n".join(message_lines).strip(),
         reminder_key=" ".join(title.lower().split()),
         embed=embed,
         expires_at=expires_at,
         notify_ping_users_in_dm=True if notify else None,
-    ).model_dump(exclude_none=True)
+    )
+    data = {key: value for key, value in data.items() if value is not None}
     data.update({
         "source": "reminder",
         "destination_type": "private",

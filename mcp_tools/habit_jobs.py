@@ -4,7 +4,6 @@ from datetime import time
 
 from pymongo.database import Database
 
-from schemas.tasks import HabitTaskData
 
 
 def _parse_reminder_schedule(task: dict) -> tuple[time, str | None] | None:
@@ -70,7 +69,7 @@ def sync_habit_reminder(
         "guild_id": None,
         "channel_id": None,
         "type": "habit",
-        "data": HabitTaskData(habit_id=str(habit_id)).model_dump(),
+        "data": {"habit_id": str(habit_id)},
         "schedule": {
             "mode": "cron",
             "expression": expression,

@@ -28,7 +28,6 @@ from mcp_tools.common import (
     Revision,
     UPDATE,
 )
-from schemas.habits import HabitCompletion, HabitCreate
 from services.timezone_settings import normalize_timezone, resolve_timezone
 
 
@@ -431,7 +430,7 @@ def _new_habit_document(
 ) -> dict:
     created = datetime.now().isoformat()
     if isinstance(owner_key, int):
-        document = HabitCreate(
+        document = dict(
             scope="personal",
             guild_id=None,
             channel_id=None,
@@ -440,7 +439,8 @@ def _new_habit_document(
             user_id=owner_key,
             account_id=account_id,
             created=created,
-        ).model_dump()
+            completitions=[],
+        )
     else:
         document = {
             "scope": "personal",
@@ -752,10 +752,10 @@ def register_habit_tools(
             reminder = _reminder_for(storage_db, linked, source_id)
             if _status_on_date(habit, recorded.date()) == status:
                 return _public_habit(habit, reminder)
-            entry = HabitCompletion(
+            entry = dict(
                 timestamp=recorded.isoformat(),
                 mode=status,
-            ).model_dump()
+            )
             updated = _revisioned_update(
                 storage_db,
                 habit,
