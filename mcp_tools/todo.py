@@ -1,9 +1,11 @@
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
+from bson import ObjectId
+from cryptography.fernet import InvalidToken
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
@@ -32,13 +34,15 @@ from mcp_tools.common import (
     TodoId,
     UPDATE,
 )
+from mcp_tools.events import active_subscription
 from mcp_tools.reminders import (
     MONITOR_FIRST,
     reminder_changes,
     reminder_time,
     schedule_reminder,
+    validate_reminder,
 )
-from mcp_tools.time_utils import parse_time, stored_time
+from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
 from mcp_tools.todo_lists import (
     TodoList,
     TodoListPage,
@@ -52,6 +56,7 @@ from services.todo_service import (
     create_in_list,
     default_personal_list,
     delete_personal,
+    duplicate_personal,
     ensure_shared_indexes,
     get_personal,
     guarded_item_update,
@@ -72,6 +77,8 @@ class Todo(TypedDict):
     due_at: str | None
     remind_at: str | None
     remind_before_minutes: int | None
+    reminder_delivery: NotRequired[str]
+    notification_note: NotRequired[str]
 
 
 class TodoPage(TypedDict):
@@ -93,11 +100,11 @@ class DeletedTodo(TypedDict):
     deleted_id: str
 
 
-def _todo(item: dict, parent: dict) -> Todo:
+def _todo(item: dict, parent: dict, *, notification_note: str | None = None) -> Todo:
     due = stored_time(item.get("due_at"))
     reminder = item.get("reminder") or {}
     remind_at = stored_time(item.get("remind_at"))
-    return {
+    result: Todo = {
         "id": str(item["_id"]),
         "revision": item.get("revision", 0),
         "title": item["title"],
@@ -109,6 +116,83 @@ def _todo(item: dict, parent: dict) -> Todo:
         "remind_at": remind_at.isoformat() if remind_at else None,
         "remind_before_minutes": reminder.get("remind_before_minutes"),
     }
+    if reminder.get("reminder_delivery"):
+        result["reminder_delivery"] = reminder["reminder_delivery"]
+    if notification_note:
+        result["notification_note"] = notification_note
+    return result
+
+
+def _todo_job_time(value: datetime) -> str:
+    return value.astimezone().replace(tzinfo=None).isoformat()
+
+
+def _discord_dm_reminder(due_at: datetime, minutes: int | None, delivery: str) -> dict:
+    return {
+        "state": "discord_dm",
+        "reminder_delivery": delivery,
+        "remind_before_minutes": minutes,
+        "due_at": due_at,
+    }
+
+
+def _schedule_discord_dm_job(
+    db: Database,
+    user_id: int,
+    account_id: ObjectId,
+    item: dict,
+    alert: datetime,
+    delivery: str,
+) -> None:
+    task_id = str(item["_id"])
+    data = {
+        "task_id": task_id,
+        "reminder_delivery": delivery,
+        "created_by_user_id": user_id,
+    }
+    if item.get("assignee_id") is not None:
+        data["assignee_id"] = item["assignee_id"]
+    db.tasks.update_one(
+        {"type": "todo", "data.task_id": task_id, "last_run": None},
+        {"$set": {
+            "guild_id": None,
+            "channel_id": None,
+            "data": data,
+            "schedule": {"datetime": _todo_job_time(alert), "mode": "one-time"},
+            "account_id": account_id,
+        }},
+        upsert=True,
+    )
+
+
+def _delete_discord_dm_jobs(db: Database, todo_ids: list[str]) -> None:
+    if todo_ids:
+        db.tasks.delete_many({
+            "type": "todo", "data.task_id": {"$in": todo_ids}, "last_run": None,
+        })
+
+
+def _monitoring_active(db: Database, user_id: ObjectId) -> bool:
+    try:
+        return active_subscription(db, user_id, _now()) is not None
+    except (RuntimeError, ValueError, InvalidToken):
+        return False
+
+
+def _discord_reminder_note(monitoring_active: bool) -> str:
+    if monitoring_active:
+        return (
+            "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. "
+            "Tell the user it will arrive on Discord. ChatGPT todo.due monitoring is already active in this chat; "
+            "to configure ChatGPT to report this reminder here instead, call update_todo with "
+            'reminder_delivery="chatgpt".'
+        )
+    return (
+        "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. "
+        "Tell the user it will arrive on Discord. To configure ChatGPT to report reminders here instead, "
+        'the user must first say "Monitor my todo reminders in this chat"; once monitoring is active, call '
+        'update_todo with reminder_delivery="chatgpt".'
+    )
 
 
 ListName = Annotated[
@@ -135,12 +219,35 @@ RemindAt = Annotated[
 ]
 OptionalRemindAt = Annotated[RemindAt | None, Field(description=_REMIND_AT_DESCRIPTION)]
 TodoStatusFilter = Annotated[
-    Literal["open", "done", "all"],
-    Field(description="Filter: open covers todo and in_progress, done covers completed, or all."),
+    Literal["open", "active", "all", "todo", "in_progress", "done"],
+    Field(description="Filter: open/active covers todo and in_progress, or choose one status."),
 ]
 TodoStatus = Annotated[
     Literal["todo", "in_progress", "done"],
     Field(description="New status; todo or in_progress reopens a completed task."),
+]
+TodoSort = Annotated[
+    Literal["ascending", "descending"],
+    Field(description="Sort by creation time, oldest first or newest first."),
+]
+SearchQuery = Annotated[
+    str,
+    Field(
+        max_length=100,
+        description="Case-insensitive text filter across title, description and list name.",
+    ),
+]
+OptionalSearchQuery = Annotated[SearchQuery | None, Field(description="Optional search filter.")]
+ReminderDelivery = Annotated[
+    Literal["auto", "dm_me", "chatgpt", "off"],
+    Field(
+        description="Personal reminder delivery: auto, dm_me, chatgpt, or off. For linked Discord accounts, "
+        "auto and dm_me use Discord DMs by default; chatgpt is opt-in and requires active todo.due monitoring. "
+        "Unlinked accounts require active todo.due monitoring."
+    ),
+]
+OptionalReminderDelivery = Annotated[
+    ReminderDelivery | None, Field(description="Personal reminder delivery mode."),
 ]
 
 
@@ -198,7 +305,13 @@ def register_todo_tools(
         confirmation, pass that revision and confirm=true. Confirm again if it has changed.
         """
         with account(write=True, for_list=True) as (db, user_id, internal):
+            linked_ids = [
+                str(row["_id"]) for row in db.todos.find(
+                    {"list_id": ObjectId(list_id)}, {"_id": 1},
+                )
+            ] if isinstance(user_id, int) and ObjectId.is_valid(list_id) else []
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=False)
+            _delete_discord_dm_jobs(db, linked_ids)
         return {"list_id": list_id, "removed_count": count}
 
     @mcp.tool(title="Delete Todo List", annotations=DESTRUCTIVE)
@@ -210,7 +323,13 @@ def register_todo_tools(
         confirmation, pass that revision and confirm=true. Confirm again if it has changed.
         """
         with account(write=True, for_list=True) as (db, user_id, internal), list_move_lock:
+            linked_ids = [
+                str(row["_id"]) for row in db.todos.find(
+                    {"list_id": ObjectId(list_id)}, {"_id": 1},
+                )
+            ] if isinstance(user_id, int) and ObjectId.is_valid(list_id) else []
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=True)
+            _delete_discord_dm_jobs(db, linked_ids)
         return {"deleted_id": list_id, "removed_count": count}
 
     @mcp.tool(title="List Todos", annotations=READ)
@@ -219,15 +338,21 @@ def register_todo_tools(
         limit: Limit = 50,
         offset: Offset = 0,
         list_id: OptionalListId = None,
+        query: OptionalSearchQuery = None,
+        sort: TodoSort = "descending",
     ) -> TodoPage:
-        """List personal tasks newest first. Open includes to-do and in-progress tasks.
-        Optionally filter by list_id from browse_todo_lists. If has_more is true, add the
-        number returned to offset for the next page.
+        """List personal tasks, newest first by default. Open includes to-do and
+        in-progress tasks. Filter by status, list_id, or text in title, description or
+        list name, and choose ascending or descending order by creation time. If
+        has_more is true, add the number returned to offset for the next page.
         """
         with account(for_list=list_id is not None) as (db, user_id, internal):
             if user_id is None:
                 return {"items": [], "has_more": False}
-            filters = {"sort": "descending", "status": status, "limit": limit + 1, "offset": offset}
+            filters = {
+                "sort": sort, "status": status, "query": query,
+                "limit": limit + 1, "offset": offset,
+            }
             if list_id is None:
                 rows = list_personal(db, user_id, **filters)
             else:
@@ -256,21 +381,46 @@ def register_todo_tools(
         list_id: OptionalListId = None,
         remind_before_minutes: OptionalRemindBeforeMinutes = None,
         remind_at: OptionalRemindAt = None,
+        status: TodoStatus = "todo",
+        reminder_delivery: OptionalReminderDelivery = None,
     ) -> Todo:
         """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
         for retries. Title and description combined allow 800 characters. Use ISO 8601 with
         timezone for due_at. Omit list_id for Personal or use a list ID from browse_todo_lists.
-        Due dates are silent. Only on request, schedule one reminder with remind_before_minutes
-        (0 means at the deadline) or a timezone-aware remind_at. Monitoring must be active.
+        Due dates are silent unless reminder_delivery is auto, dm_me, or chatgpt, which defaults
+        the alert to the deadline. Use off to disable. For linked Discord accounts, auto, dm_me,
+        and an omitted reminder_delivery on a reminder schedule use Discord DMs by default;
+        chatgpt is an explicit opt-in and requires active todo.due monitoring. Tell the user the
+        notification will arrive on Discord and relay notification_note instructions for
+        configuring ChatGPT reporting. Unlinked accounts require active todo.due monitoring. If
+        monitoring is missing for an explicit chatgpt reminder, no task is created; tell the user
+        notifications are not active, offer to enable todo.due in this chat, and retry once
+        subscribed. When the result has notification_note, relay it to the user.
+        remind_before_minutes 0 means at the deadline; remind_at accepts offset-aware ISO.
         """
         due = parse_time(due_at) if due_at else None
-        scheduling = remind_before_minutes is not None or remind_at is not None
+        delivery = reminder_delivery
+        if delivery == "off":
+            remind_before_minutes = None
+            remind_at = None
+        elif (
+            remind_before_minutes is None
+            and remind_at is None
+            and delivery in ("auto", "dm_me", "chatgpt")
+            and due is not None
+        ):
+            remind_before_minutes = 0
+        scheduling = status != "done" and (
+            remind_before_minutes is not None or remind_at is not None
+        )
         title = title.strip()
         body = (description or "").strip() or None
         with account(
             write=True, create=list_id is None and not scheduling,
             for_list=list_id is not None, scheduling=scheduling,
         ) as (db, user_id, internal):
+            linked = isinstance(user_id, int)
+            preferred_delivery = delivery or "auto"
             parent = owned_list(db, user_id, list_id) if list_id is not None else None
             alert = reminder = None
             if scheduling:
@@ -279,21 +429,45 @@ def register_todo_tools(
                     parent = default_personal_list(db, user_id, create=False)
                 # A retry can arrive after delivery or after monitoring has expired.
                 if parent:
-                    existing = db.todos.find_one({
+                    existing_query = {
                         "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
                         "request_id": request_id,
                         "title": title, "body": body, "due_at": due, "remind_at": alert,
+                        "status": status,
                         "reminder.remind_before_minutes": remind_before_minutes,
-                    })
+                    }
+                    if delivery is not None:
+                        existing_query["reminder.reminder_delivery"] = delivery
+                    existing = db.todos.find_one(existing_query)
                     if existing:
+                        existing_state = (existing.get("reminder") or {}).get("state")
+                        if existing_state == "discord_dm":
+                            if linked and delivery in ("auto", "dm_me", None):
+                                validate_reminder(alert, due, _now())
+                                _schedule_discord_dm_job(
+                                    db, user_id, internal, existing, alert, preferred_delivery,
+                                )
+                            note = _discord_reminder_note(linked and _monitoring_active(mcp_db, internal))
+                            return _todo(existing, parent, notification_note=note)
                         return _todo(existing, parent)
-                reminder = schedule_reminder(mcp_db, internal, alert, due, remind_before_minutes)
-                if isinstance(user_id, int):
-                    reminder.update(account_id=internal, discord_user_id=user_id)
+                use_discord_dm = linked and (delivery in ("auto", "dm_me") or delivery is None)
+                if use_discord_dm:
+                    validate_reminder(alert, due, _now())
+                    reminder = _discord_dm_reminder(
+                        due, remind_before_minutes, preferred_delivery,
+                    )
+                else:
+                    reminder = schedule_reminder(
+                        mcp_db, internal, alert, due, remind_before_minutes,
+                    )
+                    if linked:
+                        reminder.update(account_id=internal, discord_user_id=user_id)
+                    reminder["reminder_delivery"] = preferred_delivery
             if parent is None:
                 parent = default_personal_list(db, user_id)
             item, parent = create_in_list(
                 db, parent, request_id, title, body, due, remind_at=alert, reminder=reminder,
+                status=status,
             )
             if parent.get("list_type") == "custom":
                 # A concurrent list deletion must see this insert or lose its conditional delete.
@@ -304,7 +478,28 @@ def register_todo_tools(
                 if not result.matched_count:
                     db.todos.delete_one(_unchanged_item(item, parent))
                     raise ToolError("List no longer exists.")
-        return _todo(item, parent)
+            if linked and reminder and reminder.get("state") == "discord_dm":
+                _schedule_discord_dm_job(
+                    db, user_id, internal, item, alert, preferred_delivery,
+                )
+            note = (
+                _discord_reminder_note(_monitoring_active(mcp_db, internal))
+                if linked and reminder and reminder.get("state") == "discord_dm"
+                else None
+            )
+        return _todo(item, parent, notification_note=note)
+
+    @mcp.tool(title="Duplicate Todo", annotations=CREATE)
+    def duplicate_todo(todo_id: TodoId, request_id: RequestId) -> Todo:
+        """Duplicate a personal task in its current list, preserving title, description,
+        status and due date without copying its reminder. Generate a fresh request_id per
+        duplicate and reuse it only for identical retries.
+        """
+        with account(write=True) as (db, user_id, internal):
+            row = duplicate_personal(db, user_id, todo_id, request_id)
+            if row is None:
+                raise ToolError("Todo not found.")
+        return _todo(*row)
 
     @mcp.tool(title="Update Todo", annotations=UPDATE)
     def update_todo(
@@ -315,11 +510,20 @@ def register_todo_tools(
         list_id: OptionalListId = None,
         remind_before_minutes: OptionalRemindBeforeMinutes = None,
         remind_at: OptionalRemindAt = None,
+        reminder_delivery: OptionalReminderDelivery = None,
     ) -> Todo:
         """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
         Omit unchanged fields. Use an empty string to clear a description or due date.
         Use ISO 8601 with timezone for due_at and remind_at. With monitoring active, set
         remind_before_minutes (0 means at the deadline) or remind_at. Clear either with remind_at="".
+        Set reminder_delivery to auto, dm_me, chatgpt, or off. For linked Discord accounts, auto,
+        dm_me, and an omitted reminder_delivery on a reminder change use Discord DMs by default;
+        chatgpt is an explicit opt-in and requires active todo.due monitoring. Tell the user the
+        notification will arrive on Discord and relay notification_note instructions for
+        configuring ChatGPT reporting. If monitoring is missing for an explicit chatgpt reminder,
+        no change is saved; tell the user notifications are not active, offer to enable todo.due
+        in this chat, and retry once subscribed. When the result has notification_note, relay it
+        to the user.
         """
         changes = {}
         if title is not None:
@@ -335,20 +539,168 @@ def register_todo_tools(
             destination = owned_list(db, user_id, list_id) if list_id is not None else None
             revision = None
             reminder_state = None
-            if due_at is not None or remind_before_minutes is not None or remind_at is not None:
+            dm_job_to_schedule = None
+            remove_dm_jobs = False
+            if (
+                due_at is not None or remind_before_minutes is not None
+                or remind_at is not None or reminder_delivery is not None
+            ):
                 row = get_personal(db, user_id, todo_id)
                 if row is None:
                     raise ToolError("Todo not found.")
                 item, parent = row
                 revision = item.get("revision", 0)
                 due = changes.get("due_at", stored_time(item.get("due_at")))
-                changes.update(reminder_changes(mcp_db, internal, item, due, remind_before_minutes, remind_at))
-                if isinstance(user_id, int) and changes.get("reminder"):
-                    changes["reminder"].update(account_id=internal, discord_user_id=user_id)
-                if changes.get("reminder") and item.get("reminder"):
-                    reminder_state = item["reminder"]["state"]
+                raw_previous = item.get("reminder")
+                previous = raw_previous if isinstance(raw_previous, dict) else {}
+                previous_state = previous.get("state")
+                previous_dm = previous_state == "discord_dm"
+                previous_alert = stored_time(item.get("remind_at"))
+                previous_due = stored_time(previous.get("due_at"))
+                previous_minutes = previous.get("remind_before_minutes")
+                previous_delivery = previous.get("reminder_delivery")
+                mode = (
+                    reminder_delivery
+                    if reminder_delivery is not None
+                    else (
+                        "dm_me"
+                        if previous_dm and not previous_delivery
+                        else previous_delivery
+                    )
+                )
+                scheduling_requested = (
+                    remind_before_minutes is not None or remind_at is not None
+                )
+                if (
+                    mode is None
+                    and isinstance(user_id, int)
+                    and (previous_state == "pending" or scheduling_requested)
+                ):
+                    mode = "auto"
+                use_discord_dm = (
+                    mode in ("auto", "dm_me")
+                    and isinstance(user_id, int)
+                    and (
+                        reminder_delivery is not None
+                        or previous_dm
+                        or previous_state == "pending"
+                        or scheduling_requested
+                    )
+                )
+
+                if reminder_delivery == "off":
+                    changes.update(remind_at=None, reminder=None)
+                    if previous_state:
+                        reminder_state = previous_state
+                    remove_dm_jobs = True
+                elif use_discord_dm:
+                    if remind_before_minutes is not None or remind_at is not None:
+                        alert = reminder_time(due, remind_before_minutes, remind_at)
+                        alert_minutes = remind_before_minutes
+                    elif previous and previous_alert is not None and due is not None:
+                        if previous_minutes is not None and due != stored_time(item.get("due_at")):
+                            try:
+                                alert = due - timedelta(minutes=previous_minutes)
+                            except OverflowError:
+                                raise ToolError("Reminder offset is too large.") from None
+                        else:
+                            alert = previous_alert
+                        alert_minutes = previous_minutes
+                    elif due is not None:
+                        alert = due
+                        alert_minutes = 0
+                    else:
+                        alert = None
+                        alert_minutes = None
+
+                    if alert is None:
+                        if previous:
+                            changes.update(remind_at=None, reminder=None)
+                            if previous_state:
+                                reminder_state = previous_state
+                            remove_dm_jobs = True
+                    else:
+                        validate_reminder(alert, due, _now())
+                        reminder = _discord_dm_reminder(due, alert_minutes, mode)
+                        unchanged = (
+                            previous_dm
+                            and previous_alert == alert
+                            and previous_minutes == alert_minutes
+                            and previous_due == due
+                            and previous.get("reminder_delivery") == mode
+                        )
+                        if not unchanged:
+                            changes.update(remind_at=alert, reminder=reminder)
+                            if previous_state:
+                                reminder_state = previous_state
+                            dm_job_to_schedule = (alert, mode)
+                else:
+                    effective_minutes = remind_before_minutes
+                    effective_fixed = remind_at
+                    if (
+                        not previous
+                        and effective_minutes is None
+                        and remind_at is None
+                        and reminder_delivery in ("auto", "dm_me", "chatgpt")
+                        and due is not None
+                    ):
+                        effective_minutes = 0
+                    if (
+                        previous_dm and effective_minutes is None and effective_fixed is None
+                        and previous_alert is not None
+                    ):
+                        if previous_minutes is not None:
+                            effective_minutes = previous_minutes
+                        else:
+                            effective_fixed = previous_alert.isoformat()
+                    planned = reminder_changes(
+                        mcp_db, internal, item, due, effective_minutes, effective_fixed,
+                    )
+                    if planned.get("reminder"):
+                        planned["reminder"] = {
+                            **planned["reminder"],
+                            "reminder_delivery": (
+                                reminder_delivery
+                                or previous.get("reminder_delivery")
+                                or "auto"
+                            ),
+                        }
+                    elif (
+                        reminder_delivery is not None
+                        and not planned
+                        and previous
+                        and not previous_dm
+                        and previous.get("reminder_delivery") != reminder_delivery
+                    ):
+                        planned = {
+                            "reminder": {
+                                **previous,
+                                "reminder_delivery": reminder_delivery,
+                            }
+                        }
+                    changes.update(planned)
+                    if "reminder" in changes and previous_state:
+                        reminder_state = previous_state
+
+                if (
+                    isinstance(user_id, int)
+                    and changes.get("reminder")
+                    and changes["reminder"].get("state") == "pending"
+                ):
+                    changes["reminder"].update(
+                        account_id=internal, discord_user_id=user_id,
+                    )
+                if (
+                    previous_dm and isinstance(user_id, int)
+                    and (changes.get("reminder") or {}).get("state") == "pending"
+                ):
+                    remove_dm_jobs = True
                 if not changes and destination is None:
-                    return _todo(item, parent)
+                    note = (
+                        _discord_reminder_note(_monitoring_active(mcp_db, internal))
+                        if previous_state == "discord_dm" else None
+                    )
+                    return _todo(item, parent, notification_note=note)
             try:
                 row = update_personal(
                     db, user_id, todo_id, changes, destination=destination,
@@ -356,9 +708,22 @@ def register_todo_tools(
                 )
             except DuplicateKeyError:
                 raise ToolError("A task in that list already uses this request_id.") from None
+            if remove_dm_jobs and isinstance(user_id, int):
+                _delete_discord_dm_jobs(db, [todo_id])
+            elif dm_job_to_schedule is not None and isinstance(user_id, int) and row:
+                _schedule_discord_dm_job(
+                    db, user_id, internal, row[0], *dm_job_to_schedule,
+                )
+            note = (
+                _discord_reminder_note(_monitoring_active(mcp_db, internal))
+                if row and isinstance(user_id, int)
+                and (row[0].get("reminder") or {}).get("state") == "discord_dm"
+                and ("reminder" in changes or "remind_at" in changes)
+                else None
+            )
         if row is None:
             raise ToolError("Todo not found.")
-        return _todo(*row)
+        return _todo(*row, notification_note=note)
 
     @mcp.tool(title="Set Todo Status", annotations=UPDATE)
     def set_todo_status(todo_id: TodoId, status: TodoStatus) -> Todo:
@@ -386,6 +751,8 @@ def register_todo_tools(
             )
             if updated is None:
                 raise ToolError("Task changed. Refresh and retry.")
+            if status == "done" and isinstance(user_id, int):
+                _delete_discord_dm_jobs(db, [todo_id])
             return _todo(updated, parent)
 
     @mcp.tool(title="Complete Todo", annotations=UPDATE)
@@ -406,4 +773,6 @@ def register_todo_tools(
         with account(write=True) as (db, user_id, internal):
             if not delete_personal(db, user_id, todo_id, revision):
                 raise ToolError("Todo not found.")
+            if isinstance(user_id, int):
+                _delete_discord_dm_jobs(db, [todo_id])
         return {"deleted_id": todo_id}

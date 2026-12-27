@@ -107,16 +107,49 @@ class PomodoroFunctions:
         return max(0, fallback)
 
     @staticmethod
+    def _personal_pomodoro_jobs(user_id: int) -> List[DailyJob]:
+        jobs: List[DailyJob] = []
+        for doc in mongo_db["tasks"].find({
+            "type": "pomodoro",
+            "guild_id": None,
+            "channel_id": None,
+            "data.user": str(user_id),
+            "last_run": None,
+        }):
+            jobs.append(
+                DailyJob(
+                    id=doc["_id"],
+                    guild_id=None,
+                    channel_id=None,
+                    type=doc["type"],
+                    data=doc.get("data") or {},
+                    schedule=doc.get("schedule"),
+                    last_run=doc.get("last_run"),
+                    account_id=doc.get("account_id"),
+                )
+            )
+        return jobs
+
+    @staticmethod
     async def _list_scope_jobs(
         manager: DailyJobManager,
         interaction: discord.Interaction,
     ) -> List[DailyJob]:
         if interaction.guild_id is None:
-            return await asyncio.to_thread(
+            jobs = await asyncio.to_thread(
                 manager.list_jobs,
                 interaction.channel_id,
                 None,
             )
+            personal = await asyncio.to_thread(
+                PomodoroFunctions._personal_pomodoro_jobs,
+                interaction.user.id,
+            )
+            known = {str(job.id) for job in jobs}
+            jobs.extend(
+                job for job in personal if str(job.id) not in known
+            )
+            return jobs
 
         return await asyncio.to_thread(
             manager.list_jobs,
@@ -396,7 +429,7 @@ class PomodoroFunctions:
                 str(selected_job.id),
                 data=data,
                 channel_id=(
-                    interaction.channel_id if interaction.guild_id is None else None
+                    selected_job.channel_id if interaction.guild_id is None else None
                 ),
                 guild_id=interaction.guild_id,
             )
@@ -487,7 +520,12 @@ class PomodoroFunctions:
         if guild_id is not None:
             query["guild_id"] = guild_id
         else:
-            query["channel_id"] = channel_id
+            query["guild_id"] = None
+            query["channel_id"] = (
+                {"$in": [channel_id, None]}
+                if channel_id is not None
+                else None
+            )
 
         doc = mongo_db["tasks"].find_one(query, sort=[("last_run", -1)])
         if doc is None:
@@ -533,6 +571,18 @@ class PomodoroFunctions:
         raw_break = str(first_job_data.get("break_duration") or "").strip()
         stop_focus_duration = int(raw_focus) if raw_focus.isdigit() else None
         stop_break_duration = int(raw_break) if raw_break.isdigit() else None
+        personal_jobs = [job for job in user_jobs if job.guild_id is None]
+        personal_session_ids: Dict[str, Optional[str]] = {}
+        for job in personal_jobs:
+            raw_doc = mongo_db["tasks"].find_one(
+                {"_id": job.id},
+                {"mcp_session_id": 1},
+            )
+            personal_session_ids[str(job.id)] = (
+                str(raw_doc.get("mcp_session_id"))
+                if raw_doc and raw_doc.get("mcp_session_id")
+                else None
+            )
 
         deleted_count = 0
         for job in user_jobs:
@@ -543,7 +593,7 @@ class PomodoroFunctions:
                     (
                         None
                         if interaction.guild_id is not None
-                        else interaction.channel_id
+                        else job.channel_id
                     ),
                     interaction.guild_id,
                 )
@@ -556,6 +606,40 @@ class PomodoroFunctions:
             return PomodoroStopResult(
                 ok=False,
                 message="I couldn't stop that pomodoro. Please try again.",
+            )
+        if personal_jobs:
+            marker_data = personal_jobs[0].data or {}
+            marker_duration = PomodoroFunctions._resolve_total_duration_minutes(
+                marker_data,
+                fallback=30 if str(marker_data.get("mode") or "focus").strip().lower() == "focus" else 5,
+            )
+            marker_mode = str(marker_data.get("mode") or "focus").strip().lower()
+            if marker_mode not in ("focus", "break"):
+                marker_mode = "focus"
+            marker_focus = PomodoroFunctions._safe_int(
+                marker_data.get("focus_duration"),
+                default=0,
+            ) or 30
+            marker_break = PomodoroFunctions._safe_int(
+                marker_data.get("break_duration"),
+                default=0,
+            ) or 5
+            stopped_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            marker = {
+                "session_id": (
+                    personal_session_ids.get(str(personal_jobs[0].id))
+                    or str(personal_jobs[0].id)
+                ),
+                "mode": marker_mode,
+                "duration_minutes": marker_duration,
+                "focus_minutes": marker_focus,
+                "break_minutes": marker_break,
+                "stopped_at": stopped_at,
+            }
+            mongo_db["user_stats"].update_one(
+                {"user_id": str(interaction.user.id)},
+                {"$set": {"pomodoro.mcp_stopped": marker}},
+                upsert=True,
             )
 
         remaining_jobs = await PomodoroFunctions._list_scope_jobs(manager, interaction)

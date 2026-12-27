@@ -256,6 +256,9 @@ class HabitFunctions:
         original_habit_id = str(habit.get("_id") or "")
         document = copy.deepcopy(habit)
         document.pop("_id", None)
+        document.pop("revision", None)
+        document.pop("mcp_request_id", None)
+        document.pop("mcp_duplicate_of", None)
         document["created"] = datetime.datetime.now().isoformat()
         document["completitions"] = []
         document["account_id"] = document.get("account_id") or owner_account_id(mongo_db, user_id)
@@ -406,7 +409,7 @@ class HabitFunctions:
 
         mongo_db["habits"].update_one(
             {"_id": habit["_id"]},
-            {"$set": updated_fields},
+            {"$set": updated_fields, "$inc": {"revision": 1}},
         )
 
         updated_habit = mongo_db["habits"].find_one({"_id": habit["_id"]})
@@ -687,7 +690,7 @@ class HabitFunctions:
 
         result = mongo_db["habits"].update_one(
             {"_id": habit["_id"]},
-            {"$push": {"completitions": entry}},
+            {"$push": {"completitions": entry}, "$inc": {"revision": 1}},
         )
 
         return result.modified_count > 0

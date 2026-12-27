@@ -1,8 +1,6 @@
 import datetime
-import re
 import threading
 from typing import Any, Dict, Optional
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cachetools import TTLCache
 from pymongo import ReturnDocument
@@ -11,32 +9,7 @@ from classes.OpenAIFunctions import OpenAIFunctions, DEFAULT_OPENAI_MODEL
 from classes.UserSettings import UserSettings
 from config.db import mongo_db
 from services.account_service import owner_account_id
-
-
-_TIMEZONE_ALIASES = {
-    "pst": "America/Los_Angeles",
-    "pdt": "America/Los_Angeles",
-    "pacific": "America/Los_Angeles",
-    "pt": "America/Los_Angeles",
-    "mst": "America/Denver",
-    "mdt": "America/Denver",
-    "mountain": "America/Denver",
-    "mt": "America/Denver",
-    "cst": "America/Chicago",
-    "cdt": "America/Chicago",
-    "central": "America/Chicago",
-    "ct": "America/Chicago",
-    "est": "America/New_York",
-    "edt": "America/New_York",
-    "eastern": "America/New_York",
-    "et": "America/New_York",
-    "berlin": "Europe/Berlin",
-    "ljubljana": "Europe/Ljubljana",
-    "london": "Europe/London",
-    "paris": "Europe/Paris",
-    "tokyo": "Asia/Tokyo",
-    "sydney": "Australia/Sydney",
-}
+from services.timezone_settings import normalize_timezone, resolve_timezone
 
 
 class UserSettingsFunctions:
@@ -63,7 +36,8 @@ class UserSettingsFunctions:
 
     @staticmethod
     def get_timezone(user_id: int) -> Optional[str]:
-        settings = UserSettingsFunctions.fetch(user_id)
+        # Refresh so timezone changes from the MCP server apply immediately.
+        settings = UserSettingsFunctions.fetch(user_id, force_refresh=True)
         timezone = settings.timezone
         if not isinstance(timezone, str):
             return None
@@ -228,26 +202,9 @@ class UserSettingsFunctions:
         if not text:
             return None
 
-        validated = UserSettingsFunctions._validate_timezone_identifier(text)
-        if validated:
-            return validated
-
-        alias = _TIMEZONE_ALIASES.get(text.lower())
-        if alias:
-            return alias
-
-        offset_match = re.match(
-            r"^(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$",
-            text.lower(),
-        )
-        if offset_match:
-            sign, hours_text, minutes_text = offset_match.groups()
-            hours = int(hours_text)
-            minutes = int(minutes_text or "0")
-            if 0 <= hours <= 14 and minutes == 0:
-                # Etc/GMT uses an inverted sign: UTC+2 => Etc/GMT-2
-                etc_sign = "-" if sign == "+" else "+"
-                return f"Etc/GMT{etc_sign}{hours}"
+        resolved = resolve_timezone(text)
+        if resolved:
+            return resolved
 
         ai_guess = UserSettingsFunctions._resolve_timezone_input_ai(text, model=model)
         if ai_guess:
@@ -284,19 +241,7 @@ class UserSettingsFunctions:
 
     @staticmethod
     def _validate_timezone_identifier(raw: str) -> Optional[str]:
-        candidate = raw.strip()
-        if not candidate:
-            return None
-
-        if candidate.upper() in {"UTC", "GMT"}:
-            return "Etc/UTC"
-
-        try:
-            ZoneInfo(candidate)
-        except ZoneInfoNotFoundError:
-            return None
-
-        return candidate
+        return normalize_timezone(raw)
 
     @staticmethod
     def invalidate_cache(user_id: int) -> None:

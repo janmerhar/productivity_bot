@@ -370,12 +370,38 @@ class DailyTaskCog(commands.Cog):
         # Existing branches use `continue` as an early exit from this single-job pass.
         for _dispatch_once in (None,):
             if job.type == "pomodoro":
-                channel = await resolve_messageable_channel(self.bot, job.channel_id)
-                if channel is None:
-                    raise ScheduledJobDeliveryUnavailable(
-                        "Pomodoro destination is unavailable."
-                    )
                 data = job.data or {}
+                user_raw = str(data.get("user") or "").strip()
+                owner_id = int(user_raw) if user_raw.isdigit() else 0
+                if job.channel_id is None:
+                    if job.guild_id is not None or owner_id <= 0:
+                        raise ScheduledJobDeliveryUnavailable(
+                            "Pomodoro destination is unavailable."
+                        )
+                    user = self.bot.get_user(owner_id)
+                    if user is None:
+                        try:
+                            user = await self.bot.fetch_user(owner_id)
+                        except (
+                            discord.NotFound,
+                            discord.Forbidden,
+                            discord.HTTPException,
+                        ) as exc:
+                            raise ScheduledJobDeliveryUnavailable(
+                                "Pomodoro DM recipient is unavailable."
+                            ) from exc
+                    try:
+                        channel = user.dm_channel or await user.create_dm()
+                    except (discord.Forbidden, discord.HTTPException) as exc:
+                        raise ScheduledJobDeliveryUnavailable(
+                            "Pomodoro DM delivery failed."
+                        ) from exc
+                else:
+                    channel = await resolve_messageable_channel(self.bot, job.channel_id)
+                    if channel is None:
+                        raise ScheduledJobDeliveryUnavailable(
+                            "Pomodoro destination is unavailable."
+                        )
                 mode = str(data.get("mode", "focus")).strip().lower()
                 if mode not in ("focus", "break"):
                     mode = "focus"
@@ -384,8 +410,6 @@ class DailyTaskCog(commands.Cog):
                     data.get("auto_cycle")
                 )
                 message_id_raw = str(data.get("message_id") or "").strip()
-                user_raw = str(data.get("user") or "").strip()
-                owner_id = int(user_raw) if user_raw.isdigit() else 0
                 guild = getattr(channel, "guild", None)
 
                 raw_focus_dur = str(data.get("focus_duration") or "").strip()

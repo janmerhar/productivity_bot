@@ -14,6 +14,7 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
+from mcp_tools import pomodoro_jobs
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
 from mcp_tools.common import CREATE, READ, RequestId, UPDATE
@@ -59,10 +60,20 @@ def bind_subscription(db: Database, owner, now: datetime) -> dict:
     try:
         subscription = active_subscription(db, owner, now, name="pomodoro.completed")
     except (RuntimeError, ValueError):
-        raise ToolError("Pomodoro monitoring unavailable. Ask ChatGPT to monitor pomodoro.completed first.") from None
+        raise ToolError(
+            "Pomodoro monitoring is unavailable. No timer was started or changed. "
+            "Tell the user notifications are unavailable in this chat right now and try again later. "
+            "Do not claim it succeeded."
+        ) from None
     if subscription:
         return {"subscription_id": subscription["_id"], "generation": subscription["generation"]}
-    raise ToolError("Ask ChatGPT to monitor pomodoro.completed in this chat first.")
+    raise ToolError(
+        "No timer was started or changed because ChatGPT is not monitoring pomodoro.completed in this chat. "
+        "Tell the user notifications are not active and offer to enable pomodoro.completed monitoring here. "
+        "If they agree and you can subscribe to events in this conversation, subscribe to pomodoro.completed "
+        'and retry. Otherwise ask the user to say "Monitor my Pomodoro completion in this chat", then retry. '
+        "Do not claim it succeeded."
+    )
 
 
 def deliver_pomodoros(
@@ -77,8 +88,8 @@ def deliver_pomodoros(
             return 0
         try:
             reconcile(db, item, now or clock())
-        except (PyMongoError, ToolError):
-            logger.warning("Pomodoro completion unavailable. Retrying next scan.")
+        except (PyMongoError, ToolError) as exc:
+            logger.warning("Pomodoro completion unavailable category=%s; retrying next scan", type(exc).__name__)
     attempted = 0
     for _ in range(50):
         if stop and stop.is_set():
@@ -120,8 +131,8 @@ def deliver_pomodoros(
             )
             if not ready:
                 continue
-        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
-            logger.warning("Pomodoro verification unavailable. Deferring notification.")
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError) as exc:
+            logger.warning("Pomodoro verification unavailable category=%s; deferring notification", type(exc).__name__)
             continue
         attempted += 1
         status = send_delivery(send, subscription, lambda: pomodoro_completed_event(notification))
@@ -133,7 +144,7 @@ def deliver_pomodoros(
             changes["notifications.$.next_attempt_at"] = (now or clock()) + delay
         else:
             changes["notifications.$.state"] = "failed"
-            logger.warning("Pomodoro notification failed permanently.")
+            logger.warning("Pomodoro notification failed status=%d attempt=%d", status, attempt + 1)
         outcome = db.mcp_pomodoros.update_one(claim, {"$set": changes})
         if outcome.matched_count and status == 410:
             delete_subscription(db.mcp_pomodoro_subscriptions, item["_id"], subscription)
@@ -149,10 +160,10 @@ def register_pomodoro_tools(
         with todo_account(
             current_identity, db, discord_db, write=write, create=create,
             unavailable="Pomodoro database unavailable.",
-        ) as (_, _, owner):
+        ) as (storage_db, owner_key, owner):
             now = _now()
             now = now.replace(microsecond=now.microsecond // 1000 * 1000)
-            yield owner, now
+            yield storage_db, owner_key, owner, now
 
     @mcp.tool(title="Start Pomodoro", annotations=CREATE)
     def start_pomodoro(
@@ -161,19 +172,28 @@ def register_pomodoro_tools(
     ) -> Pomodoro:
         """Start a personal timer (focus 30 minutes, break 5). One running or paused session
         per account. Generate a fresh UUID request_id; reuse it only to retry the same start.
-        Monitor pomodoro.completed first. Timers and streaks are independent of Discord.
+        For linked Discord accounts, the timer is shared with Discord and completion is sent
+        by Discord DM; otherwise start requires an active pomodoro.completed subscription in this
+        chat. If monitoring is missing, no timer starts; tell the user notifications are not active,
+        offer to enable pomodoro.completed in this chat, and retry once subscribed.
         """
-        with account(write=True, create=True) as (owner, now):
+        with account(write=True, create=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.start_linked(
+                    storage_db, db, owner_key, owner,
+                    request_id=request_id, mode=mode,
+                    duration_minutes=duration_minutes, now=now,
+                )
             args = {"mode": mode, "duration_minutes": duration_minutes}
-            old = db.mcp_pomodoros.find_one({"_id": owner})
-            replay = replay_start(db, owner, request_id, args, old)
+            old = storage_db.mcp_pomodoros.find_one({"_id": owner})
+            replay = replay_start(storage_db, owner, request_id, args, old)
             if replay is not None:
                 return replay
             try:
-                old = reconcile(db, old, now, fail_on_conflict=True)
+                old = reconcile(storage_db, old, now, fail_on_conflict=True)
             except ToolError:
-                current = db.mcp_pomodoros.find_one({"_id": owner})
-                replay = replay_start(db, owner, request_id, args, current)
+                current = storage_db.mcp_pomodoros.find_one({"_id": owner})
+                replay = replay_start(storage_db, owner, request_id, args, current)
                 if replay is not None:
                     return replay
                 raise
@@ -185,28 +205,32 @@ def register_pomodoro_tools(
                 "best_streak": old["best_streak"] if old else 0,
                 "auto_cycle": False, "focus_minutes": 30, "break_minutes": 5,
                 **phase(mode, duration_minutes, now),
-                "binding": bind_subscription(db, owner, now),
+                "binding": bind_subscription(storage_db, owner, now),
             }
             result = public_timer(item, now)
             item["request"] = {"request_id": request_id, "arguments": args, "result": result}
-            if _save_start(db, owner, old, item):
+            if _save_start(storage_db, owner, old, item):
                 return result
-            current = db.mcp_pomodoros.find_one({"_id": owner})
-            replay = replay_start(db, owner, request_id, args, current)
+            current = storage_db.mcp_pomodoros.find_one({"_id": owner})
+            replay = replay_start(storage_db, owner, request_id, args, current)
             if replay is not None:
                 return replay
             raise ToolError("Timer changed. Refresh and retry.")
 
     @mcp.tool(title="Get Pomodoro", annotations=READ)
     def get_pomodoro() -> Pomodoro:
-        """Inspect your personal timer, reconciling an elapsed phase. Paused time does not elapse."""
-        with account() as (owner, now):
-            item = db.mcp_pomodoros.find_one({"_id": owner}) if owner else None
-            return public_timer(reconcile(db, item, now), now)
+        """Inspect your personal timer, reconciling an elapsed phase. Paused time does not
+        elapse. Linked Discord accounts reflect the shared timer and Discord delivery state.
+        """
+        with account() as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.get_linked(storage_db, owner_key, owner, now)
+            item = storage_db.mcp_pomodoros.find_one({"_id": owner}) if owner else None
+            return public_timer(reconcile(storage_db, item, now), now)
 
-    def controlled(owner, now, states):
-        original = db.mcp_pomodoros.find_one({"_id": owner}) if owner else None
-        item = reconcile(db, original, now, fail_on_conflict=True)
+    def controlled(storage_db, owner, now, states):
+        original = storage_db.mcp_pomodoros.find_one({"_id": owner}) if owner else None
+        item = reconcile(storage_db, original, now, fail_on_conflict=True)
         if not item or item["state"] not in states:
             raise ToolError("No timer in the required state. Refresh your timer status.")
         if item["session_id"] != original["session_id"] or item["phase_id"] != original["phase_id"]:
@@ -216,43 +240,57 @@ def register_pomodoro_tools(
     @mcp.tool(title="Pause Pomodoro", annotations=UPDATE)
     def pause_pomodoro() -> Pomodoro:
         """Pause your running timer. Its remaining time stays fixed until resumed."""
-        with account(write=True) as (owner, now):
-            item = controlled(owner, now, ("running",))
+        with account(write=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.pause_linked(storage_db, owner_key, owner, now)
+            item = controlled(storage_db, owner, now, ("running",))
             remaining = (stored_time(item["end_at"]) - now).total_seconds()
-            return public_timer(change_timer(db, item, {
+            return public_timer(change_timer(storage_db, item, {
                 "state": "paused", "remaining_seconds": remaining, "end_at": None,
             }), now)
 
     @mcp.tool(title="Resume Pomodoro", annotations=UPDATE)
     def resume_pomodoro() -> Pomodoro:
-        """Resume your paused timer from its saved remaining time."""
-        with account(write=True) as (owner, now):
-            item = controlled(owner, now, ("paused",))
-            return public_timer(change_timer(db, item, {
+        """Resume your paused timer from its saved remaining time. Unlinked accounts require
+        active pomodoro.completed monitoring; if missing, nothing changes, so tell the user
+        notifications are not active, offer to enable pomodoro.completed in this chat, and retry
+        once subscribed.
+        """
+        with account(write=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.resume_linked(storage_db, owner_key, owner, now)
+            item = controlled(storage_db, owner, now, ("paused",))
+            return public_timer(change_timer(storage_db, item, {
                 "state": "running", "end_at": now + timedelta(seconds=item["remaining_seconds"]),
                 "remaining_seconds": 0,
-                "binding": bind_subscription(db, owner, now),
+                "binding": bind_subscription(storage_db, owner, now),
             }), now)
 
     @mcp.tool(title="Extend Pomodoro", annotations=UPDATE)
     def extend_pomodoro(minutes: ExtendMinutes = 5) -> Pomodoro:
         """Add 1–240 whole minutes to your running timer; default five minutes."""
-        with account(write=True) as (owner, now):
-            item = controlled(owner, now, ("running",))
+        with account(write=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.extend_linked(
+                    storage_db, owner_key, owner, now, minutes=minutes,
+                )
+            item = controlled(storage_db, owner, now, ("running",))
             try:
                 end = stored_time(item["end_at"]) + timedelta(minutes=minutes)
             except OverflowError:
                 raise ToolError("Duration is too large.") from None
-            return public_timer(change_timer(db, item, {
+            return public_timer(change_timer(storage_db, item, {
                 "end_at": end, "duration_minutes": item["duration_minutes"] + minutes,
             }), now)
 
     @mcp.tool(title="Stop Pomodoro", annotations=UPDATE)
     def stop_pomodoro() -> Pomodoro:
         """Stop a running or paused timer, resetting the current streak and retaining your best."""
-        with account(write=True) as (owner, now):
-            item = controlled(owner, now, ("running", "paused"))
-            return public_timer(change_timer(db, item, {
+        with account(write=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.stop_linked(storage_db, owner_key, owner, now)
+            item = controlled(storage_db, owner, now, ("running", "paused"))
+            return public_timer(change_timer(storage_db, item, {
                 "state": "stopped", "end_at": None, "remaining_seconds": 0, "streak": 0,
                 "auto_cycle": False,
             }), now)
@@ -261,11 +299,21 @@ def register_pomodoro_tools(
     def restart_pomodoro(
         mode: PomodoroMode, duration_minutes: OptionalPositiveMinutes = None,
     ) -> Pomodoro:
-        """Restart a completed personal phase as focus or break, retaining your current streak."""
-        with account(write=True) as (owner, now):
-            item = controlled(owner, now, ("completed",))
-            return public_timer(change_timer(db, item, {
-                **phase(mode, duration_minutes, now), "binding": bind_subscription(db, owner, now),
+        """Restart a completed personal phase as focus or break, retaining your current streak.
+        Unlinked accounts require active pomodoro.completed monitoring; if missing, nothing
+        changes, so tell the user notifications are not active, offer to enable pomodoro.completed
+        in this chat, and retry once subscribed.
+        """
+        with account(write=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.restart_linked(
+                    storage_db, owner_key, owner, now,
+                    mode=mode, duration_minutes=duration_minutes,
+                )
+            item = controlled(storage_db, owner, now, ("completed",))
+            return public_timer(change_timer(storage_db, item, {
+                **phase(mode, duration_minutes, now),
+                "binding": bind_subscription(storage_db, owner, now),
             }), now)
 
     @mcp.tool(title="Configure Pomodoro Auto Cycle", annotations=UPDATE)
@@ -276,13 +324,20 @@ def register_pomodoro_tools(
         break_minutes: PositiveMinutes = 5,
     ) -> Pomodoro:
         """Configure automatic focus/break cycles without changing the current phase end.
-        A long offline interval completes only the recorded phase and disables auto-cycle.
+        For unlinked timers, a long offline interval completes only the recorded phase and
+        disables auto-cycle. Linked Discord timers use Discord scheduler transitions.
         """
-        with account(write=True) as (owner, now):
-            item = controlled(owner, now, ("running", "paused"))
+        with account(write=True) as (storage_db, owner_key, owner, now):
+            if isinstance(owner_key, int):
+                return pomodoro_jobs.set_auto_cycle_linked(
+                    storage_db, owner_key, owner, now,
+                    enabled=enabled, focus_minutes=focus_minutes,
+                    break_minutes=break_minutes,
+                )
+            item = controlled(storage_db, owner, now, ("running", "paused"))
             boundary = stored_time(item["end_at"]) if item["state"] == "running" else now + timedelta(seconds=item["remaining_seconds"])
             phase("focus", focus_minutes, boundary)
             phase("break", break_minutes, boundary)
-            return public_timer(change_timer(db, item, {
+            return public_timer(change_timer(storage_db, item, {
                 "auto_cycle": enabled, "focus_minutes": focus_minutes, "break_minutes": break_minutes,
             }), now)
