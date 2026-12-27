@@ -41,9 +41,11 @@ SERVER_INSTRUCTIONS = (
     "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
     "confirmation; pass the current revision and confirm=true only after the user agrees. "
     "A tool error about missing monitoring means nothing was created or changed. Tell the user plainly "
-    "that notifications are not active, name the event to monitor (todo.due, reminder.due, or "
-    "pomodoro.completed), and retry only after subscribing in the current conversation. Never claim a "
-    "reminder or timer was created or will notify them after that error."
+    "that notifications are not active in this chat, name the event to monitor (todo.due, reminder.due, or "
+    "pomodoro.completed), and offer to enable monitoring. If the user agrees and this client lets you "
+    "subscribe to events in this conversation, subscribe to that event and retry the tool. Otherwise, ask "
+    "the user to say the monitoring request from the error. Never claim a reminder or timer was created or "
+    "will notify them after that error."
 )
 
 

@@ -135,7 +135,9 @@ def require_subscription(db: Database, owner: ObjectId, now: datetime) -> dict:
     if subscription is None:
         raise ToolError(
             "No reminder was created or changed because ChatGPT is not monitoring standalone reminders in this chat. "
-            'Tell the user to first say "Monitor my standalone reminders in this chat", then retry. '
+            "Tell the user notifications are not active and offer to enable reminder.due monitoring here. "
+            "If they agree and you can subscribe to events in this conversation, subscribe to reminder.due and retry. "
+            'Otherwise ask the user to say "Monitor my standalone reminders in this chat", then retry. '
             "Do not claim it succeeded."
         )
     return subscription
@@ -456,7 +458,8 @@ def register_reminder_tools(
         schedule for the user to check. expires_at excludes occurrences at or after that time.
         Linked Discord accounts schedule a Discord DM reminder; otherwise an active reminder.due
         subscription is required in this chat. If monitoring is missing, nothing is created; tell
-        the user to ask to monitor standalone reminders first. Generate a fresh UUID request_id
+        the user notifications are not active, offer to enable reminder.due in this chat, and retry once
+        subscribed. Generate a fresh UUID request_id
         and reuse it only for retries.
         Title and description together allow 800 characters.
         """
@@ -600,7 +603,8 @@ def register_reminder_tools(
         Set remind_at to a future offset-aware ISO timestamp to replace the schedule.
         Changing the schedule requires an active reminder.due subscription in this chat unless
         the account uses Discord DMs. If monitoring is missing, nothing is changed; tell the
-        user to ask to monitor standalone reminders first.
+        user notifications are not active, offer to enable reminder.due in this chat, and retry once
+        subscribed.
         """
         schedule_input = any(
             value is not None

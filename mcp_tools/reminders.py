@@ -28,7 +28,9 @@ from services.todo_service import get_personal
 logger = logging.getLogger(__name__)
 MONITOR_FIRST = (
     'No reminder was created or changed because ChatGPT is not monitoring todo reminders in this chat. '
-    'Tell the user to first say "Monitor my todo reminders in this chat", then retry. Do not claim it succeeded.'
+    'Tell the user notifications are not active and offer to enable todo.due monitoring here. '
+    'If they agree and you can subscribe to events in this conversation, subscribe to todo.due and retry. '
+    'Otherwise ask the user to say "Monitor my todo reminders in this chat", then retry. Do not claim it succeeded.'
 )
 
 
