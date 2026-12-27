@@ -133,7 +133,11 @@ def owned_reminder(db: Database, owner: ObjectId | None, reminder_id: str) -> di
 def require_subscription(db: Database, owner: ObjectId, now: datetime) -> dict:
     subscription = active_reminder_subscription(db, owner, now)
     if subscription is None:
-        raise ToolError("Ask ChatGPT to monitor standalone reminders in this chat first.")
+        raise ToolError(
+            "No reminder was created or changed because ChatGPT is not monitoring standalone reminders in this chat. "
+            'Tell the user to first say "Monitor my standalone reminders in this chat", then retry. '
+            "Do not claim it succeeded."
+        )
     return subscription
 
 
@@ -450,8 +454,10 @@ def register_reminder_tools(
         """Create a personal reminder using remind_at (offset-aware ISO) or five-field cron
         with an IANA timezone. Clarify ambiguous times before calling. Return the interpreted
         schedule for the user to check. expires_at excludes occurrences at or after that time.
-        Linked Discord accounts schedule a Discord DM reminder; otherwise monitor standalone
-        reminders first. Generate a fresh UUID request_id and reuse it only for retries.
+        Linked Discord accounts schedule a Discord DM reminder; otherwise an active reminder.due
+        subscription is required in this chat. If monitoring is missing, nothing is created; tell
+        the user to ask to monitor standalone reminders first. Generate a fresh UUID request_id
+        and reuse it only for retries.
         Title and description together allow 800 characters.
         """
         title = title.strip()
@@ -592,6 +598,9 @@ def register_reminder_tools(
     ) -> Reminder:
         """Edit a personal reminder. Omit unchanged fields. An empty description clears it.
         Set remind_at to a future offset-aware ISO timestamp to replace the schedule.
+        Changing the schedule requires an active reminder.due subscription in this chat unless
+        the account uses Discord DMs. If monitoring is missing, nothing is changed; tell the
+        user to ask to monitor standalone reminders first.
         """
         schedule_input = any(
             value is not None

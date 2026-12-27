@@ -331,7 +331,9 @@ def register_todo_tools(
         timezone for due_at. Omit list_id for Personal or use a list ID from browse_todo_lists.
         Due dates are silent unless reminder_delivery is auto or dm_me, which defaults the
         alert to the deadline. Use off to disable. For linked Discord accounts, auto and
-        dm_me schedule a Discord DM; otherwise they use ChatGPT monitoring.
+        dm_me schedule a Discord DM; otherwise they use ChatGPT monitoring and require an active
+        todo.due subscription in this chat. If monitoring is missing, no task is created; tell the
+        user to ask to monitor todo reminders first.
         remind_before_minutes 0 means at the deadline; remind_at accepts offset-aware ISO.
         """
         due = parse_time(due_at) if due_at else None
@@ -444,7 +446,9 @@ def register_todo_tools(
         Use ISO 8601 with timezone for due_at and remind_at. With monitoring active, set
         remind_before_minutes (0 means at the deadline) or remind_at. Clear either with remind_at="".
         Set reminder_delivery to auto, dm_me, or off. For linked Discord accounts, auto and
-        dm_me schedule a Discord DM; otherwise they use ChatGPT monitoring.
+        dm_me schedule a Discord DM; otherwise reminder changes require todo.due monitoring in
+        this chat. If monitoring is missing, no change is saved; tell the user to ask to monitor
+        todo reminders first.
         """
         changes = {}
         if title is not None:

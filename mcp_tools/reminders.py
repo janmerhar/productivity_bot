@@ -26,7 +26,10 @@ from services.todo_service import get_personal
 
 
 logger = logging.getLogger(__name__)
-MONITOR_FIRST = "Ask ChatGPT to monitor your todo reminders in this chat first."
+MONITOR_FIRST = (
+    'No reminder was created or changed because ChatGPT is not monitoring todo reminders in this chat. '
+    'Tell the user to first say "Monitor my todo reminders in this chat", then retry. Do not claim it succeeded.'
+)
 
 
 def reminder_time(due_at: datetime | None, minutes: int | None, fixed: str | None) -> datetime:
