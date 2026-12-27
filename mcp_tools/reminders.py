@@ -68,6 +68,8 @@ def schedule_reminder(
     if subscription is None:
         raise ToolError(MONITOR_FIRST)
     previous = item.get("reminder") if item else None
+    if isinstance(previous, dict) and previous.get("state") != "pending":
+        previous = None
     if previous:
         if (
             previous["generation"] != subscription["generation"]

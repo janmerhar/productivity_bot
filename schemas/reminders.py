@@ -156,6 +156,10 @@ class Reminder(BaseModel):
     timezone: str | None
     expires_at: str | None
     paused_until: str | None
+    notification_note: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class ReminderPage(BaseModel):

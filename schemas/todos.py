@@ -67,6 +67,10 @@ class Todo(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    notification_note: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class TodoPage(BaseModel):
