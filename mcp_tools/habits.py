@@ -1,10 +1,9 @@
-import copy
 import re
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from threading import Lock
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal
 
 from bson import ObjectId
 from fastmcp import FastMCP
@@ -28,6 +27,14 @@ from mcp_tools.common import (
     Revision,
     UPDATE,
 )
+from schemas.habits import (
+    DeletedHabit,
+    Habit,
+    HabitChanges,
+    HabitCompletion,
+    HabitCreate,
+    HabitPage,
+)
 from services.timezone_settings import normalize_timezone, resolve_timezone
 
 
@@ -35,27 +42,6 @@ _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _REMINDER_TIME = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 _indexed_databases: set[tuple[int, str]] = set()
 _index_lock = Lock()
-
-
-class Habit(TypedDict):
-    id: str
-    revision: int
-    name: str
-    description: str | None
-    created: str | None
-    today_status: str | None
-    recent_progress: list[str]
-    reminder_time: str | None
-    timezone: str | None
-
-
-class HabitPage(TypedDict):
-    items: list[Habit]
-    has_more: bool
-
-
-class DeletedHabit(TypedDict):
-    deleted_id: str
 
 
 HabitId = Annotated[
@@ -386,17 +372,17 @@ def _public_habit(
         if reminder_time is not None
         else None
     )
-    return {
-        "id": str(habit["_id"]),
-        "revision": _doc_revision(habit),
-        "name": str(habit.get("name") or "").strip() or "Habit",
-        "description": description,
-        "created": _utc_iso(habit.get("created")),
-        "today_status": _today_status(habit, today),
-        "recent_progress": _recent_progress(habit, today=today, days=5),
-        "reminder_time": reminder_text,
-        "timezone": timezone if reminder_time is not None else None,
-    }
+    return Habit(
+        id=str(habit["_id"]),
+        revision=_doc_revision(habit),
+        name=str(habit.get("name") or "").strip() or "Habit",
+        description=description,
+        created=_utc_iso(habit.get("created")),
+        today_status=_today_status(habit, today),
+        recent_progress=_recent_progress(habit, today=today, days=5),
+        reminder_time=reminder_text,
+        timezone=timezone if reminder_time is not None else None,
+    )
 
 
 def _same_create(
@@ -429,30 +415,16 @@ def _new_habit_document(
     request_id: str,
 ) -> dict:
     created = datetime.now().isoformat()
-    if isinstance(owner_key, int):
-        document = dict(
-            scope="personal",
-            guild_id=None,
-            channel_id=None,
-            name=name,
-            description=description,
-            user_id=owner_key,
-            account_id=account_id,
-            created=created,
-            completitions=[],
-        )
-    else:
-        document = {
-            "scope": "personal",
-            "guild_id": None,
-            "channel_id": None,
-            "name": name,
-            "description": description,
-            "user_id": owner_key,
-            "account_id": account_id,
-            "created": created,
-            "completitions": [],
-        }
+    document = HabitCreate(
+        scope="personal",
+        guild_id=None,
+        channel_id=None,
+        name=name,
+        description=description,
+        user_id=owner_key,
+        account_id=account_id,
+        created=created,
+    ).model_dump()
     document.update({
         "revision": 0,
         "mcp_request_id": request_id,
@@ -595,7 +567,7 @@ def register_habit_tools(
         """
         with account() as (storage_db, owner_key, account_id):
             if owner_key is None:
-                return {"items": [], "has_more": False}
+                return HabitPage(items=[], has_more=False)
             linked = isinstance(owner_key, int)
             reminders = habit_jobs.reminder_map(storage_db) if linked else {}
             direction = 1 if sort == "ascending" else -1
@@ -622,7 +594,7 @@ def register_habit_tools(
                 seen += 1
                 if len(page) > limit:
                     break
-            return {"items": page[:limit], "has_more": len(page) > limit}
+            return HabitPage(items=page[:limit], has_more=len(page) > limit)
 
     @mcp.tool(title="Get Habit", annotations=READ)
     def get_habit(habit_id: HabitId) -> Habit:
@@ -699,14 +671,19 @@ def register_habit_tools(
                 if description is not None
                 else _clean_description(habit.get("description"))
             )
-            changes: dict = {}
+            changed: dict = {}
             if clean_name is not None and final_name != str(habit.get("name") or ""):
-                changes["name"] = final_name
+                changed["name"] = final_name
             if (
                 description is not None
                 and final_description != _clean_description(habit.get("description"))
             ):
-                changes["description"] = final_description
+                changed["description"] = final_description
+            changes = (
+                HabitChanges(**changed).model_dump(exclude_unset=True)
+                if changed
+                else {}
+            )
             reminder_changed = (
                 linked
                 and reminder_supplied
@@ -752,10 +729,10 @@ def register_habit_tools(
             reminder = _reminder_for(storage_db, linked, source_id)
             if _status_on_date(habit, recorded.date()) == status:
                 return _public_habit(habit, reminder)
-            entry = dict(
+            entry = HabitCompletion(
                 timestamp=recorded.isoformat(),
                 mode=status,
-            )
+            ).model_dump()
             updated = _revisioned_update(
                 storage_db,
                 habit,
@@ -791,7 +768,7 @@ def register_habit_tools(
                 raise ToolError("Habit changed. Refresh and confirm deletion again.")
             if isinstance(owner_key, int):
                 habit_jobs.delete_habit_tasks(storage_db, habit_id)
-            return {"deleted_id": habit_id}
+            return DeletedHabit(deleted_id=habit_id)
 
     @mcp.tool(title="Duplicate Habit", annotations=CREATE)
     def duplicate_habit(habit_id: HabitId, request_id: RequestId) -> Habit:
@@ -817,17 +794,17 @@ def register_habit_tools(
                 raise ToolError(
                     "This request_id is already used for a different habit."
                 )
-            document = copy.deepcopy(source)
-            for key in ("_id", "revision", "mcp_request_id", "mcp_duplicate_of"):
-                document.pop(key, None)
+            document = HabitCreate(
+                scope="personal",
+                guild_id=None,
+                channel_id=None,
+                name=str(source.get("name") or ""),
+                description=_clean_description(source.get("description")),
+                user_id=owner_key,
+                account_id=source.get("account_id") or account_id,
+                created=datetime.now().isoformat(),
+            ).model_dump()
             document.update({
-                "scope": "personal",
-                "guild_id": None,
-                "channel_id": None,
-                "user_id": owner_key,
-                "account_id": source.get("account_id") or account_id,
-                "created": datetime.now().isoformat(),
-                "completitions": [],
                 "revision": 0,
                 "mcp_request_id": request_id,
                 "mcp_duplicate_of": source_id,

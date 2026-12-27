@@ -2,7 +2,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import Annotated, Literal, NotRequired, TypedDict
+from typing import Annotated, Literal
 
 from bson import ObjectId
 from cryptography.fernet import InvalidToken
@@ -51,6 +51,16 @@ from mcp_tools.todo_lists import (
     remove_list_items,
     save_list,
 )
+from schemas.schedules import OneTimeSchedule2
+from schemas.tasks import TodoReminderTaskData
+from schemas.todos import (
+    ClearedTodoList,
+    DeletedTodo,
+    DeletedTodoList,
+    Todo,
+    TodoDiscordReminder,
+    TodoPage,
+)
 from services.todo_service import (
     _unchanged_item,
     create_in_list,
@@ -66,61 +76,24 @@ from services.todo_service import (
 )
 
 
-class Todo(TypedDict):
-    id: str
-    revision: int
-    title: str
-    description: str | None
-    status: str
-    list_id: str
-    list_name: str
-    due_at: str | None
-    remind_at: str | None
-    remind_before_minutes: int | None
-    reminder_delivery: NotRequired[str]
-    notification_note: NotRequired[str]
-
-
-class TodoPage(TypedDict):
-    items: list[Todo]
-    has_more: bool
-
-
-class ClearedTodoList(TypedDict):
-    list_id: str
-    removed_count: int
-
-
-class DeletedTodoList(TypedDict):
-    deleted_id: str
-    removed_count: int
-
-
-class DeletedTodo(TypedDict):
-    deleted_id: str
-
-
 def _todo(item: dict, parent: dict, *, notification_note: str | None = None) -> Todo:
     due = stored_time(item.get("due_at"))
     reminder = item.get("reminder") or {}
     remind_at = stored_time(item.get("remind_at"))
-    result: Todo = {
-        "id": str(item["_id"]),
-        "revision": item.get("revision", 0),
-        "title": item["title"],
-        "description": item.get("body") or None,
-        "status": item.get("status") or "todo",
-        "list_id": str(parent["_id"]),
-        "list_name": parent["name"],
-        "due_at": due.isoformat() if due else None,
-        "remind_at": remind_at.isoformat() if remind_at else None,
-        "remind_before_minutes": reminder.get("remind_before_minutes"),
-    }
-    if reminder.get("reminder_delivery"):
-        result["reminder_delivery"] = reminder["reminder_delivery"]
-    if notification_note:
-        result["notification_note"] = notification_note
-    return result
+    return Todo(
+        id=str(item["_id"]),
+        revision=item.get("revision", 0),
+        title=item["title"],
+        description=item.get("body") or None,
+        status=item.get("status") or "todo",
+        list_id=str(parent["_id"]),
+        list_name=parent["name"],
+        due_at=due.isoformat() if due else None,
+        remind_at=remind_at.isoformat() if remind_at else None,
+        remind_before_minutes=reminder.get("remind_before_minutes"),
+        reminder_delivery=reminder.get("reminder_delivery"),
+        notification_note=notification_note,
+    )
 
 
 def _todo_job_time(value: datetime) -> str:
@@ -128,12 +101,11 @@ def _todo_job_time(value: datetime) -> str:
 
 
 def _discord_dm_reminder(due_at: datetime, minutes: int | None, delivery: str) -> dict:
-    return {
-        "state": "discord_dm",
-        "reminder_delivery": delivery,
-        "remind_before_minutes": minutes,
-        "due_at": due_at,
-    }
+    return TodoDiscordReminder(
+        reminder_delivery=delivery,
+        remind_before_minutes=minutes,
+        due_at=due_at,
+    ).model_dump()
 
 
 def _schedule_discord_dm_job(
@@ -145,20 +117,20 @@ def _schedule_discord_dm_job(
     delivery: str,
 ) -> None:
     task_id = str(item["_id"])
-    data = {
-        "task_id": task_id,
-        "reminder_delivery": delivery,
-        "created_by_user_id": user_id,
-    }
-    if item.get("assignee_id") is not None:
-        data["assignee_id"] = item["assignee_id"]
+    data = TodoReminderTaskData(
+        task_id=task_id,
+        reminder_delivery=delivery,
+        created_by_user_id=user_id,
+        assignee_id=item.get("assignee_id"),
+    ).model_dump(exclude_none=True)
+    schedule = OneTimeSchedule2(datetime=_todo_job_time(alert)).model_dump()
     db.tasks.update_one(
         {"type": "todo", "data.task_id": task_id, "last_run": None},
         {"$set": {
             "guild_id": None,
             "channel_id": None,
             "data": data,
-            "schedule": {"datetime": _todo_job_time(alert), "mode": "one-time"},
+            "schedule": schedule,
             "account_id": account_id,
         }},
         upsert=True,
@@ -312,7 +284,7 @@ def register_todo_tools(
             ] if isinstance(user_id, int) and ObjectId.is_valid(list_id) else []
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=False)
             _delete_discord_dm_jobs(db, linked_ids)
-        return {"list_id": list_id, "removed_count": count}
+        return ClearedTodoList(list_id=list_id, removed_count=count)
 
     @mcp.tool(title="Delete Todo List", annotations=DESTRUCTIVE)
     def delete_todo_list(
@@ -330,7 +302,7 @@ def register_todo_tools(
             ] if isinstance(user_id, int) and ObjectId.is_valid(list_id) else []
             count = remove_list_items(db, user_id, list_id, revision, confirm, delete=True)
             _delete_discord_dm_jobs(db, linked_ids)
-        return {"deleted_id": list_id, "removed_count": count}
+        return DeletedTodoList(deleted_id=list_id, removed_count=count)
 
     @mcp.tool(title="List Todos", annotations=READ)
     def list_todos(
@@ -348,7 +320,7 @@ def register_todo_tools(
         """
         with account(for_list=list_id is not None) as (db, user_id, internal):
             if user_id is None:
-                return {"items": [], "has_more": False}
+                return TodoPage(items=[], has_more=False)
             filters = {
                 "sort": sort, "status": status, "query": query,
                 "limit": limit + 1, "offset": offset,
@@ -358,10 +330,10 @@ def register_todo_tools(
             else:
                 parent = owned_list(db, user_id, list_id)
                 rows = list_items(db, {parent["_id"]: parent}, **filters)
-        return {
-            "items": [_todo(item, parent) for item, parent in rows[:limit]],
-            "has_more": len(rows) > limit,
-        }
+        return TodoPage(
+            items=[_todo(item, parent) for item, parent in rows[:limit]],
+            has_more=len(rows) > limit,
+        )
 
     @mcp.tool(title="Get Todo", annotations=READ)
     def get_todo(todo_id: TodoId) -> Todo:
@@ -775,4 +747,4 @@ def register_todo_tools(
                 raise ToolError("Todo not found.")
             if isinstance(user_id, int):
                 _delete_discord_dm_jobs(db, [todo_id])
-        return {"deleted_id": todo_id}
+        return DeletedTodo(deleted_id=todo_id)

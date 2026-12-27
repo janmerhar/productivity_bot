@@ -1,6 +1,5 @@
 from datetime import datetime, timedelta
 from math import ceil
-from typing import Required, TypedDict
 from uuid import uuid4
 
 from fastmcp.exceptions import ToolError
@@ -9,65 +8,53 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from mcp_tools.time_utils import stored_time
+from schemas.pomodoro import (
+    NotificationFailure,
+    Pomodoro,
+    PomodoroNotification,
+)
 
 
 MAX_PENDING = 32
 RETAIN_TERMINAL = 20
 
 
-class PomodoroNotification(TypedDict):
-    event_id: str
-    session_id: str
-    mode: str
-    completed_at: str
-    state: str
-    attempts: int
-
-
-class NotificationFailure(TypedDict):
-    reason: str
-    session_id: str
-    completed_at: str
-
-
-class Pomodoro(TypedDict, total=False):
-    state: Required[str]
-    session_id: str
-    mode: str
-    duration_minutes: int
-    end_at: str | None
-    remaining_seconds: int
-    streak: int
-    best_streak: int
-    auto_cycle: bool
-    focus_minutes: int
-    break_minutes: int
-    notifications: list[PomodoroNotification]
-    notification_failure: NotificationFailure | None
-    notification_failure_count: int
-
-
 def public_timer(item: dict | None, now: datetime) -> Pomodoro:
     if item is None:
-        return {"state": "empty"}
+        return Pomodoro(state="empty")
     end = stored_time(item.get("end_at"))
     remaining = max(0, (end - now).total_seconds()) if end else item.get("remaining_seconds", 0)
-    return {
-        "session_id": item["session_id"], "mode": item["mode"], "state": item["state"],
-        "duration_minutes": item["duration_minutes"], "end_at": end.isoformat() if end else None,
-        "remaining_seconds": ceil(remaining), "streak": item["streak"],
-        "best_streak": item["best_streak"],
-        "auto_cycle": item["auto_cycle"], "focus_minutes": item["focus_minutes"],
-        "break_minutes": item["break_minutes"],
-        "notifications": [
-            {"event_id": event["event_id"], "session_id": event["session_id"], "mode": event["mode"],
-             "completed_at": stored_time(event["completed_at"]).isoformat(),
-             "state": event["state"], "attempts": event["attempts"]}
+    failure = item.get("notification_failure")
+    return Pomodoro(
+        session_id=item["session_id"],
+        mode=item["mode"],
+        state=item["state"],
+        duration_minutes=item["duration_minutes"],
+        end_at=end.isoformat() if end else None,
+        remaining_seconds=ceil(remaining),
+        streak=item["streak"],
+        best_streak=item["best_streak"],
+        auto_cycle=item["auto_cycle"],
+        focus_minutes=item["focus_minutes"],
+        break_minutes=item["break_minutes"],
+        notifications=[
+            PomodoroNotification(
+                event_id=event["event_id"],
+                session_id=event["session_id"],
+                mode=event["mode"],
+                completed_at=stored_time(event["completed_at"]).isoformat(),
+                state=event["state"],
+                attempts=event["attempts"],
+            )
             for event in item.get("notifications", [])
         ],
-        "notification_failure": item.get("notification_failure"),
-        "notification_failure_count": item.get("notification_failure_count", 0),
-    }
+        notification_failure=(
+            NotificationFailure.model_validate(failure)
+            if isinstance(failure, dict)
+            else None
+        ),
+        notification_failure_count=item.get("notification_failure_count", 0),
+    )
 
 
 def phase(mode: str, duration: int | None, now: datetime) -> dict:
@@ -174,7 +161,13 @@ def _save_start(db: Database, owner, old: dict | None, item: dict) -> bool:
         return False
 
 
-def replay_start(db: Database, owner, request_id: str, arguments: dict, item: dict | None) -> dict | None:
+def replay_start(
+    db: Database,
+    owner,
+    request_id: str,
+    arguments: dict,
+    item: dict | None,
+) -> Pomodoro | None:
     if item and item["request"]["request_id"] == request_id:
         request = item["request"]
     else:
@@ -182,5 +175,5 @@ def replay_start(db: Database, owner, request_id: str, arguments: dict, item: di
     if request:
         if request["arguments"] != arguments:
             raise ToolError("This request_id is already used for a different start.")
-        return request["result"]
+        return Pomodoro.model_validate(request["result"])
     return None

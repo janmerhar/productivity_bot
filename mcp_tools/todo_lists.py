@@ -1,6 +1,5 @@
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import TypedDict
 
 from bson import ObjectId, encode
 from fastmcp.exceptions import ToolError
@@ -8,22 +7,9 @@ from pymongo import DeleteOne, ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
-from schemas.todo_lists import TodoListCreate
+from schemas.todo_lists import TodoList, TodoListCreate, TodoListPage
 from services.account_service import owner_account_id
 from services.todo_service import _unchanged_item, default_personal_list, personal_query, personal_list_type, guarded_lists
-
-
-class TodoList(TypedDict):
-    id: str
-    name: str
-    list_type: str
-    item_count: int
-    revision: str
-
-
-class TodoListPage(TypedDict):
-    items: list[TodoList]
-    has_more: bool
 
 
 def owned_list(db: Database, user_id: ObjectId, list_id: str) -> dict:
@@ -51,13 +37,13 @@ def _summary(parent: dict, items: list[dict]) -> TodoList:
     revision = sha256(encode({"id": parent["_id"], "name": parent["name"]}))
     for item in items:
         revision.update(encode({"id": item["_id"], "revision": item.get("revision")}))
-    return {
-        "id": str(parent["_id"]),
-        "name": parent["name"],
-        "list_type": personal_list_type(parent),
-        "item_count": len(items),
-        "revision": revision.hexdigest(),
-    }
+    return TodoList(
+        id=str(parent["_id"]),
+        name=parent["name"],
+        list_type=personal_list_type(parent),
+        item_count=len(items),
+        revision=revision.hexdigest(),
+    )
 
 
 def browse_lists(db: Database, user_id: ObjectId, limit: int, offset: int) -> TodoListPage:
@@ -67,10 +53,10 @@ def browse_lists(db: Database, user_id: ObjectId, limit: int, offset: int) -> To
     ))[offset:offset + limit + 1]
     page = parents[:limit]
     items = _items_by_list(db, page)
-    return {
-        "items": [_summary(parent, items[parent["_id"]]) for parent in page],
-        "has_more": len(parents) > limit,
-    }
+    return TodoListPage(
+        items=[_summary(parent, items[parent["_id"]]) for parent in page],
+        has_more=len(parents) > limit,
+    )
 
 
 def save_list(db: Database, user_id: ObjectId, name: str, list_id: str | None = None) -> TodoList:
@@ -120,7 +106,7 @@ def remove_list_items(
         if delete and personal_list_type(parent) != "custom":
             raise ToolError("Only custom lists can be deleted.")
         items = _items_by_list(db, [parent])[parent["_id"]]
-        if _summary(parent, items)["revision"] != revision:
+        if _summary(parent, items).revision != revision:
             raise ToolError("List or tasks changed. Browse and confirm again.")
 
         if items:

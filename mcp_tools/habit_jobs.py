@@ -4,6 +4,8 @@ from datetime import time
 
 from pymongo.database import Database
 
+from schemas.schedules import CronSchedule
+from schemas.tasks import HabitTaskData
 
 
 def _parse_reminder_schedule(task: dict) -> tuple[time, str | None] | None:
@@ -65,16 +67,16 @@ def sync_habit_reminder(
     if reminder_time is None:
         return
     expression = f"{reminder_time.minute} {reminder_time.hour} * * *"
+    schedule = CronSchedule(
+        expression=expression,
+        timezone=timezone,
+    ).model_dump()
     db.tasks.insert_one({
         "guild_id": None,
         "channel_id": None,
         "type": "habit",
-        "data": {"habit_id": str(habit_id)},
-        "schedule": {
-            "mode": "cron",
-            "expression": expression,
-            "timezone": timezone,
-        },
+        "data": HabitTaskData(habit_id=str(habit_id)).model_dump(),
+        "schedule": schedule,
         "last_run": None,
         "account_id": account_id,
     })

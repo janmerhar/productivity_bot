@@ -26,7 +26,6 @@ from mcp_tools.pomodoro_state import (
     change_timer,
     phase,
     phase_query,
-    Pomodoro,
     public_timer,
     reconcile,
     replay_start,
@@ -38,6 +37,7 @@ from mcp_tools.reminder_delivery import (
     send_delivery,
 )
 from mcp_tools.time_utils import stored_time, utc_now as _now
+from schemas.pomodoro import Pomodoro
 
 
 logger = logging.getLogger(__name__)
@@ -208,7 +208,11 @@ def register_pomodoro_tools(
                 "binding": bind_subscription(storage_db, owner, now),
             }
             result = public_timer(item, now)
-            item["request"] = {"request_id": request_id, "arguments": args, "result": result}
+            item["request"] = {
+                "request_id": request_id,
+                "arguments": args,
+                "result": result.model_dump(),
+            }
             if _save_start(storage_db, owner, old, item):
                 return result
             current = storage_db.mcp_pomodoros.find_one({"_id": owner})

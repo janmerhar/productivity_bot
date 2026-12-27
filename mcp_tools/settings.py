@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Annotated, TypedDict
+from typing import Annotated
 
 from bson import ObjectId
 from fastmcp import FastMCP
@@ -13,11 +13,8 @@ from pymongo.database import Database
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
 from mcp_tools.common import READ, UPDATE
+from schemas.settings import Settings, SettingsUpdate
 from services.timezone_settings import normalize_timezone, resolve_timezone
-
-
-class Settings(TypedDict):
-    timezone: str | None
 
 
 Timezone = Annotated[
@@ -39,7 +36,7 @@ def _owner_query(owner_key: int | ObjectId, account: ObjectId) -> dict:
 def _public_settings(record: dict | None) -> Settings:
     raw = record.get("timezone") if record else None
     timezone = normalize_timezone(raw) if isinstance(raw, str) else None
-    return {"timezone": timezone}
+    return Settings(timezone=timezone)
 
 
 def _save_timezone(
@@ -49,13 +46,12 @@ def _save_timezone(
     timezone: str,
 ) -> dict:
     now = datetime.now(UTC).isoformat()
-    fields = {
-        "account_id": account,
-        "timezone": timezone,
-        "updated_at": now,
-    }
-    if isinstance(owner_key, int):
-        fields["user_id"] = owner_key
+    fields = SettingsUpdate(
+        account_id=account,
+        user_id=owner_key if isinstance(owner_key, int) else None,
+        timezone=timezone,
+        updated_at=now,
+    ).model_dump(exclude_none=True)
     return settings_db.user_settings.find_one_and_update(
         _owner_query(owner_key, account),
         {"$set": fields, "$setOnInsert": {"created_at": now}},
@@ -88,7 +84,7 @@ def register_settings_tools(
         """Get your personal settings, including the saved IANA timezone."""
         with account() as (settings_db, owner_key, account_id):
             if owner_key is None:
-                return {"timezone": None}
+                return Settings()
             record = settings_db.user_settings.find_one(_owner_query(owner_key, account_id))
             return _public_settings(record)
 

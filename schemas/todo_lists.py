@@ -11,7 +11,7 @@ class TodoListCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
     name: str = Field(min_length=1, max_length=80)
-    name_key: str = Field(min_length=1, max_length=80)
+    name_key: str = Field(min_length=1)
     scope: Literal["personal", "channel"]
     user_id: int | ObjectId
     list_type: Literal["default", "custom"] = "default"
@@ -19,3 +19,20 @@ class TodoListCreate(BaseModel):
     channel_id: int | None = None
     account_id: ObjectId | None = None
     created_at: datetime | None = None
+
+
+class TodoList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    list_type: str
+    item_count: int
+    revision: str
+
+
+class TodoListPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[TodoList]
+    has_more: bool

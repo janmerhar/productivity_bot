@@ -1,22 +1,36 @@
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+import datetime
+from collections.abc import Mapping
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
-@dataclass
-class UserSettings:
+class UserSettings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     user_id: int
-    timezone: Optional[str] = None
-    toggl_api_key: Optional[str] = None
-    toggl_workspace_id: Optional[int] = None
-    created_at: Optional[str] = None
-    updated_at: Optional[str] = None
+    timezone: str | None = None
+    toggl_api_key: str | None = None
+    toggl_workspace_id: int | None = None
+    created_at: str | datetime.datetime | None = None
+    updated_at: str | datetime.datetime | None = None
 
-    @staticmethod
-    def from_document(document: Optional[Dict[str, Any]], user_id: int) -> "UserSettings":
+    @field_validator("toggl_workspace_id", mode="before")
+    @classmethod
+    def _coerce_toggl_workspace_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, Any] | None, user_id: int) -> "UserSettings":
         if not document:
-            return UserSettings(user_id=int(user_id))
+            return cls(user_id=int(user_id))
 
-        return UserSettings(
+        return cls(
             user_id=int(document.get("user_id", user_id)),
             timezone=document.get("timezone"),
             toggl_api_key=document.get("toggl_api_key"),
@@ -25,12 +39,5 @@ class UserSettings:
             updated_at=document.get("updated_at"),
         )
 
-    def to_document(self) -> Dict[str, Any]:
-        return {
-            "user_id": self.user_id,
-            "timezone": self.timezone,
-            "toggl_api_key": self.toggl_api_key,
-            "toggl_workspace_id": self.toggl_workspace_id,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        }
+    def to_document(self) -> dict[str, Any]:
+        return self.model_dump()

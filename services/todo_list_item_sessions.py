@@ -3,6 +3,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from config.db import mongo_db
+from schemas.sessions import TodoListItemState
 
 _COLLECTION = mongo_db["todo_list_item_sessions"]
 _SESSION_TTL = datetime.timedelta(days=7)
@@ -33,27 +34,7 @@ def _expiry() -> datetime.datetime:
 
 
 def _state_document(state: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "todo_list_id": str(state.get("todo_list_id") or "").strip(),
-        "todo_list_name": str(state.get("todo_list_name") or "").strip(),
-        "todo_scope": str(state.get("todo_scope") or "channel").strip(),
-        "todo_channel_id": state.get("todo_channel_id"),
-        "todo_user_id": state.get("todo_user_id"),
-        "sort": str(state.get("sort") or "ascending").strip(),
-        "status_filter": str(state.get("status_filter") or "active").strip(),
-        "assignee_filter_ids": [
-            int(value) for value in list(state.get("assignee_filter_ids") or [])
-        ][:25],
-        "assignee_filter_unassigned": bool(
-            state.get("assignee_filter_unassigned", False)
-        ),
-        "user_id": state.get("user_id"),
-        "view_scope": str(state.get("view_scope") or "list").strip(),
-        "guild_id": state.get("guild_id"),
-        "page": max(1, int(state.get("page") or 1)),
-        "page_size": max(1, int(state.get("page_size") or 5)),
-        "search_query": str(state.get("search_query") or "").strip(),
-    }
+    return TodoListItemState.model_validate(state).model_dump()
 
 
 def create_session(state: Dict[str, Any]) -> str:
