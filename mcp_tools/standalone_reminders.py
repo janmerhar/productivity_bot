@@ -286,8 +286,8 @@ def deliver_standalone(
             )
             if not ready:
                 continue
-        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
-            logger.warning("Standalone reminder verification unavailable. Deferring delivery.")
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError) as exc:
+            logger.warning("Standalone reminder verification unavailable category=%s; deferring delivery", type(exc).__name__)
             continue
         except ToolError:
             db.mcp_reminders.update_one(claim, {"$set": {"status": "cancelled", "delivery.state": "cancelled"}})
@@ -321,6 +321,7 @@ def deliver_standalone(
         result = db.mcp_reminders.update_one(outcome, {"$set": changes})
         if result.matched_count and changes.get("status") == "failed":
             failed += 1
+            logger.warning("Standalone reminder delivery failed status=%d attempt=%d", status, attempt + 1)
             if status == 410:
                 delete_subscription(db.mcp_reminder_subscriptions, ready["owner"], subscription)
     if failed:

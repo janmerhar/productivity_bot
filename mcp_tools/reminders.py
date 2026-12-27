@@ -245,8 +245,8 @@ def deliver_due(
             continue
         try:
             target = _delivery_target(db, item, now, accounts_db)
-        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
-            logger.warning("Reminder verification unavailable. Deferring delivery.")
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError) as exc:
+            logger.warning("Reminder verification unavailable category=%s; deferring delivery", type(exc).__name__)
             continue
         if not target:
             db.todos.update_one(
@@ -279,6 +279,7 @@ def deliver_due(
         result = db.todos.update_one(claim, {"$set": changes, "$unset": {"reminder.claim_token": ""}})
         if result.matched_count and changes.get("reminder.state") == "failed":
             failed += 1
+            logger.warning("Reminder delivery failed status=%d attempt=%d", status, attempt + 1)
             if status == 410:
                 _delete_subscription(
                     (db if accounts_db is None else accounts_db).mcp_subscriptions, owner, subscription,
@@ -313,8 +314,8 @@ def _run_stream(
             ensure_index()
             indexed = True
         scan()
-    except PyMongoError:
-        logger.warning("%s. Retrying next scan.", unavailable)
+    except PyMongoError as exc:
+        logger.warning("%s category=%s; retrying next scan", unavailable, type(exc).__name__)
     return indexed
 
 
