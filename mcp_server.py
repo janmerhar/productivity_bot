@@ -118,7 +118,7 @@ def serve(settings: RemoteMcpSettings, auth: AuthProvider) -> None:
             path="/mcp",
             stateless_http=True,
             allowed_hosts=[settings.mcp_base_url.host],
-            uvicorn_config={"access_log": False},
+            uvicorn_config={"access_log": True, "log_level": "info"},
         )
 
 
