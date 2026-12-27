@@ -88,8 +88,8 @@ def deliver_pomodoros(
             return 0
         try:
             reconcile(db, item, now or clock())
-        except (PyMongoError, ToolError):
-            logger.warning("Pomodoro completion unavailable. Retrying next scan.")
+        except (PyMongoError, ToolError) as exc:
+            logger.warning("Pomodoro completion unavailable category=%s; retrying next scan", type(exc).__name__)
     attempted = 0
     for _ in range(50):
         if stop and stop.is_set():
@@ -131,8 +131,8 @@ def deliver_pomodoros(
             )
             if not ready:
                 continue
-        except (PyMongoError, InvalidToken, RuntimeError, ValueError):
-            logger.warning("Pomodoro verification unavailable. Deferring notification.")
+        except (PyMongoError, InvalidToken, RuntimeError, ValueError) as exc:
+            logger.warning("Pomodoro verification unavailable category=%s; deferring notification", type(exc).__name__)
             continue
         attempted += 1
         status = send_delivery(send, subscription, lambda: pomodoro_completed_event(notification))
@@ -144,7 +144,7 @@ def deliver_pomodoros(
             changes["notifications.$.next_attempt_at"] = (now or clock()) + delay
         else:
             changes["notifications.$.state"] = "failed"
-            logger.warning("Pomodoro notification failed permanently.")
+            logger.warning("Pomodoro notification failed status=%d attempt=%d", status, attempt + 1)
         outcome = db.mcp_pomodoros.update_one(claim, {"$set": changes})
         if outcome.matched_count and status == 410:
             delete_subscription(db.mcp_pomodoro_subscriptions, item["_id"], subscription)
