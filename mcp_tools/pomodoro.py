@@ -60,10 +60,18 @@ def bind_subscription(db: Database, owner, now: datetime) -> dict:
     try:
         subscription = active_subscription(db, owner, now, name="pomodoro.completed")
     except (RuntimeError, ValueError):
-        raise ToolError("Pomodoro monitoring unavailable. Ask ChatGPT to monitor pomodoro.completed first.") from None
+        raise ToolError(
+            "Pomodoro monitoring is unavailable. No timer was started or changed. "
+            'Tell the user to first say "Monitor my Pomodoro completion in this chat", then retry. '
+            "Do not claim it succeeded."
+        ) from None
     if subscription:
         return {"subscription_id": subscription["_id"], "generation": subscription["generation"]}
-    raise ToolError("Ask ChatGPT to monitor pomodoro.completed in this chat first.")
+    raise ToolError(
+        "No timer was started or changed because ChatGPT is not monitoring pomodoro.completed in this chat. "
+        'Tell the user to first say "Monitor my Pomodoro completion in this chat", then retry. '
+        "Do not claim it succeeded."
+    )
 
 
 def deliver_pomodoros(
@@ -163,7 +171,9 @@ def register_pomodoro_tools(
         """Start a personal timer (focus 30 minutes, break 5). One running or paused session
         per account. Generate a fresh UUID request_id; reuse it only to retry the same start.
         For linked Discord accounts, the timer is shared with Discord and completion is sent
-        by Discord DM; otherwise monitor pomodoro.completed first.
+        by Discord DM; otherwise start requires an active pomodoro.completed subscription in this
+        chat. If monitoring is missing, no timer starts; tell the user to ask to monitor Pomodoro
+        completion first.
         """
         with account(write=True, create=True) as (storage_db, owner_key, owner, now):
             if isinstance(owner_key, int):
@@ -239,7 +249,10 @@ def register_pomodoro_tools(
 
     @mcp.tool(title="Resume Pomodoro", annotations=UPDATE)
     def resume_pomodoro() -> Pomodoro:
-        """Resume your paused timer from its saved remaining time."""
+        """Resume your paused timer from its saved remaining time. Unlinked accounts require
+        active pomodoro.completed monitoring; if missing, nothing changes, so tell the user to
+        ask to monitor Pomodoro completion first.
+        """
         with account(write=True) as (storage_db, owner_key, owner, now):
             if isinstance(owner_key, int):
                 return pomodoro_jobs.resume_linked(storage_db, owner_key, owner, now)
@@ -283,7 +296,10 @@ def register_pomodoro_tools(
     def restart_pomodoro(
         mode: PomodoroMode, duration_minutes: OptionalPositiveMinutes = None,
     ) -> Pomodoro:
-        """Restart a completed personal phase as focus or break, retaining your current streak."""
+        """Restart a completed personal phase as focus or break, retaining your current streak.
+        Unlinked accounts require active pomodoro.completed monitoring; if missing, nothing
+        changes, so tell the user to ask to monitor Pomodoro completion first.
+        """
         with account(write=True) as (storage_db, owner_key, owner, now):
             if isinstance(owner_key, int):
                 return pomodoro_jobs.restart_linked(

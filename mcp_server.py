@@ -40,8 +40,10 @@ SERVER_INSTRUCTIONS = (
     "pomodoro.completed for completion events. "
     "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
     "confirmation; pass the current revision and confirm=true only after the user agrees. "
-    "If a tool reports that monitoring is required, subscribe to the relevant event in the current "
-    "conversation before retrying."
+    "A tool error about missing monitoring means nothing was created or changed. Tell the user plainly "
+    "that notifications are not active, name the event to monitor (todo.due, reminder.due, or "
+    "pomodoro.completed), and retry only after subscribing in the current conversation. Never claim a "
+    "reminder or timer was created or will notify them after that error."
 )
 
 
