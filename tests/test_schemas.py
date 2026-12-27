@@ -59,6 +59,14 @@ class TodoCreateTests(unittest.TestCase):
         self.assertIsInstance(document["created_by_user_id"], int)
         self.assertIsNone(document["account_id"])
 
+    def test_lowercase_key_can_expand_at_title_limit(self):
+        title = "\u0130" + "x" * 99
+        model = TodoCreate.model_validate(self.todo_values(title=title, title_key=title.lower()))
+
+        self.assertEqual(model.title, title)
+        self.assertEqual(model.title_key, title.lower())
+        self.assertGreater(len(model.title_key), 100)
+
     def test_unknown_field_is_rejected(self):
         with self.assertRaises(ValidationError) as caught:
             TodoCreate.model_validate(self.todo_values(stauts="done"))
@@ -79,6 +87,14 @@ class TodoCreateTests(unittest.TestCase):
 
 
 class TodoListCreateTests(unittest.TestCase):
+    def test_lowercase_key_can_expand_at_name_limit(self):
+        name = "\u0130" + "x" * 79
+        model = TodoListCreate(name=name, name_key=name.lower(), scope="personal", user_id=DISCORD_ID)
+
+        self.assertEqual(model.name, name)
+        self.assertEqual(model.name_key, name.lower())
+        self.assertGreater(len(model.name_key), 80)
+
     def test_personal_list_for_discord_user_writes_all_fields(self):
         account = ObjectId()
         fields = TodoListCreate(

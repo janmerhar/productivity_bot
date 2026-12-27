@@ -106,7 +106,7 @@ def remove_list_items(
         if delete and personal_list_type(parent) != "custom":
             raise ToolError("Only custom lists can be deleted.")
         items = _items_by_list(db, [parent])[parent["_id"]]
-        if _summary(parent, items)["revision"] != revision:
+        if _summary(parent, items).revision != revision:
             raise ToolError("List or tasks changed. Browse and confirm again.")
 
         if items:

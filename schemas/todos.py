@@ -12,7 +12,7 @@ class TodoCreate(BaseModel):
 
     list_id: ObjectId
     title: str = Field(min_length=1, max_length=100)
-    title_key: str = Field(min_length=1, max_length=100)
+    title_key: str = Field(min_length=1)
     body: str | None = None
     status: Literal["todo", "in_progress", "done"] = "todo"
     assignee_id: int | None = None
