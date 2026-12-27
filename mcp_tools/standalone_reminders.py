@@ -146,6 +146,14 @@ def require_subscription(db: Database, owner: ObjectId, now: datetime) -> dict:
     return subscription
 
 
+LINKED_DISCORD_NOTE = (
+    "This reminder will trigger as a Discord DM, not in ChatGPT, because standalone reminders for Discord-linked "
+    "accounts are always delivered through Discord. Tell the user the reminder will be delivered on Discord; to get "
+    "ChatGPT notifications instead, they can use a todo reminder after enabling todo.due monitoring in this chat by "
+    'saying "Monitor my todo reminders in this chat".'
+)
+
+
 def conditional_change(db: Database, item: dict, changes: dict) -> dict:
     if all(item.get(key) == value for key, value in changes.items()):
         return item
@@ -455,7 +463,7 @@ def register_reminder_tools(
         Linked Discord accounts schedule a Discord DM reminder; otherwise an active reminder.due
         subscription is required in this chat. If monitoring is missing, nothing is created; tell
         the user notifications are not active, offer to enable reminder.due in this chat, and retry once
-        subscribed. Generate a fresh UUID request_id
+        subscribed. When the result has notification_note, relay it to the user. Generate a fresh UUID request_id
         and reuse it only for retries.
         Title and description together allow 800 characters.
         """
@@ -474,7 +482,7 @@ def register_reminder_tools(
             )
             now = _now()
             if isinstance(owner_key, int):
-                return reminder_jobs.create_discord_reminder(
+                reminder = reminder_jobs.create_discord_reminder(
                     storage_db,
                     owner_key,
                     account_id,
@@ -484,6 +492,7 @@ def register_reminder_tools(
                     request_id=request_id,
                     now=now,
                 )
+                return {**reminder, "notification_note": LINKED_DISCORD_NOTE}
             owner = owner_key
             request = {
                 "owner": owner, "request_id": request_id, "title": title,
@@ -584,7 +593,7 @@ def register_reminder_tools(
         Changing the schedule requires an active reminder.due subscription in this chat unless
         the account uses Discord DMs. If monitoring is missing, nothing is changed; tell the
         user notifications are not active, offer to enable reminder.due in this chat, and retry once
-        subscribed.
+        subscribed. When the result has notification_note, relay it to the user.
         """
         schedule_input = any(
             value is not None
@@ -597,7 +606,7 @@ def register_reminder_tools(
                 else None
             )
             if isinstance(owner_key, int):
-                return reminder_jobs.update_discord_reminder(
+                reminder = reminder_jobs.update_discord_reminder(
                     storage_db,
                     owner_key,
                     reminder_id,
@@ -610,6 +619,7 @@ def register_reminder_tools(
                     default_timezone=default_timezone,
                     now=_now(),
                 )
+                return {**reminder, "notification_note": LINKED_DISCORD_NOTE}
             item = owned_reminder(storage_db, owner_key, reminder_id)
             changes = {}
             if title is not None:
@@ -769,7 +779,7 @@ def register_reminder_tools(
         now = _now()
         with account(write=True) as (storage_db, owner_key, account_id):
             if isinstance(owner_key, int):
-                return reminder_jobs.duplicate_discord_reminder(
+                reminder = reminder_jobs.duplicate_discord_reminder(
                     storage_db,
                     owner_key,
                     account_id,
@@ -777,5 +787,6 @@ def register_reminder_tools(
                     request_id,
                     now,
                 )
+                return {**reminder, "notification_note": LINKED_DISCORD_NOTE}
             item = owned_reminder(storage_db, owner_key, reminder_id)
             return _duplicate_standalone(storage_db, item, request_id, now)
