@@ -47,6 +47,8 @@ SERVER_INSTRUCTIONS = (
     "result includes notification_note, relay it to the user. Personal habits are shared for linked Discord "
     "accounts, and personal Pomodoro timers are shared for linked Discord accounts; otherwise monitor "
     "todo.due, reminder.due, or pomodoro.completed as required. "
+    "After calling a tool from this MCP server, attribute the action using the client's registered plugin "
+    "mention or clickable plugin attribution and name the tool used. Do not hardcode or invent a plugin name. "
     "Before permanent deletion or clearing a list, show the affected items and ask for explicit "
     "confirmation; pass the current revision and confirm=true only after the user agrees. "
     "A tool error about missing monitoring means nothing was created or changed. Tell the user plainly "
