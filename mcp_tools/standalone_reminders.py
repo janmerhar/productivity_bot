@@ -147,10 +147,10 @@ def require_subscription(db: Database, owner: ObjectId, now: datetime) -> dict:
 
 
 LINKED_DISCORD_NOTE = (
-    "This reminder will trigger as a Discord DM, not in ChatGPT, because standalone reminders for Discord-linked "
-    "accounts are always delivered through Discord. Tell the user the reminder will be delivered on Discord; to get "
-    "ChatGPT notifications instead, they can use a todo reminder after enabling todo.due monitoring in this chat by "
-    'saying "Monitor my todo reminders in this chat".'
+    "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. Tell the user "
+    "it will arrive on Discord. Standalone reminders for Discord-linked accounts are delivered through Discord only. "
+    'To configure ChatGPT to report reminders here instead, the user can enable todo.due monitoring by saying '
+    '"Monitor my todo reminders in this chat", then use a todo reminder with reminder_delivery="chatgpt".'
 )
 
 

@@ -182,16 +182,16 @@ def _monitoring_active(db: Database, user_id: ObjectId) -> bool:
 def _discord_reminder_note(monitoring_active: bool) -> str:
     if monitoring_active:
         return (
-            "This reminder will trigger on Discord (DM), not in ChatGPT. ChatGPT todo.due monitoring is active "
-            "in this chat; if the user prefers a ChatGPT notification, call update_todo with "
+            "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. "
+            "Tell the user it will arrive on Discord. ChatGPT todo.due monitoring is already active in this chat; "
+            "to configure ChatGPT to report this reminder here instead, call update_todo with "
             'reminder_delivery="chatgpt".'
         )
     return (
-        "This reminder will trigger on Discord (DM), not in ChatGPT, because ChatGPT todo.due monitoring is not "
-        "enabled in this chat. Tell the user the reminder will be delivered on Discord, that ChatGPT notifications "
-        'are not enabled here, and that to switch it to a ChatGPT notification they must first say "Monitor my '
-        'todo reminders in this chat"; once monitoring is active, call update_todo with reminder_delivery="chatgpt" '
-        "to move this reminder to ChatGPT."
+        "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. "
+        "Tell the user it will arrive on Discord. To configure ChatGPT to report reminders here instead, "
+        'the user must first say "Monitor my todo reminders in this chat"; once monitoring is active, call '
+        'update_todo with reminder_delivery="chatgpt".'
     )
 
 
@@ -241,9 +241,9 @@ OptionalSearchQuery = Annotated[SearchQuery | None, Field(description="Optional 
 ReminderDelivery = Annotated[
     Literal["auto", "dm_me", "chatgpt", "off"],
     Field(
-        description="Personal reminder delivery: auto, dm_me, chatgpt, or off. Auto uses active ChatGPT "
-        "monitoring when present, otherwise Discord DMs for linked accounts; dm_me uses Discord DMs; "
-        "chatgpt requires active monitoring."
+        description="Personal reminder delivery: auto, dm_me, chatgpt, or off. For linked Discord accounts, "
+        "auto and dm_me use Discord DMs by default; chatgpt is opt-in and requires active todo.due monitoring. "
+        "Unlinked accounts require active todo.due monitoring."
     ),
 ]
 OptionalReminderDelivery = Annotated[
@@ -388,13 +388,14 @@ def register_todo_tools(
         for retries. Title and description combined allow 800 characters. Use ISO 8601 with
         timezone for due_at. Omit list_id for Personal or use a list ID from browse_todo_lists.
         Due dates are silent unless reminder_delivery is auto, dm_me, or chatgpt, which defaults
-        the alert to the deadline. Use off to disable. For linked Discord accounts, dm_me
-        schedules a Discord DM; auto uses ChatGPT notifications when todo.due monitoring is
-        active in this chat and falls back to a Discord DM otherwise; chatgpt requires active
-        todo.due monitoring. Unlinked accounts always use ChatGPT monitoring, which requires an
-        active todo.due subscription in this chat. If monitoring is missing, no task is created;
-        tell the user notifications are not active, offer to enable todo.due in this chat, and
-        retry once subscribed. When the result has notification_note, relay it to the user.
+        the alert to the deadline. Use off to disable. For linked Discord accounts, auto, dm_me,
+        and an omitted reminder_delivery on a reminder schedule use Discord DMs by default;
+        chatgpt is an explicit opt-in and requires active todo.due monitoring. Tell the user the
+        notification will arrive on Discord and relay notification_note instructions for
+        configuring ChatGPT reporting. Unlinked accounts require active todo.due monitoring. If
+        monitoring is missing for an explicit chatgpt reminder, no task is created; tell the user
+        notifications are not active, offer to enable todo.due in this chat, and retry once
+        subscribed. When the result has notification_note, relay it to the user.
         remind_before_minutes 0 means at the deadline; remind_at accepts offset-aware ISO.
         """
         due = parse_time(due_at) if due_at else None
@@ -418,6 +419,8 @@ def register_todo_tools(
             write=True, create=list_id is None and not scheduling,
             for_list=list_id is not None, scheduling=scheduling,
         ) as (db, user_id, internal):
+            linked = isinstance(user_id, int)
+            preferred_delivery = delivery or "auto"
             parent = owned_list(db, user_id, list_id) if list_id is not None else None
             alert = reminder = None
             if scheduling:
@@ -439,31 +442,27 @@ def register_todo_tools(
                     if existing:
                         existing_state = (existing.get("reminder") or {}).get("state")
                         if existing_state == "discord_dm":
-                            if delivery in ("auto", "dm_me") and isinstance(user_id, int):
+                            if linked and delivery in ("auto", "dm_me", None):
                                 validate_reminder(alert, due, _now())
                                 _schedule_discord_dm_job(
-                                    db, user_id, internal, existing, alert, delivery,
+                                    db, user_id, internal, existing, alert, preferred_delivery,
                                 )
-                            note = _discord_reminder_note(
-                                isinstance(user_id, int) and _monitoring_active(mcp_db, internal)
-                            )
+                            note = _discord_reminder_note(linked and _monitoring_active(mcp_db, internal))
                             return _todo(existing, parent, notification_note=note)
                         return _todo(existing, parent)
-                if (
-                    delivery in ("auto", "dm_me") and isinstance(user_id, int)
-                    and not (delivery == "auto" and _monitoring_active(mcp_db, internal))
-                ):
+                use_discord_dm = linked and (delivery in ("auto", "dm_me") or delivery is None)
+                if use_discord_dm:
                     validate_reminder(alert, due, _now())
                     reminder = _discord_dm_reminder(
-                        due, remind_before_minutes, delivery,
+                        due, remind_before_minutes, preferred_delivery,
                     )
                 else:
                     reminder = schedule_reminder(
                         mcp_db, internal, alert, due, remind_before_minutes,
                     )
-                    if isinstance(user_id, int):
+                    if linked:
                         reminder.update(account_id=internal, discord_user_id=user_id)
-                    reminder["reminder_delivery"] = delivery or "auto"
+                    reminder["reminder_delivery"] = preferred_delivery
             if parent is None:
                 parent = default_personal_list(db, user_id)
             item, parent = create_in_list(
@@ -479,16 +478,13 @@ def register_todo_tools(
                 if not result.matched_count:
                     db.todos.delete_one(_unchanged_item(item, parent))
                     raise ToolError("List no longer exists.")
-            if (
-                delivery in ("auto", "dm_me") and isinstance(user_id, int)
-                and reminder and reminder.get("state") == "discord_dm"
-            ):
+            if linked and reminder and reminder.get("state") == "discord_dm":
                 _schedule_discord_dm_job(
-                    db, user_id, internal, item, alert, delivery,
+                    db, user_id, internal, item, alert, preferred_delivery,
                 )
             note = (
                 _discord_reminder_note(_monitoring_active(mcp_db, internal))
-                if isinstance(user_id, int) and reminder and reminder.get("state") == "discord_dm"
+                if linked and reminder and reminder.get("state") == "discord_dm"
                 else None
             )
         return _todo(item, parent, notification_note=note)
@@ -520,12 +516,14 @@ def register_todo_tools(
         Omit unchanged fields. Use an empty string to clear a description or due date.
         Use ISO 8601 with timezone for due_at and remind_at. With monitoring active, set
         remind_before_minutes (0 means at the deadline) or remind_at. Clear either with remind_at="".
-        Set reminder_delivery to auto, dm_me, chatgpt, or off. For linked Discord accounts, dm_me
-        and auto without active monitoring schedule a Discord DM; auto with active todo.due
-        monitoring and chatgpt use ChatGPT notifications. Otherwise reminder changes require
-        todo.due monitoring in this chat. If monitoring is missing, no change is saved; tell the
-        user notifications are not active, offer to enable todo.due in this chat, and retry once
-        subscribed. When the result has notification_note, relay it to the user.
+        Set reminder_delivery to auto, dm_me, chatgpt, or off. For linked Discord accounts, auto,
+        dm_me, and an omitted reminder_delivery on a reminder change use Discord DMs by default;
+        chatgpt is an explicit opt-in and requires active todo.due monitoring. Tell the user the
+        notification will arrive on Discord and relay notification_note instructions for
+        configuring ChatGPT reporting. If monitoring is missing for an explicit chatgpt reminder,
+        no change is saved; tell the user notifications are not active, offer to enable todo.due
+        in this chat, and retry once subscribed. When the result has notification_note, relay it
+        to the user.
         """
         changes = {}
         if title is not None:
@@ -560,25 +558,35 @@ def register_todo_tools(
                 previous_alert = stored_time(item.get("remind_at"))
                 previous_due = stored_time(previous.get("due_at"))
                 previous_minutes = previous.get("remind_before_minutes")
+                previous_delivery = previous.get("reminder_delivery")
                 mode = (
                     reminder_delivery
                     if reminder_delivery is not None
                     else (
                         "dm_me"
-                        if previous_dm and not previous.get("reminder_delivery")
-                        else previous.get("reminder_delivery")
+                        if previous_dm and not previous_delivery
+                        else previous_delivery
                     )
                 )
+                scheduling_requested = (
+                    remind_before_minutes is not None or remind_at is not None
+                )
+                if (
+                    mode is None
+                    and isinstance(user_id, int)
+                    and (previous_state == "pending" or scheduling_requested)
+                ):
+                    mode = "auto"
                 use_discord_dm = (
                     mode in ("auto", "dm_me")
                     and isinstance(user_id, int)
-                    and (reminder_delivery is not None or previous_dm)
+                    and (
+                        reminder_delivery is not None
+                        or previous_dm
+                        or previous_state == "pending"
+                        or scheduling_requested
+                    )
                 )
-                if (
-                    use_discord_dm and mode == "auto" and reminder_delivery is not None
-                    and _monitoring_active(mcp_db, internal)
-                ):
-                    use_discord_dm = False
 
                 if reminder_delivery == "off":
                     changes.update(remind_at=None, reminder=None)
