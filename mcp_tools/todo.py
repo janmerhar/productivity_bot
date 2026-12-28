@@ -295,7 +295,9 @@ def register_todo_tools(
 
     @mcp.tool(title="Create Todo List", annotations=CREATE)
     def create_todo_list(name: ListName) -> TodoList:
-        """Create a custom personal list with a unique name of 1 to 80 characters."""
+        """Create a new personal task list with a unique name of 1 to 80 characters.
+        To add a task to an existing list, use create_todo with its list_id.
+        """
         with account(write=True, create=True) as (db, user_id, internal):
             return save_list(db, user_id, name)
 
@@ -414,7 +416,7 @@ def register_todo_tools(
             raise ToolError("Todo not found.")
         return _todo(*row)
 
-    @mcp.tool(title="Create Todo", annotations=CREATE)
+    @mcp.tool(title="Create Task (Todo)", annotations=CREATE)
     def create_todo(
         title: Title,
         request_id: RequestId,
@@ -426,15 +428,18 @@ def register_todo_tools(
         status: TodoStatus = "todo",
         reminder_delivery: OptionalReminderDelivery = None,
     ) -> Todo:
-        """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
-        for retries. Title and description combined allow 800 characters. Use ISO 8601 with
-        timezone for due_at. Omit list_id for Personal or use a list ID from browse_todo_lists.
-        A deadline alone is silent. Request an alert with remind_at, remind_before_minutes,
-        or reminder_delivery (auto, dm_me, chatgpt) for an alert at the deadline. Use off to
-        disable. For timed requests like "in 2 minutes", use due_at and reminder_delivery="auto".
+        """Create a task (todo or to-do) in a personal list. For "add a task to call Ana",
+        save "Call Ana" in Personal without asking for a time or list.
+        For "new task to close my window in 2 minutes", include the reminder in this call
+        using due_at and reminder_delivery="auto". Use due_at alone for a silent deadline.
+        Generate a fresh UUID request_id per task and reuse it only for retries.
+        Title and description combined allow 800 characters. Omit list_id for Personal
+        or use a list ID from browse_todo_lists. Use offset-aware ISO 8601 for due_at and remind_at.
+        For an alert at the deadline, set reminder_delivery to auto, dm_me or chatgpt.
+        To adjust the alert time, set either remind_at or remind_before_minutes (0 at the deadline).
+        All task alerts require due_at. Use off to disable.
         Auto tries ChatGPT first via todo.due monitoring. If it falls back to a Discord DM,
         include the full notification_note and its question in your reply.
-        remind_before_minutes 0 means at the deadline; remind_at accepts offset-aware ISO.
         """
         due = parse_time(due_at) if due_at else None
         delivery = reminder_delivery
@@ -516,14 +521,14 @@ def register_todo_tools(
                 note = _discord_reminder_note(preferred_delivery)
         return _todo(item, parent, notification_note=note)
 
-    @mcp.tool(title="Create Todos", annotations=CREATE)
+    @mcp.tool(title="Create Tasks (Todos)", annotations=CREATE)
     def create_todos(
         items: Annotated[list[CaptureEntry], Field(
             min_length=1, max_length=MAX_CAPTURE, description="Task titles with distinct, stable request IDs.",
         )],
         list_id: OptionalListId = None,
     ) -> CaptureResult:
-        """Capture up to 20 simple tasks in one list (default Personal). Use create_todo
+        """Create up to 20 simple tasks (todos) in one list (default Personal). Use create_todo
         for deadlines, notes or reminders. Results use one-based input positions. Reuse
         the same request IDs on retries. Correct only failed entries.
         """
