@@ -2,13 +2,13 @@ import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Literal
-from zoneinfo import ZoneInfo
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.database import Database
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from schemas.todo_lists import TodoListCreate
 from schemas.todos import TodoCreate
@@ -297,6 +297,7 @@ def create_in_list(
     reminder: dict | None = None,
     status: str = "todo",
     assignee_id: int | None = None,
+    creator_id: int | ObjectId | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     if status not in {"todo", "in_progress", "done"}:
@@ -316,7 +317,7 @@ def create_in_list(
         created_at=now,
         updated_at=now,
         title_key=title.lower(),
-        created_by_user_id=parent["user_id"],
+        created_by_user_id=creator_id if creator_id is not None else parent["user_id"],
         account_id=account_id,
         reminder=reminder,
     )
@@ -344,7 +345,10 @@ def create_in_list(
         if "reminder_delivery" in reminder:
             request["reminder.reminder_delivery"] = reminder["reminder_delivery"]
         initial["reminder"] = reminder
-    with guarded_lists(db, parent["_id"]):
+    with guarded_lists(db, parent["_id"]) as parents:
+        current = parents[parent["_id"]]
+        if current.get("scope") != parent.get("scope") or current.get("user_id") != parent.get("user_id"):
+            raise TodoValidationError("List changed. Refresh and retry.")
         try:
             item = db.todos.find_one_and_update(
                 request,
@@ -359,7 +363,47 @@ def create_in_list(
                 raise TodoValidationError(
                     "This request_id is already used for a different task."
                 ) from None
+        if parent.get("list_type") == "custom":
+            result = db.todo_lists.update_one(
+                {"_id": parent["_id"], "user_id": parent.get("user_id"), "scope": parent["scope"]},
+                {"$inc": {"task_generation": 1}},
+            )
+            if not result.matched_count:
+                db.todos.delete_one(_unchanged_item(item, parent))
+                raise TodoValidationError("List no longer exists.")
     return item, parent
+
+
+MAX_CAPTURE = 20
+
+
+def capture_titles(
+    db: Database, parent: dict, creator_id: int | ObjectId, entries: list[tuple[str, str]],
+) -> tuple[dict[int, dict], dict[int, str]]:
+    """Save (request ID, title) pairs independently, keyed by one-based input position."""
+    if not 1 <= len(entries) <= MAX_CAPTURE:
+        raise TodoValidationError(f"Provide 1 to {MAX_CAPTURE} task titles.")
+    if parent.get("scope") == "personal" and parent.get("user_id") != creator_id:
+        raise TodoValidationError("List not found.")
+    saved, failed = {}, {}
+    seen = set()
+    for position, (key, title) in enumerate(entries, start=1):
+        if key in seen:
+            failed[position] = "Use a separate request_id for each task."
+            continue
+        seen.add(key)
+        try:
+            saved[position], _ = create_in_list(
+                db, parent, key, title.strip(), None, None, creator_id=creator_id,
+            )
+        except TodoValidationError as exc:
+            failed[position] = str(exc)
+        except PyMongoError:
+            failed[position] = "Save unconfirmed. Check the list before resubmitting."
+            for remaining in range(position + 1, len(entries) + 1):
+                failed[remaining] = "Skipped because storage is unavailable."
+            break
+    return saved, failed
 
 
 def duplicate_personal(
@@ -373,7 +417,7 @@ def duplicate_personal(
         return None
     item, parent = row
     status = item.get("status") if item.get("status") in {"todo", "in_progress", "done"} else "todo"
-    duplicate, parent = create_in_list(
+    return create_in_list(
         db,
         parent,
         request_id,
@@ -383,15 +427,6 @@ def duplicate_personal(
         status=status,
         assignee_id=item.get("assignee_id"),
     )
-    if parent.get("list_type") == "custom":
-        result = db.todo_lists.update_one(
-            {"_id": parent["_id"], "user_id": user_id, "scope": "personal"},
-            {"$inc": {"task_generation": 1}},
-        )
-        if not result.matched_count:
-            db.todos.delete_one(_unchanged_item(duplicate, parent))
-            raise TodoValidationError("List no longer exists.")
-    return duplicate, parent
 
 
 def _unchanged_item(item: dict, parent: dict) -> dict:

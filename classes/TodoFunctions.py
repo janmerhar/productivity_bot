@@ -13,7 +13,10 @@ from schemas.tasks import TodoReminderTaskData
 from schemas.todos import TodoCreate
 from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
-from services.todo_service import guarded_item_update, guarded_item_delete, guarded_insert, guarded_lists, default_personal_list
+from services.todo_service import (
+    capture_titles, default_personal_list, ensure_shared_indexes, guarded_insert,
+    guarded_item_delete, guarded_item_update, guarded_lists,
+)
 
 
 def _ensure_todo_indexes() -> None:
@@ -1615,6 +1618,12 @@ class TodoFunctions:
                 continue
             counts[str(list_id)] = int(row.get("count") or 0)
         return counts
+
+    @staticmethod
+    def add_titles(todo_list: dict, user_id: int, submission_id: int, titles: list[str]):
+        ensure_shared_indexes(mongo_db)
+        entries = [(f"discord:{submission_id}:{i}", title) for i, title in enumerate(titles)]
+        return capture_titles(mongo_db, todo_list, user_id, entries)
 
     @staticmethod
     def add_item_to_list(

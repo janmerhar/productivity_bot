@@ -11,7 +11,7 @@ from fastmcp import FastMCP
 from fastmcp.apps import AppConfig, UI_MIME_TYPE
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
@@ -66,7 +66,9 @@ from schemas.todos import (
     TodoPage,
 )
 from services.todo_service import (
+    MAX_CAPTURE,
     DueFilter,
+    capture_titles,
     _unchanged_item,
     due_window,
     create_in_list,
@@ -227,6 +229,18 @@ ReminderDelivery = Annotated[
 OptionalReminderDelivery = Annotated[
     ReminderDelivery | None, Field(description="Personal reminder delivery mode."),
 ]
+
+
+class CaptureEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: RequestId
+    title: str = Field(description="One task title, 1 to 100 characters.")
+
+
+class CaptureResult(BaseModel):
+    saved: dict[int, Todo]
+    failed: dict[int, str]
 
 
 def register_todo_tools(
@@ -465,15 +479,6 @@ def register_todo_tools(
                 db, parent, request_id, title, body, due, remind_at=alert, reminder=reminder,
                 status=status,
             )
-            if parent.get("list_type") == "custom":
-                # A concurrent list deletion must see this insert or lose its conditional delete.
-                result = db.todo_lists.update_one(
-                    {"_id": parent["_id"], "user_id": user_id, "scope": "personal"},
-                    {"$inc": {"task_generation": 1}},
-                )
-                if not result.matched_count:
-                    db.todos.delete_one(_unchanged_item(item, parent))
-                    raise ToolError("List no longer exists.")
             if linked and reminder and reminder.get("state") == "discord_dm":
                 _schedule_discord_dm_job(
                     db, user_id, internal, item, alert, preferred_delivery,
@@ -484,6 +489,28 @@ def register_todo_tools(
                 else None
             )
         return _todo(item, parent, notification_note=note)
+
+    @mcp.tool(title="Create Todos", annotations=CREATE)
+    def create_todos(
+        items: Annotated[list[CaptureEntry], Field(
+            min_length=1, max_length=MAX_CAPTURE, description="Task titles with distinct, stable request IDs.",
+        )],
+        list_id: OptionalListId = None,
+    ) -> CaptureResult:
+        """Capture up to 20 simple tasks in one list (default Personal). Use create_todo
+        for deadlines, notes or reminders. Results use one-based input positions. Reuse
+        the same request IDs on retries. Correct only failed entries.
+        """
+        with account(write=True, create=list_id is None, for_list=list_id is not None) as (db, user_id, _):
+            parent = (owned_list(db, user_id, list_id) if list_id is not None
+                      else default_personal_list(db, user_id))
+            saved, failed = capture_titles(
+                db, parent, user_id, [(item.request_id, item.title) for item in items],
+            )
+            return CaptureResult(
+                saved={position: _todo(item, parent) for position, item in saved.items()},
+                failed=failed,
+            )
 
     @mcp.tool(title="Duplicate Todo", annotations=CREATE)
     def duplicate_todo(todo_id: TodoId, request_id: RequestId) -> Todo:
