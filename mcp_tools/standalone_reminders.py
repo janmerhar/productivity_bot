@@ -443,7 +443,8 @@ def register_reminder_tools(
         cron: OptionalCron = None, timezone: OptionalTimezone = None,
         expires_at: OptionalExpiresAt = None,
     ) -> Reminder:
-        """Create a personal reminder using remind_at (offset-aware ISO) or five-field cron
+        """For standalone requests like "remind me to call Ana", ask when if missing.
+        Use update_todo for alerts on existing tasks. Use remind_at (offset-aware ISO) or five-field cron
         with an IANA timezone. Clarify ambiguous times before calling. Return the interpreted
         schedule for the user to check. expires_at excludes occurrences at or after that time.
         Linked Discord accounts schedule a Discord DM reminder; otherwise an active reminder.due

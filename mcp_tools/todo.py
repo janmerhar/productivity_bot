@@ -369,15 +369,9 @@ def register_todo_tools(
         """Create a personal task. Generate a fresh UUID request_id per task and reuse it only
         for retries. Title and description combined allow 800 characters. Use ISO 8601 with
         timezone for due_at. Omit list_id for Personal or use a list ID from browse_todo_lists.
-        Due dates are silent unless reminder_delivery is auto, dm_me, or chatgpt, which defaults
-        the alert to the deadline. Use off to disable. For linked Discord accounts, auto, dm_me,
-        and an omitted reminder_delivery on a reminder schedule use Discord DMs by default;
-        chatgpt is an explicit opt-in and requires active todo.due monitoring. Tell the user the
-        notification will arrive on Discord and relay notification_note instructions for
-        configuring ChatGPT reporting. Unlinked accounts require active todo.due monitoring. If
-        monitoring is missing for an explicit chatgpt reminder, no task is created; tell the user
-        notifications are not active, offer to enable todo.due in this chat, and retry once
-        subscribed. When the result has notification_note, relay it to the user.
+        A deadline alone is silent. Request an alert with remind_at, remind_before_minutes,
+        or reminder_delivery (auto, dm_me, chatgpt) for an alert at the deadline. Use off to
+        disable. Linked accounts default to Discord DMs. ChatGPT requires todo.due monitoring.
         remind_before_minutes 0 means at the deadline; remind_at accepts offset-aware ISO.
         """
         due = parse_time(due_at) if due_at else None
@@ -496,16 +490,10 @@ def register_todo_tools(
     ) -> Todo:
         """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
         Omit unchanged fields. Use an empty string to clear a description or due date.
-        Use ISO 8601 with timezone for due_at and remind_at. With monitoring active, set
-        remind_before_minutes (0 means at the deadline) or remind_at. Clear either with remind_at="".
-        Set reminder_delivery to auto, dm_me, chatgpt, or off. For linked Discord accounts, auto,
-        dm_me, and an omitted reminder_delivery on a reminder change use Discord DMs by default;
-        chatgpt is an explicit opt-in and requires active todo.due monitoring. Tell the user the
-        notification will arrive on Discord and relay notification_note instructions for
-        configuring ChatGPT reporting. If monitoring is missing for an explicit chatgpt reminder,
-        no change is saved; tell the user notifications are not active, offer to enable todo.due
-        in this chat, and retry once subscribed. When the result has notification_note, relay it
-        to the user.
+        Use offset-aware ISO 8601 timestamps. For "remind me 20 minutes before the call
+        task", resolve the existing task ID and deadline, then set remind_before_minutes=20.
+        Use 0 for the deadline, remind_at for an exact time, or remind_at="" to clear.
+        Linked accounts default to Discord DMs. ChatGPT requires todo.due monitoring.
         """
         changes = {}
         if title is not None:
