@@ -67,8 +67,10 @@ from schemas.todos import (
 )
 from services.todo_service import (
     MAX_CAPTURE,
+    CompletionFilter,
     DueFilter,
     capture_titles,
+    completion_window,
     _unchanged_item,
     due_window,
     create_in_list,
@@ -78,14 +80,15 @@ from services.todo_service import (
     ensure_shared_indexes,
     get_personal,
     guarded_item_update,
-    list_items,
-    list_personal,
+    list_items_page,
+    personal_lists,
     update_personal,
 )
 
 
 def _todo(item: dict, parent: dict, *, notification_note: str | None = None) -> Todo:
     due = stored_time(item.get("due_at"))
+    completed = stored_time(item.get("completed_at")) if item.get("status") == "done" else None
     reminder = item.get("reminder") or {}
     remind_at = stored_time(item.get("remind_at"))
     return Todo(
@@ -97,6 +100,7 @@ def _todo(item: dict, parent: dict, *, notification_note: str | None = None) -> 
         list_id=str(parent["_id"]),
         list_name=parent["name"],
         due_at=due.isoformat() if due else None,
+        completed_at=completed.isoformat() if completed else None,
         remind_at=remind_at.isoformat() if remind_at else None,
         remind_before_minutes=reminder.get("remind_before_minutes"),
         reminder_delivery=reminder.get("reminder_delivery"),
@@ -199,8 +203,8 @@ RemindAt = Annotated[
 ]
 OptionalRemindAt = Annotated[RemindAt | None, Field(description=_REMIND_AT_DESCRIPTION)]
 TodoStatusFilter = Annotated[
-    Literal["open", "active", "all", "todo", "in_progress", "done"],
-    Field(description="Filter: open/active covers todo and in_progress, or choose one status."),
+    Literal["open", "active", "all", "todo", "in_progress", "done"] | None,
+    Field(description="Defaults to open (todo and in_progress), or done for completion history."),
 ]
 TodoStatus = Annotated[
     Literal["todo", "in_progress", "done"],
@@ -208,7 +212,7 @@ TodoStatus = Annotated[
 ]
 TodoSort = Annotated[
     Literal["ascending", "descending"] | None,
-    Field(description="Sort by deadline when filtering by due, otherwise by creation time."),
+    Field(description="Sort by completion time for history, deadline for due filters, otherwise creation time."),
 ]
 SearchQuery = Annotated[
     str,
@@ -336,46 +340,54 @@ def register_todo_tools(
         output_schema=TodoPage.model_json_schema(),
     )
     def list_todos(
-        status: TodoStatusFilter = "open",
+        status: TodoStatusFilter = None,
         limit: Limit = 50,
         offset: Offset = 0,
         list_id: OptionalListId = None,
         query: OptionalSearchQuery = None,
         sort: TodoSort = None,
         due: Annotated[DueFilter | None, Field(description="Today in the saved timezone, overdue before now, or both.")] = None,
+        completed: Annotated[CompletionFilter | None, Field(description="Completed tasks in a local calendar period. Weeks start Monday.")] = None,
     ) -> ToolResult:
-        """List personal tasks, newest first by default. Open includes to-do and
+        """List personal tasks, open and newest first by default. Open includes to-do and
         in-progress tasks. Filter by status, list_id, or text in title, description or
         list name. Use due="today_or_overdue" for today's agenda including late tasks.
-        Due filters show earliest deadlines first and exclude undated tasks. If
+        Due filters show earliest deadlines first and exclude undated tasks.
+        Use completed="last_week" for history by completion time, newest first.
+        This includes only tasks still done with a recorded completion time.
+        Use total for the count across all pages. If
         has_more is true, add the number returned to offset for the next page.
         """
+        if completed and (due or status not in (None, "done", "all")):
+            raise ToolError("Use completed without a due filter or an open task status.")
+        status = "done" if completed else status or "open"
         with account(for_list=list_id is not None) as (db, user_id, internal):
-            due_range = None
-            if due:
-                timezone = saved_timezone(db, user_id, internal) if due != "overdue" else None
-                due_range = due_window(due, timezone, _now())
-            filters = {
-                "sort": sort or ("ascending" if due else "descending"),
-                "status": status, "query": query, "due_range": due_range,
-                "limit": limit + 1, "offset": offset,
-            }
+            timezone = None
+            if completed or due in ("today", "today_or_overdue"):
+                timezone = saved_timezone(db, user_id, internal)
             if user_id is None:
-                rows = []
+                parents = {}
             elif list_id is None:
-                rows = list_personal(db, user_id, **filters)
+                parents = personal_lists(db, user_id)
             else:
                 parent = owned_list(db, user_id, list_id)
-                rows = list_items(db, {parent["_id"]: parent}, **filters)
+                parents = {parent["_id"]: parent}
+            rows, total = list_items_page(
+                db, parents, sort=sort or ("ascending" if due else "descending"),
+                status=status, query=query, limit=limit, offset=offset,
+                due_range=due_window(due, timezone, _now()) if due else None,
+                completed_range=completion_window(completed, timezone, _now()) if completed else None,
+            )
         page = TodoPage(
-            items=[_todo(item, parent) for item, parent in rows[:limit]],
-            has_more=len(rows) > limit,
+            items=[_todo(item, parent) for item, parent in rows],
+            total=total,
+            has_more=offset + len(rows) < total,
         )
         return ToolResult(structured_content=page.model_dump(), meta={
             "canWrite": current_identity().can_write,
             "filters": {
                 "status": status, "limit": limit, "offset": offset, "list_id": list_id,
-                "query": query, "sort": sort, "due": due,
+                "query": query, "sort": sort, "due": due, "completed": completed,
             },
         })
 
