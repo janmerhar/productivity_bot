@@ -1317,10 +1317,7 @@ class TodoListItemsView(discord.ui.View):
         interaction: discord.Interaction,
         session_id: str,
     ) -> Optional["TodoListItemsView"]:
-        session = await asyncio.to_thread(
-            todo_list_item_sessions.get_session,
-            session_id,
-        )
+        session = todo_list_item_sessions.get_session(session_id)
         if session is None:
             return None
 
@@ -1387,10 +1384,7 @@ class TodoListItemsView(discord.ui.View):
 
     async def ensure_session(self) -> str:
         if self.session_id is None:
-            self.session_id = await asyncio.to_thread(
-                todo_list_item_sessions.create_session,
-                self.session_state(),
-            )
+            self.session_id = todo_list_item_sessions.create_session(self.session_state())
         else:
             await self.save_session()
         self._build()
@@ -1399,11 +1393,7 @@ class TodoListItemsView(discord.ui.View):
     async def save_session(self) -> None:
         if self.session_id is None:
             return
-        await asyncio.to_thread(
-            todo_list_item_sessions.save_session,
-            self.session_id,
-            self.session_state(),
-        )
+        todo_list_item_sessions.save_session(self.session_id, self.session_state())
 
     def _page_slice(self) -> List[Dict[str, Any]]:
         start = (self.page - 1) * self.page_size
