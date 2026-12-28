@@ -877,16 +877,12 @@ class TodoFunctions:
 
         if delivery == "off":
             deleted = mongo_db["tasks"].delete_many(query).deleted_count
-            if deleted:
-                DailyJobManager().fetch_jobs()
             return "deleted" if deleted else "off"
 
         due_value = enriched_item.get("due_at")
         due_dt = DueDateService.coerce_due_datetime(due_value)
         if due_dt is None:
             deleted = mongo_db["tasks"].delete_many(query).deleted_count
-            if deleted:
-                DailyJobManager().fetch_jobs()
             return "no_due"
         if due_dt.tzinfo is not None and due_dt.utcoffset() is not None:
             due_dt = due_dt.astimezone().replace(tzinfo=None)
@@ -912,7 +908,6 @@ class TodoFunctions:
         result = mongo_db["tasks"].update_one(query, update)
         manager = DailyJobManager()
         if result.matched_count:
-            manager.fetch_jobs()
             return "updated"
 
         manager.insert_job(

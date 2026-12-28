@@ -708,8 +708,6 @@ class PomodoroFunctions:
                 message="I couldn't pause that pomodoro. Please try again.",
             )
 
-        await asyncio.to_thread(manager.fetch_jobs)
-
         if guild_id is not None:
             PomodoroVoiceManager.pause_for_guild(guild_id)
 
@@ -819,8 +817,6 @@ class PomodoroFunctions:
                 ok=False,
                 message="I couldn't resume that pomodoro. Please try again.",
             )
-
-        await asyncio.to_thread(manager.fetch_jobs)
 
         if guild_id is not None:
             PomodoroVoiceManager.set_end_time_for_guild(guild_id, new_end_time)
@@ -960,8 +956,6 @@ class PomodoroFunctions:
                 ok=False,
                 message="I couldn't extend that pomodoro. Please try again.",
             )
-
-        await asyncio.to_thread(manager.fetch_jobs)
 
         if guild_id is not None:
             PomodoroVoiceManager.extend_end_time_for_guild(guild_id, new_end_time)

@@ -321,13 +321,6 @@ class DailyTaskCog(commands.Cog):
                 )
                 await self._retry_one_time_job(job)
 
-        try:
-            await asyncio.to_thread(manager.fetch_jobs)
-        except Exception:
-            logging.getLogger(__name__).exception(
-                "Failed to refresh scheduled jobs after runner pass"
-            )
-
     @staticmethod
     def _is_one_time_job(job: DailyJob) -> bool:
         schedule = job.schedule

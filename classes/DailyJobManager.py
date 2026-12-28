@@ -20,12 +20,23 @@ class DailyJobManager:
     def __init__(self):
         if self.__class__._initialized:
             return
-        self.fetch_jobs()
         self.__class__._initialized = True
 
     def fetch_jobs(self):
-        self.cron_jobs = DailyJob.fetch_cron_jobs()
-        self.one_time_jobs = DailyJob.fetch_one_time_jobs()
+        jobs = DailyJob.fetch_scheduled_jobs()
+        self.cron_jobs = []
+        self.one_time_jobs = []
+        for job in jobs:
+            schedule = job.schedule
+            mode = (
+                schedule.get("mode")
+                if isinstance(schedule, Mapping)
+                else getattr(schedule, "mode", None)
+            )
+            if mode == "cron":
+                self.cron_jobs.append(job)
+            elif mode == "one-time" and job.last_run is None:
+                self.one_time_jobs.append(job)
 
     def insert_job(
         self,
@@ -44,7 +55,6 @@ class DailyJobManager:
             schedule,
             account_id=account_id,
         )
-        self.fetch_jobs()
         return created_job
 
     @staticmethod
@@ -61,7 +71,6 @@ class DailyJobManager:
         guild_id: Optional[int] = None,
     ) -> Optional[DailyJob]:
         object_id = self._parse_job_id(job_id)
-        self.fetch_jobs()
         return DailyJob.fetch_by_id(
             object_id,
             channel_id=channel_id,
@@ -96,16 +105,11 @@ class DailyJobManager:
     ) -> bool:
         object_id = self._parse_job_id(job_id)
 
-        deleted = DailyJob.delete(
+        return DailyJob.delete(
             object_id,
             channel_id=channel_id,
             guild_id=guild_id,
         )
-
-        if deleted:
-            self.fetch_jobs()
-
-        return deleted
 
     def update_job(
         self,
@@ -115,10 +119,10 @@ class DailyJobManager:
         new_channel_id: Optional[int] = None,
         channel_id: Optional[int] = None,
         guild_id: Optional[int] = None,
-    ) -> bool:
+    ) -> Optional[DailyJob]:
         object_id = self._parse_job_id(job_id)
 
-        updated = DailyJob.update(
+        return DailyJob.update(
             object_id,
             data=data,
             schedule=schedule,
@@ -126,9 +130,6 @@ class DailyJobManager:
             channel_id=channel_id,
             guild_id=guild_id,
         )
-        if updated:
-            self.fetch_jobs()
-        return updated
 
     def get_due_jobs(self) -> List[DailyJob]:
         self.fetch_jobs()
@@ -151,8 +152,5 @@ class DailyJobManager:
 
         for job in due_jobs:
             runs.append((job, job.run()))
-
-        if due_jobs:
-            self.fetch_jobs()
 
         return runs
