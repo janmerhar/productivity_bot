@@ -42,6 +42,7 @@ from mcp_tools.reminders import (
     schedule_reminder,
     validate_reminder,
 )
+from mcp_tools.settings import saved_timezone
 from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
 from mcp_tools.todo_lists import (
     TodoList,
@@ -62,7 +63,9 @@ from schemas.todos import (
     TodoPage,
 )
 from services.todo_service import (
+    DueFilter,
     _unchanged_item,
+    due_window,
     create_in_list,
     default_personal_list,
     delete_personal,
@@ -199,8 +202,8 @@ TodoStatus = Annotated[
     Field(description="New status; todo or in_progress reopens a completed task."),
 ]
 TodoSort = Annotated[
-    Literal["ascending", "descending"],
-    Field(description="Sort by creation time, oldest first or newest first."),
+    Literal["ascending", "descending"] | None,
+    Field(description="Sort by deadline when filtering by due, otherwise by creation time."),
 ]
 SearchQuery = Annotated[
     str,
@@ -311,18 +314,25 @@ def register_todo_tools(
         offset: Offset = 0,
         list_id: OptionalListId = None,
         query: OptionalSearchQuery = None,
-        sort: TodoSort = "descending",
+        sort: TodoSort = None,
+        due: Annotated[DueFilter | None, Field(description="Today in the saved timezone, overdue before now, or both.")] = None,
     ) -> TodoPage:
         """List personal tasks, newest first by default. Open includes to-do and
         in-progress tasks. Filter by status, list_id, or text in title, description or
-        list name, and choose ascending or descending order by creation time. If
+        list name. Use due="today_or_overdue" for today's agenda including late tasks.
+        Due filters show earliest deadlines first and exclude undated tasks. If
         has_more is true, add the number returned to offset for the next page.
         """
         with account(for_list=list_id is not None) as (db, user_id, internal):
+            due_range = None
+            if due:
+                timezone = saved_timezone(db, user_id, internal) if due != "overdue" else None
+                due_range = due_window(due, timezone, _now())
             if user_id is None:
                 return TodoPage(items=[], has_more=False)
             filters = {
-                "sort": sort, "status": status, "query": query,
+                "sort": sort or ("ascending" if due else "descending"),
+                "status": status, "query": query, "due_range": due_range,
                 "limit": limit + 1, "offset": offset,
             }
             if list_id is None:

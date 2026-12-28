@@ -61,9 +61,8 @@ from schemas.reminders import (
     StandaloneReminderDocument,
     StandaloneReminderRequest,
 )
-from schemas.settings import Settings
+from mcp_tools.settings import saved_timezone
 from services.todo_service import _check_text
-from services.timezone_settings import normalize_timezone
 
 
 logger = logging.getLogger(__name__)
@@ -326,24 +325,6 @@ def deliver_standalone(
     return attempted
 
 
-def _saved_timezone(
-    settings_db: Database,
-    owner_key: int | ObjectId | None,
-    account: ObjectId | None,
-) -> str | None:
-    if owner_key is None:
-        return None
-    query = (
-        {"user_id": owner_key}
-        if isinstance(owner_key, int)
-        else {"account_id": account}
-    )
-    record = settings_db.user_settings.find_one(query, {"timezone": 1})
-    raw = record.get("timezone") if record else None
-    settings = Settings(timezone=raw if isinstance(raw, str) else None)
-    return normalize_timezone(settings.timezone) if settings.timezone else None
-
-
 def _merged_reminder_schedule(
     current: dict,
     remind_at: str | None,
@@ -478,7 +459,7 @@ def register_reminder_tools(
             _check_text(title, description)
             default_timezone = None
             if remind_at is None and cron is not None and timezone is None:
-                default_timezone = _saved_timezone(storage_db, owner_key, account_id)
+                default_timezone = saved_timezone(storage_db, owner_key, account_id)
             schedule = schedule_values(
                 remind_at,
                 cron,
@@ -622,7 +603,7 @@ def register_reminder_tools(
         )
         with account(write=True) as (storage_db, owner_key, account_id):
             default_timezone = (
-                _saved_timezone(storage_db, owner_key, account_id)
+                saved_timezone(storage_db, owner_key, account_id)
                 if schedule_input
                 else None
             )

@@ -39,6 +39,12 @@ def _public_settings(record: dict | None) -> Settings:
     return Settings(timezone=timezone)
 
 
+def saved_timezone(db: Database, owner: int | ObjectId | None, account: ObjectId | None) -> str | None:
+    if owner is None:
+        return None
+    return _public_settings(db.user_settings.find_one(_owner_query(owner, account), {"timezone": 1})).timezone
+
+
 def _save_timezone(
     settings_db: Database,
     owner_key: int | ObjectId,
@@ -83,10 +89,7 @@ def register_settings_tools(
     def get_settings() -> Settings:
         """Get your personal settings, including the saved IANA timezone."""
         with account() as (settings_db, owner_key, account_id):
-            if owner_key is None:
-                return Settings()
-            record = settings_db.user_settings.find_one(_owner_query(owner_key, account_id))
-            return _public_settings(record)
+            return Settings(timezone=saved_timezone(settings_db, owner_key, account_id))
 
     @mcp.tool(title="Set Timezone", annotations=UPDATE)
     def set_timezone(timezone: Timezone) -> Settings:
