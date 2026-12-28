@@ -137,9 +137,17 @@ class ReminderEditModal(discord.ui.Modal, title="Edit Reminder"):
         interaction: discord.Interaction,
         *,
         result_message: Optional[str] = None,
+        job: Optional[DailyJob] = None,
     ) -> bool:
         refresh_method = getattr(self._parent_view, "refresh_message", None)
         if callable(refresh_method):
+            if job is not None and isinstance(self._parent_view, ReminderOutputView):
+                return await refresh_method(
+                    interaction,
+                    source_message=self._source_message,
+                    result_message=result_message,
+                    job=job,
+                )
             return await refresh_method(
                 interaction,
                 source_message=self._source_message,
@@ -188,6 +196,7 @@ class ReminderEditModal(discord.ui.Modal, title="Edit Reminder"):
         refreshed_parent = await self._refresh_parent(
             interaction,
             result_message="Reminder updated.",
+            job=updated_job,
         )
         if not self._should_send_followup_result(refreshed_parent):
             return
@@ -632,9 +641,17 @@ class ReminderPingModal(discord.ui.Modal, title="Add Ping Users"):
         interaction: discord.Interaction,
         *,
         result_message: Optional[str] = None,
+        job: Optional[DailyJob] = None,
     ) -> bool:
         refresh_method = getattr(self._parent_view, "refresh_message", None)
         if callable(refresh_method):
+            if job is not None and isinstance(self._parent_view, ReminderOutputView):
+                return await refresh_method(
+                    interaction,
+                    source_message=self._source_message,
+                    result_message=result_message,
+                    job=job,
+                )
             return await refresh_method(
                 interaction,
                 source_message=self._source_message,
@@ -686,6 +703,7 @@ class ReminderPingModal(discord.ui.Modal, title="Add Ping Users"):
             refreshed_parent = await self._refresh_parent(
                 interaction,
                 result_message=result_message,
+                job=updated_job,
             )
             if not self._should_send_followup_result(refreshed_parent):
                 return

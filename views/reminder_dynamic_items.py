@@ -509,18 +509,20 @@ class ReminderToggleButton(
 
         try:
             if ReminderFunctions.is_paused(parent_view.job):
-                result = await asyncio.to_thread(
+                result, updated_job = await asyncio.to_thread(
                     ReminderFunctions.resume_reminder,
                     self.job_id,
                     parent_view.guild_id,
+                    job=parent_view.job,
                 )
                 desired_message = f"Resumed reminder `{self.job_id}`."
                 no_change_message = f"Reminder `{self.job_id}` is already active."
             else:
-                result = await asyncio.to_thread(
+                result, updated_job = await asyncio.to_thread(
                     ReminderFunctions.pause_reminder,
                     self.job_id,
                     parent_view.guild_id,
+                    job=parent_view.job,
                 )
                 desired_message = f"Paused reminder `{self.job_id}`."
                 no_change_message = f"Reminder `{self.job_id}` is already paused."
@@ -543,13 +545,14 @@ class ReminderToggleButton(
             )
             return
 
-        if result == "missing":
+        if result == "missing" or updated_job is None:
             parent_view.result_message = "This reminder is no longer available."
             parent_view.ok = False
             await parent_view.refresh_message(
                 interaction,
                 source_message=interaction.message,
                 result_message=parent_view.result_message,
+                job=None,
             )
             return
 
@@ -559,6 +562,7 @@ class ReminderToggleButton(
             interaction,
             source_message=interaction.message,
             result_message=result_message,
+            job=updated_job,
         )
 
 
