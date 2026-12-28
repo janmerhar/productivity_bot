@@ -21,7 +21,6 @@ from services.visibility import VISIBILITY_CHOICES, VISIBILITY_DESC
 from views.TodoListDirectoryView import TodoListDirectoryView
 from views.TodoListDescriptionView import TodoListConfirmModal, TodoListDescriptionView
 from views.todo.TodoCreateListForAddModal import TodoCreateListForAddModal
-from views.todo.TodoCaptureModal import TodoCaptureModal
 
 
 _SORT_CHOICES = [
@@ -1143,24 +1142,6 @@ class TodoCog(commands.Cog):
             current,
             custom_only=True,
         )
-
-    @todo_group.command(name="add-many", description="Paste up to 20 task titles into a list")
-    @app_commands.rename(list_target="list")
-    @app_commands.describe(list_target="Destination list", visibility=VISIBILITY_DESC)
-    @app_commands.choices(visibility=VISIBILITY_CHOICES)
-    async def add_many(
-        self,
-        interaction: discord.Interaction,
-        list_target: Optional[str] = None,
-        visibility: Optional[app_commands.Choice[str]] = None,
-    ) -> None:
-        todo_list, scope = await self._resolve_list_target(interaction, list_target)
-        ephemeral = resolve_todo_ephemeral(interaction.guild_id, scope, visibility)
-        await interaction.response.send_modal(TodoCaptureModal(todo_list, interaction.user.id, ephemeral))
-
-    @add_many.autocomplete("list_target")
-    async def add_many_target(self, interaction: discord.Interaction, current: str):
-        return await self._build_list_target_autocomplete_options(interaction, current)
 
     @todo_group.command(name="add", description="Add an item to a list")
     @app_commands.describe(
