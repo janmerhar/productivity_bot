@@ -401,22 +401,18 @@ class TodoCog(commands.Cog):
     ) -> tuple[Dict[str, Any], Dict[str, Any], str]:
         scope_value = "channel" if interaction.guild_id is not None else "personal"
         try:
-            item = await asyncio.to_thread(
+            resolved = await asyncio.to_thread(
                 TodoFunctions.fetch_todo_for_scope,
                 todo_token,
                 interaction.guild_id,
                 interaction.user.id,
             )
-            if item is None:
+            if resolved is None:
                 raise ValidationError(
                     "Please select a valid todo from autocomplete.",
                     ephemeral=True,
                 )
-
-            todo_list = await asyncio.to_thread(
-                TodoFunctions.fetch_todo_list_by_id,
-                item.get("list_id"),
-            )
+            item, todo_list = resolved
             if todo_list is None:
                 raise ValidationError(
                     "That todo's list is no longer available.",
@@ -651,6 +647,7 @@ class TodoCog(commands.Cog):
                     TodoFunctions.list_items_on_list,
                     todo_list["_id"],
                     sort_value,
+                    todo_list=todo_list,
                 )
         except Exception as exc:
             raise UserVisibleError(
@@ -1310,13 +1307,6 @@ class TodoCog(commands.Cog):
                 )
 
         try:
-            current_list = await asyncio.to_thread(
-                TodoFunctions.fetch_todo_list_by_id,
-                todo_list.get("_id"),
-            )
-            if current_list is None:
-                raise ValueError("That list no longer exists.")
-            todo_list = current_list
             item, due_dt = await asyncio.to_thread(
                 TodoFunctions.add_item_to_list,
                 todo_list,
@@ -1346,6 +1336,7 @@ class TodoCog(commands.Cog):
                     due_dt,
                     reminder_delivery,
                     interaction.channel_id,
+                    todo_list=todo_list,
                 )
             except Exception:
                 reminder_failed = True
@@ -1472,6 +1463,7 @@ class TodoCog(commands.Cog):
                 TodoFunctions.list_items_on_list,
                 todo_list["_id"],
                 "ascending",
+                todo_list=todo_list,
             )
         except Exception as exc:
             raise UserVisibleError(
@@ -1578,6 +1570,8 @@ class TodoCog(commands.Cog):
                 TodoFunctions.set_item_status,
                 item["_id"],
                 status.value,
+                item=item,
+                todo_list=todo_list,
             )
         except Exception as exc:
             raise UserVisibleError(
@@ -1620,7 +1614,12 @@ class TodoCog(commands.Cog):
         await interaction.response.defer(ephemeral=ephemeral)
 
         try:
-            deleted = await asyncio.to_thread(TodoFunctions.delete_item, item["_id"])
+            deleted = await asyncio.to_thread(
+                TodoFunctions.delete_item,
+                item["_id"],
+                item=item,
+                todo_list=todo_list,
+            )
         except Exception as exc:
             raise UserVisibleError(
                 "Something went wrong while deleting that item.",
@@ -1678,6 +1677,8 @@ class TodoCog(commands.Cog):
                 TodoFunctions.set_item_assignee,
                 item["_id"],
                 assignee_id,
+                item=item,
+                todo_list=todo_list,
             )
         except Exception as exc:
             raise UserVisibleError(
@@ -1823,6 +1824,8 @@ class TodoCog(commands.Cog):
                 TodoFunctions.set_item_status,
                 item["_id"],
                 "done",
+                item=item,
+                todo_list=todo_list,
             )
         except Exception as exc:
             raise UserVisibleError(

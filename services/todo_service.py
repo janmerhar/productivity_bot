@@ -430,39 +430,75 @@ def delete_personal(db: Database, user_id: ObjectId, todo_id: str, revision: int
 
 
 @contextmanager
-def guarded_lists(db: Database, *list_ids):
+def guarded_lists(db: Database, *list_ids, known_lists=None):
     held = []
+    parents = {}
     token = uuid4().hex
+    known = {
+        doc["_id"]: doc
+        for doc in (known_lists or ())
+        if isinstance(doc, dict) and isinstance(doc.get("_id"), ObjectId)
+    }
     try:
         for list_id in sorted({value for value in list_ids if isinstance(value, ObjectId)}):
-            parent = db.todo_lists.find_one({"_id": list_id})
+            known_parent = known.get(list_id)
+            parent = (
+                known_parent
+                if known_parent and known_parent.get("scope") == "personal"
+                else None
+            )
+            if parent is None:
+                parent = db.todo_lists.find_one({"_id": list_id})
             if parent is None:
                 raise TodoValidationError("List no longer exists.")
-            if parent.get("scope") != "personal":
-                continue
-            locked = db.todo_lists.update_one({"_id": list_id, "mcp_write_token": None},
-                                             {"$set": {"mcp_write_token": token}})
-            if not locked.matched_count:
-                if db.todo_lists.find_one({"_id": list_id}, {"_id": 1}) is None:
-                    raise TodoValidationError("List no longer exists.")
-                raise TodoValidationError("List is busy. Refresh and retry.")
-            held.append(list_id)
-        yield
+            if parent.get("scope") == "personal":
+                locked = db.todo_lists.find_one_and_update(
+                    {"_id": list_id, "mcp_write_token": None},
+                    {"$set": {"mcp_write_token": token}},
+                    return_document=ReturnDocument.AFTER,
+                )
+                if locked is None:
+                    if db.todo_lists.find_one({"_id": list_id}, {"_id": 1}) is None:
+                        raise TodoValidationError("List no longer exists.")
+                    raise TodoValidationError("List is busy. Refresh and retry.")
+                held.append(list_id)
+                parent = locked
+            parents[list_id] = parent
+        yield parents
     finally:
         for list_id in held:
             db.todo_lists.update_one({"_id": list_id, "mcp_write_token": token}, {"$unset": {"mcp_write_token": ""}})
 
 
-def guarded_item_update(db: Database, query: dict, update: dict, *, bot_write=False, **kwargs):
-    item = db.todos.find_one(query)
+def guarded_item_update(
+    db: Database,
+    query: dict,
+    update: dict,
+    *,
+    bot_write=False,
+    item=None,
+    parent=None,
+    **kwargs,
+):
+    if item is None:
+        item = db.todos.find_one(query)
     if item is None:
         return None
+    if isinstance(item.get("_id"), ObjectId):
+        query = {**query, "_id": item["_id"]}
     changes = dict(update.get("$set", {}))
-    with guarded_lists(db, item.get("list_id"), changes.get("list_id")):
-        parent = db.todo_lists.find_one({"_id": item.get("list_id")})
-        target = db.todo_lists.find_one({"_id": changes["list_id"]}) if "list_id" in changes else parent
-        if parent and parent.get("scope") == "personal" and target and (
-            target.get("scope") != "personal" or target.get("user_id") != parent.get("user_id")
+    with guarded_lists(
+        db,
+        item.get("list_id"),
+        changes.get("list_id"),
+        known_lists=[parent] if parent is not None else None,
+    ) as parents:
+        parent_id = item.get("list_id")
+        target_id = changes.get("list_id", parent_id)
+        parent_doc = parents.get(parent_id) if isinstance(parent_id, ObjectId) else None
+        target = parents.get(target_id) if isinstance(target_id, ObjectId) else None
+        if parent_doc and parent_doc.get("scope") == "personal" and target and (
+            target.get("scope") != "personal" or target.get("user_id") != parent_doc.get("user_id")
         ):
             raise TodoValidationError("Destination must belong to the same personal owner.")
         if "title" in changes:
@@ -478,9 +514,16 @@ def guarded_item_update(db: Database, query: dict, update: dict, *, bot_write=Fa
         )
 
 
-def guarded_item_delete(db: Database, query: dict):
-    item = db.todos.find_one(query)
-    with guarded_lists(db, item.get("list_id") if item else None):
+def guarded_item_delete(db: Database, query: dict, *, item=None, parent=None):
+    if item is None:
+        item = db.todos.find_one(query)
+    if isinstance(item, dict) and isinstance(item.get("_id"), ObjectId):
+        query = {**query, "_id": item["_id"]}
+    with guarded_lists(
+        db,
+        item.get("list_id") if item else None,
+        known_lists=[parent] if parent is not None else None,
+    ):
         return db.todos.delete_one({**query, **({"list_id": item.get("list_id"), "revision": item.get("revision")} if item else {})})
 
 
@@ -488,10 +531,11 @@ def guarded_insert(db: Database, parent: dict, document: dict):
     account_id = parent.get("account_id") or owner_account_id(db, parent.get("user_id"))
     if account_id is not None:
         document["account_id"] = account_id
-    with guarded_lists(db, parent["_id"]):
-        current = db.todo_lists.find_one({"_id": parent["_id"]})
+    with guarded_lists(db, parent["_id"], known_lists=[parent]) as parents:
+        parent_id = parent.get("_id")
+        current = parents.get(parent_id) if isinstance(parent_id, ObjectId) else None
         if current is None or current.get("user_id") != parent.get("user_id"):
             raise TodoValidationError("List changed. Refresh and retry.")
         result = db.todos.insert_one(document)
-        db.todo_lists.update_one({"_id": parent["_id"]}, {"$inc": {"task_generation": 1}})
+        db.todo_lists.update_one({"_id": parent_id}, {"$inc": {"task_generation": 1}})
         return result
