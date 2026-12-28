@@ -1,13 +1,16 @@
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal
 
 from bson import ObjectId
 from cryptography.fernet import InvalidToken
 from fastmcp import FastMCP
+from fastmcp.apps import AppConfig, UI_MIME_TYPE
 from fastmcp.exceptions import ToolError
+from fastmcp.tools import ToolResult
 from pydantic import Field
 from pymongo import ReturnDocument
 from pymongo.database import Database
@@ -307,7 +310,17 @@ def register_todo_tools(
             _delete_discord_dm_jobs(db, linked_ids)
         return DeletedTodoList(deleted_id=list_id, removed_count=count)
 
-    @mcp.tool(title="List Todos", annotations=READ)
+    list_uri = "ui://productivity/tasks-v1.html"
+
+    @mcp.resource(list_uri, mime_type=UI_MIME_TYPE, app=AppConfig(prefers_border=True))
+    def task_list_card() -> str:
+        """Interactive personal task list with completion and pagination."""
+        return Path(__file__).with_name("task_list.html").read_text(encoding="utf-8")
+
+    @mcp.tool(
+        title="List Todos", annotations=READ, app=AppConfig(resource_uri=list_uri),
+        output_schema=TodoPage.model_json_schema(),
+    )
     def list_todos(
         status: TodoStatusFilter = "open",
         limit: Limit = 50,
@@ -316,7 +329,7 @@ def register_todo_tools(
         query: OptionalSearchQuery = None,
         sort: TodoSort = None,
         due: Annotated[DueFilter | None, Field(description="Today in the saved timezone, overdue before now, or both.")] = None,
-    ) -> TodoPage:
+    ) -> ToolResult:
         """List personal tasks, newest first by default. Open includes to-do and
         in-progress tasks. Filter by status, list_id, or text in title, description or
         list name. Use due="today_or_overdue" for today's agenda including late tasks.
@@ -328,22 +341,29 @@ def register_todo_tools(
             if due:
                 timezone = saved_timezone(db, user_id, internal) if due != "overdue" else None
                 due_range = due_window(due, timezone, _now())
-            if user_id is None:
-                return TodoPage(items=[], has_more=False)
             filters = {
                 "sort": sort or ("ascending" if due else "descending"),
                 "status": status, "query": query, "due_range": due_range,
                 "limit": limit + 1, "offset": offset,
             }
-            if list_id is None:
+            if user_id is None:
+                rows = []
+            elif list_id is None:
                 rows = list_personal(db, user_id, **filters)
             else:
                 parent = owned_list(db, user_id, list_id)
                 rows = list_items(db, {parent["_id"]: parent}, **filters)
-        return TodoPage(
+        page = TodoPage(
             items=[_todo(item, parent) for item, parent in rows[:limit]],
             has_more=len(rows) > limit,
         )
+        return ToolResult(structured_content=page.model_dump(), meta={
+            "canWrite": current_identity().can_write,
+            "filters": {
+                "status": status, "limit": limit, "offset": offset, "list_id": list_id,
+                "query": query, "sort": sort, "due": due,
+            },
+        })
 
     @mcp.tool(title="Get Todo", annotations=READ)
     def get_todo(todo_id: TodoId) -> Todo:

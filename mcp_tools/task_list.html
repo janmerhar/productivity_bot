@@ -1,0 +1,140 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Personal tasks</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.45 system-ui,sans-serif; --line: #8884; }
+  [hidden] { display: none; }
+  body { margin: 16px; }
+  h2 { font-size: 1.1rem; margin: 0 0 10px; }
+  label,footer { display: flex; gap: 12px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
+  input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: #16846d; }
+  span { overflow-wrap: anywhere; }
+  small { display: block; opacity: .76; }
+  input:checked + span { text-decoration: line-through; opacity: .65; }
+  strong { margin-left: auto; font-size: .79rem; color: light-dark(#ae3821,#ffad97); }
+  button { font: inherit; background: transparent; color: inherit; padding: 5px 12px; border: 1px solid var(--line); border-radius: 9px; }
+  button:enabled,input:enabled { cursor: pointer; }
+  button:disabled { opacity: .5; }
+  #refresh { margin-right: auto; }
+  #note { font-size: .9rem; }
+</style>
+<h2>Personal tasks</h2>
+<main></main>
+<footer>
+  <button id="refresh">Refresh</button>
+  <button id="prev">Previous</button>
+  <button id="next">Next</button>
+</footer>
+<div id="note" role="status">Loading tasks…</div>
+<script>
+  const select = selector => document.querySelector(selector);
+  const note = select("#note");
+  const pending = new Map();
+  let sequence = 0, filters, busy = false;
+
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject();
+      }, 30000);
+      pending.set(id, response => {
+        clearTimeout(timer);
+        if (response.error || response.result?.isError) reject();
+        else resolve(response.result);
+      });
+      parent.postMessage({jsonrpc: "2.0", id, method, params}, "*");
+    });
+  }
+
+  window.addEventListener("message", event => {
+    const msg = event.data;
+    if (event.source !== parent || msg?.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/notifications/tool-result" && !busy) render(msg.params);
+    else if (!msg.method && pending.has(msg.id)) {
+      pending.get(msg.id)(msg);
+      pending.delete(msg.id);
+    }
+  });
+
+  function render(result) {
+    const page = result?.structuredContent;
+    if (!Array.isArray(page?.items)) {
+      note.textContent = "Could not load tasks. Ask to list them again.";
+      return;
+    }
+    filters = result._meta?.filters;
+    const writable = filters && result._meta.canWrite === true;
+    const headings = {today: "Due today", overdue: "Overdue", today_or_overdue: "Today and overdue"};
+    select("h2").textContent = headings[filters?.due] || "Personal tasks";
+    const list = select("main");
+    list.textContent = page.items.length ? "" : "No matching tasks.";
+    for (const task of page.items) {
+      const row = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = task.status === "done";
+      box.disabled = box.checked || !writable;
+      box.onchange = () => update(filters.offset, task.id, box);
+      const title = document.createElement("span");
+      title.textContent = task.title;
+      const detail = document.createElement("small");
+      const details = [task.list_name];
+      if (task.due_at) details.push(new Date(task.due_at).toLocaleString());
+      if (task.remind_at && !box.checked) details.push("Reminder " + new Date(task.remind_at).toLocaleString());
+      detail.textContent = details.join(" · ");
+      title.append(detail);
+      row.append(box, title);
+      if (!box.checked && Date.parse(task.due_at) < Date.now()) {
+        const late = document.createElement("strong");
+        late.textContent = "Overdue";
+        row.append(late);
+      }
+      list.append(row);
+    }
+    select("footer").hidden = !filters;
+    select("#prev").hidden = !filters?.offset;
+    select("#next").hidden = !page.has_more;
+    note.textContent = writable ? "" : "Read-only";
+  }
+
+  async function update(offset, id, box) {
+    if (busy || !filters) return;
+    busy = true;
+    let completed = false;
+    const controls = document.querySelectorAll("button:enabled,input:enabled");
+    controls.forEach(control => control.disabled = true);
+    note.textContent = "Updating…";
+    try {
+      if (id) {
+        const saved = await request("tools/call", {name: "complete_todo", arguments: {todo_id: id}});
+        if (saved?.structuredContent?.status !== "done") throw Error();
+        completed = true;
+      }
+      const load = offset => request("tools/call", {name: "list_todos", arguments: {...filters, offset}});
+      let result = await load(offset);
+      if (offset && !result.structuredContent.items.length) result = await load(Math.max(0, offset - filters.limit));
+      render(result);
+    } catch {
+      if (box && !completed) box.checked = false;
+      note.textContent = completed ? "Task completed. Refresh to reload the list." : "Update not confirmed. Refresh to check.";
+    } finally {
+      controls.forEach(control => control.disabled = completed && control === box);
+      busy = false;
+    }
+  }
+
+  select("footer").hidden = true;
+  select("#refresh").onclick = () => update(filters.offset);
+  select("#prev").onclick = () => update(Math.max(0, filters.offset - filters.limit));
+  select("#next").onclick = () => update(filters.offset + filters.limit);
+  request("ui/initialize", {
+    appInfo: {name: "productivity-tasks", version: "1.0.0"},
+    appCapabilities: {}, protocolVersion: "2026-01-26"
+  }).then(() => parent.postMessage({jsonrpc: "2.0", method: "ui/notifications/initialized", params: {}}, "*"))
+    .catch(() => note.textContent = "Could not connect to the task list.");
+</script>
+</html>
