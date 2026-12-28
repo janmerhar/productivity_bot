@@ -1190,7 +1190,6 @@ class TodoFunctions:
             {
                 "$set": {
                     "status": "done",
-                    "completed_at": now_dt,
                     "updated_at": now_dt,
                 }
             },
@@ -1932,7 +1931,6 @@ class TodoFunctions:
                     "body": cleaned_description,
                     "status": normalized_status,
                     "due_at": TodoFunctions._storage_datetime(due_value),
-                    "completed_at": now_dt if normalized_status == "done" else None,
                     "updated_at": now_dt,
                 }
             },
@@ -1965,7 +1963,6 @@ class TodoFunctions:
             {
                 "$set": {
                     "status": normalized,
-                    "completed_at": now_dt if normalized == "done" else None,
                     "updated_at": now_dt,
                 }
             },
