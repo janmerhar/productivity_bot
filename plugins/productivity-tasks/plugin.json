@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "productivity-tasks",
   "version": "0.1.0",
-  "description": "Manage private tasks and lists, schedule reminders, track habits, and run Pomodoro focus timers across conversations.",
+  "description": "Create and manage private tasks (todos) and lists, schedule reminders, track habits, and run Pomodoro focus timers across conversations.",
   "extensions": {
     "com.openai": {
       "interface": {
