@@ -8,7 +8,7 @@ import discord
 from classes.TodoFunctions import TodoFunctions
 from classes.UserSettingsFunctions import UserSettingsFunctions
 from services.due_datetime import DueDateService
-from services.todo_service import DueFilter, due_window
+from services.todo_service import CompletionFilter, DueFilter, completion_window, due_window
 from services import todo_list_item_sessions
 from services.error_reporting import (
     UserVisibleError,
@@ -1141,6 +1141,8 @@ class TodoListOptionsModal(discord.ui.Modal):
 
         self.parent_view.sort = sort_value
         self.parent_view.status_filter = status_value
+        if status_value != "done":
+            self.parent_view.completed_filter = None
         self.parent_view.search_query = search_query
         self.parent_view.assignee_filter_unassigned = assignee_filter_unassigned
         self.parent_view.assignee_filter_ids = assignee_filter_ids
@@ -1270,10 +1272,12 @@ class TodoListItemsView(discord.ui.View):
         timeout: float | None = None,
         due_filter: DueFilter | None = None,
         due_timezone: str | None = None,
+        completed_filter: CompletionFilter | None = None,
     ) -> None:
         super().__init__(timeout=timeout)
         self.due_filter = due_filter
         self.due_timezone = due_timezone
+        self.completed_filter = completed_filter
         self.todo_list = todo_list
         self._all_items = items
         self.items: List[Dict[str, Any]] = []
@@ -1350,6 +1354,7 @@ class TodoListItemsView(discord.ui.View):
             sort=str(session.get("sort") or "ascending").strip(),
             status_filter=str(session.get("status_filter") or "active").strip(),
             due_filter=session.get("due_filter"),
+            completed_filter=session.get("completed_filter"),
             due_timezone=session.get("due_timezone"),
             assignee_filter_ids=list(session.get("assignee_filter_ids") or []),
             assignee_filter_unassigned=bool(
@@ -1379,6 +1384,7 @@ class TodoListItemsView(discord.ui.View):
             "sort": self.sort,
             "status_filter": self.status_filter,
             "due_filter": self.due_filter,
+            "completed_filter": self.completed_filter,
             "due_timezone": self.due_timezone,
             "assignee_filter_ids": self.assignee_filter_ids,
             "assignee_filter_unassigned": self.assignee_filter_unassigned,
@@ -1426,6 +1432,7 @@ class TodoListItemsView(discord.ui.View):
             status_counts=TodoEmbeds._status_counts(self.items),
             status_filter=self.status_filter,
             due_filter=self.due_filter,
+            completed_filter=self.completed_filter,
             assignee_filter_label=self.assignee_filter_label,
             search_filter_label=self.search_filter_label(),
         )
@@ -1729,13 +1736,19 @@ class TodoListItemsView(discord.ui.View):
                 for item in filtered_items
                 if TodoFunctions.item_status(item) == self.status_filter
             ]
-        if self.due_filter:
-            start, end = due_window(self.due_filter, self.due_timezone, datetime.datetime.now(datetime.UTC))
+        if self.due_filter or self.completed_filter:
+            now = datetime.datetime.now(datetime.UTC)
+            if self.completed_filter:
+                start, end = completion_window(self.completed_filter, self.due_timezone, now)
+                field = "completed_at"
+            else:
+                start, end = due_window(self.due_filter, self.due_timezone, now)
+                field = "due_at"
             dated = [
-                (due, str(item.get("_id")), item)
+                (date, str(item.get("_id")), item)
                 for item in filtered_items
-                if isinstance(due := TodoFunctions.item_due(item), datetime.datetime)
-                and (start is None or due >= start) and due < end
+                if isinstance(date := TodoFunctions._coerce_utc_datetime(item.get(field)), datetime.datetime)
+                and (start is None or date >= start) and date < end
             ]
             dated.sort(key=lambda row: row[:2], reverse=self.sort == "descending")
             filtered_items = [item for _, _, item in dated]
@@ -3664,6 +3677,7 @@ class TodoEmbeds:
         assignee_filter_label: str = "All",
         search_filter_label: str = "All",
         due_filter: DueFilter | None = None,
+        completed_filter: CompletionFilter | None = None,
     ) -> dict:
         embed = discord.Embed(
             title=TodoEmbeds._list_title(todo_list),
@@ -3675,6 +3689,8 @@ class TodoEmbeds:
         )
         if due_filter:
             filters_text += f"  ·  Due: {due_filter.replace('_', ' ')}"
+        if completed_filter:
+            filters_text += f"  ·  Completed: {completed_filter.replace('_', ' ')}"
         footer_text = f"Page {page} of {total_pages}  ·  {total_items} items  ·  {filters_text}"
 
         if not items:
@@ -3706,6 +3722,10 @@ class TodoEmbeds:
             description_line = TodoFunctions.truncate_multiline(text)
             if description_line and description_line.lower() != item_name.lower():
                 value_lines.append(description_line)
+            if raw_status == "done":
+                completed = TodoFunctions._coerce_utc_datetime(item.get("completed_at"))
+                if isinstance(completed, datetime.datetime):
+                    value_lines.append(f"Completed <t:{int(completed.timestamp())}:f>")
             if due_line:
                 value_lines.append(due_line)
             if assignee_id is not None:

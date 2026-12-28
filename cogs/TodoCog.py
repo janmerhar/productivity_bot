@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, get_args
 
 import discord
 from discord import app_commands
@@ -17,6 +17,7 @@ from services.error_reporting import (
     handle_interaction_error,
 )
 from services.timezone_gate import ensure_user_timezone
+from services.todo_service import CompletionFilter
 from services.visibility import VISIBILITY_CHOICES, VISIBILITY_DESC
 from views.TodoListDirectoryView import TodoListDirectoryView
 from views.TodoListDescriptionView import TodoListConfirmModal, TodoListDescriptionView
@@ -570,6 +571,7 @@ class TodoCog(commands.Cog):
         sort="Sort order for items",
         status="Filter by item status",
         due="Filter by deadline and sort by due time",
+        completed="Show tasks finished in a local calendar period, newest first. Weeks start Monday.",
         list_target="Which list to show",
         assignee="Filter by assignee (None = unassigned, Me = yourself)",
         visibility=VISIBILITY_DESC,
@@ -577,6 +579,10 @@ class TodoCog(commands.Cog):
     @app_commands.choices(
         sort=_SORT_CHOICES,
         status=_LIST_STATUS_FILTER_CHOICES,
+        completed=[
+            app_commands.Choice(name=value.replace("_", " ").capitalize(), value=value)
+            for value in get_args(CompletionFilter)
+        ],
         due=[
             app_commands.Choice(name="Today", value="today"),
             app_commands.Choice(name="Overdue", value="overdue"),
@@ -593,19 +599,23 @@ class TodoCog(commands.Cog):
         assignee: Optional[str] = None,
         visibility: Optional[app_commands.Choice[str]] = None,
         due: Optional[app_commands.Choice[str]] = None,
+        completed: Optional[app_commands.Choice[str]] = None,
     ) -> None:
         due_value = due.value if due else None
+        period = completed.value if completed else None
+        if period and (due or (status and status.value not in ("done", "all"))):
+            raise ValidationError("Use completed without a due filter or an active task status.", ephemeral=True)
         timezone = None
-        if due_value in ("today", "today_or_overdue"):
+        if period or due_value in ("today", "today_or_overdue"):
             async def resume(submission: discord.Interaction, zone: str) -> None:
-                await self._show_list(submission, sort, status, list_target, assignee, visibility, due_value, zone)
+                await self._show_list(submission, sort, status, list_target, assignee, visibility, due_value, zone, period)
 
             timezone = await ensure_user_timezone(interaction, resume)
             if timezone is None:
                 return
-        await self._show_list(interaction, sort, status, list_target, assignee, visibility, due_value, timezone)
+        await self._show_list(interaction, sort, status, list_target, assignee, visibility, due_value, timezone, period)
 
-    async def _show_list(self, interaction, sort, status, list_target, assignee, visibility, due, timezone):
+    async def _show_list(self, interaction, sort, status, list_target, assignee, visibility, due, timezone, period):
         list_target_value = (list_target or "").strip()
         is_server_inbox_view = list_target_value == "__server_inbox__"
         if is_server_inbox_view:
@@ -631,8 +641,8 @@ class TodoCog(commands.Cog):
             scope_value,
             visibility,
         )
-        sort_value = sort.value if sort else "ascending"
-        status_value = status.value if status else "active"
+        sort_value = sort.value if sort else ("descending" if period else "ascending")
+        status_value = "done" if period else (status.value if status else "active")
         assignee_filter_user_id: Optional[int] = None
         assignee_filter_unassigned = False
         assignee_value = (assignee or "").strip()
@@ -682,6 +692,7 @@ class TodoCog(commands.Cog):
             sort=sort_value,
             status_filter=status_value,
             due_filter=due,
+            completed_filter=period,
             due_timezone=timezone,
             assignee_filter_id=assignee_filter_user_id,
             assignee_filter_unassigned=assignee_filter_unassigned,
