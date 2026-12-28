@@ -1,6 +1,8 @@
 import re
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Literal
+from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from bson import ObjectId
@@ -111,6 +113,19 @@ def resolve_todo_account(db: Database, identity, discord_db: Database | None, *,
     yield db, owner, owner
 
 
+DueFilter = Literal["today", "overdue", "today_or_overdue"]
+
+
+def due_window(due: DueFilter, timezone: str | None, now: datetime) -> tuple[datetime | None, datetime]:
+    if due == "overdue":
+        return None, now
+    if not timezone:
+        raise TodoValidationError("Ask for the user's timezone and save it with set_timezone first.")
+    midnight = now.astimezone(ZoneInfo(timezone)).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    tomorrow = (midnight + timedelta(days=1)).astimezone(UTC)
+    return (midnight.astimezone(UTC) if due == "today" else None), tomorrow
+
+
 def list_personal(
     db: Database,
     user_id: int | ObjectId,
@@ -118,6 +133,7 @@ def list_personal(
     sort: str = "ascending",
     status: str = "all",
     query: str | None = None,
+    due_range: tuple[datetime | None, datetime] | None = None,
     limit: int | None = None,
     offset: int = 0,
 ) -> list[tuple[dict, dict]]:
@@ -127,7 +143,7 @@ def list_personal(
     )
     parents = {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
     return list_items(
-        db, parents, sort=sort, status=status, query=query, limit=limit, offset=offset,
+        db, parents, sort=sort, status=status, query=query, due_range=due_range, limit=limit, offset=offset,
     )
 
 
@@ -138,6 +154,7 @@ def list_items(
     sort: str,
     status: str,
     query: str | None = None,
+    due_range: tuple[datetime | None, datetime] | None = None,
     limit: int | None,
     offset: int,
 ) -> list[tuple[dict, dict]]:
@@ -162,6 +179,13 @@ def list_items(
     elif status != "all":
         raise ValueError("Invalid Todo status filter.")
 
+    if due_range:
+        start, end = due_range
+        bounds = {"$lt": end, "$not": {"$type": "array"}}
+        if start is not None:
+            bounds["$gte"] = start
+        filters.append({"due_at": bounds})
+
     search_text = (query or "").strip()
     if search_text:
         pattern = {"$regex": re.escape(search_text), "$options": "i"}
@@ -176,8 +200,8 @@ def list_items(
 
     item_query = filters[0] if len(filters) == 1 else {"$and": filters}
     direction = 1 if sort == "ascending" else -1
-    ordering = [("created_at", direction)]
-    if limit is not None:
+    ordering = [("due_at" if due_range else "created_at", direction)]
+    if limit is not None or due_range:
         ordering.append(("_id", direction))  # Break ties between pages.
     cursor = db.todos.find(item_query).sort(ordering)
     if offset:
