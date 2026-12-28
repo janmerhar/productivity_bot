@@ -6,6 +6,7 @@ from embeds.CryptoEmbeds import CryptoEmbeds
 from embeds.StocksEmbeds import StocksEmbeds
 
 from croniter import CroniterBadCronError, croniter
+from pymongo import ReturnDocument
 from pydantic import BaseModel
 
 from config.db import mongo_db
@@ -14,6 +15,19 @@ from services.schedule_time import cron_match_datetime, runtime_to_utc_naive, sc
 
 
 class DailyJob:
+    @staticmethod
+    def _from_document(doc: Dict[str, Any]) -> "DailyJob":
+        return DailyJob(
+            id=doc["_id"],
+            guild_id=doc.get("guild_id"),
+            channel_id=doc.get("channel_id"),
+            type=doc.get("type"),
+            data=dict(doc.get("data") or {}),
+            schedule=doc.get("schedule"),
+            last_run=doc.get("last_run"),
+            account_id=doc.get("account_id"),
+        )
+
     @staticmethod
     def _runtime_naive_datetime(value: datetime.datetime) -> datetime.datetime:
         if value.tzinfo is None or value.utcoffset() is None:
@@ -133,16 +147,7 @@ class DailyJob:
         if not doc:
             return None
 
-        return DailyJob(
-            id=doc["_id"],
-            guild_id=doc.get("guild_id"),
-            channel_id=doc["channel_id"],
-            type=doc["type"],
-            data=doc["data"],
-            schedule=doc["schedule"],
-            last_run=doc["last_run"],
-            account_id=doc.get("account_id"),
-        )
+        return DailyJob._from_document(doc)
 
     @staticmethod
     def delete(
@@ -167,7 +172,7 @@ class DailyJob:
         new_channel_id: Optional[int] = None,
         channel_id: Optional[int] = None,
         guild_id: Optional[int] = None,
-    ) -> bool:
+    ) -> Optional["DailyJob"]:
         filter_query: Dict[str, Any] = {"_id": job_id}
         if channel_id is not None:
             filter_query["channel_id"] = channel_id
@@ -188,13 +193,16 @@ class DailyJob:
             set_fields["channel_id"] = new_channel_id
 
         if not set_fields:
-            return False
+            return None
 
-        result = mongo_db["tasks"].update_one(
+        updated = mongo_db["tasks"].find_one_and_update(
             filter_query,
             {"$set": set_fields, "$inc": {"revision": 1}},
+            return_document=ReturnDocument.AFTER,
         )
-        return result.matched_count > 0
+        if updated is None:
+            return None
+        return DailyJob._from_document(updated)
 
     def is_due(self, check_datetime: datetime.datetime) -> bool:
         check_minute = check_datetime.replace(second=0, microsecond=0)
@@ -342,46 +350,19 @@ class DailyJob:
         return False
 
     @staticmethod
-    def fetch_cron_jobs() -> List["DailyJob"]:
+    def fetch_scheduled_jobs() -> List["DailyJob"]:
         collection = mongo_db["tasks"]
-        cursor = collection.find({"schedule.mode": "cron"})
+        cursor = collection.find(
+            {
+                "$or": [
+                    {"schedule.mode": "cron"},
+                    {"schedule.mode": "one-time", "last_run": None},
+                ]
+            }
+        )
         jobs: List[DailyJob] = []
 
         for doc in cursor:
-            jobs.append(
-                DailyJob(
-                    id=doc["_id"],
-                    guild_id=doc.get("guild_id"),
-                    channel_id=doc["channel_id"],
-                    type=doc["type"],
-                    data=doc["data"],
-                    schedule=doc["schedule"],
-                    last_run=doc["last_run"],
-                    account_id=doc.get("account_id"),
-                )
-            )
-
-        return jobs
-
-    @staticmethod
-    def fetch_one_time_jobs() -> List["DailyJob"]:
-        collection = mongo_db["tasks"]
-        cursor = collection.find({"schedule.mode": "one-time", "last_run": None})
-
-        jobs: List[DailyJob] = []
-
-        for doc in cursor:
-            jobs.append(
-                DailyJob(
-                    id=doc["_id"],
-                    guild_id=doc.get("guild_id"),
-                    channel_id=doc["channel_id"],
-                    type=doc["type"],
-                    data=doc["data"],
-                    schedule=doc["schedule"],
-                    last_run=doc["last_run"],
-                    account_id=doc.get("account_id"),
-                )
-            )
+            jobs.append(DailyJob._from_document(doc))
 
         return jobs

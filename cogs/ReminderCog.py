@@ -217,9 +217,8 @@ class ReminderCog(commands.Cog):
         interaction: discord.Interaction,
         *,
         paused: bool,
-        action_fn: Callable[..., str],
+        bulk_action_fn: Callable[..., int],
         action_kwargs: Optional[Dict[str, Any]] = None,
-        success_result: str,
         empty_message: str,
         success_message: str,
         ephemeral: bool,
@@ -235,16 +234,12 @@ class ReminderCog(commands.Cog):
                 ephemeral=ephemeral,
             )
 
-        changed_count = 0
-        for job in reminders:
-            result = await asyncio.to_thread(
-                action_fn,
-                str(job.id),
-                interaction.guild_id,
-                **(action_kwargs or {}),
-            )
-            if result == success_result:
-                changed_count += 1
+        changed_count = await asyncio.to_thread(
+            bulk_action_fn,
+            reminders,
+            interaction.guild_id,
+            **(action_kwargs or {}),
+        )
 
         if changed_count == 0:
             raise ValidationError(
@@ -264,7 +259,7 @@ class ReminderCog(commands.Cog):
         interaction: discord.Interaction,
         *,
         reminder: str,
-        action_fn: Callable[..., str],
+        action_fn: Callable[..., tuple],
         action_kwargs: Optional[Dict[str, Any]] = None,
         already_result: str,
         success_message: str,
@@ -272,29 +267,18 @@ class ReminderCog(commands.Cog):
         missing_message: str,
         ephemeral: bool,
     ) -> None:
-        await self._get_visible_reminder(
-            interaction,
-            reminder,
-            ephemeral=ephemeral,
-        )
-        result = await asyncio.to_thread(
+        result, updated_job = await asyncio.to_thread(
             action_fn,
             reminder,
             interaction.guild_id,
             **(action_kwargs or {}),
         )
 
-        if result == "missing":
+        if result == "missing" or updated_job is None:
             raise ValidationError(
                 missing_message,
                 ephemeral=ephemeral,
             )
-
-        job = await self._get_visible_reminder(
-            interaction,
-            reminder,
-            ephemeral=ephemeral,
-        )
 
         result_message = (
             already_message.format(reminder=reminder)
@@ -303,7 +287,7 @@ class ReminderCog(commands.Cog):
         )
         await self._send_reminder_output(
             interaction,
-            job=job,
+            job=updated_job,
             result_message=result_message,
             ephemeral=ephemeral,
         )
@@ -314,9 +298,9 @@ class ReminderCog(commands.Cog):
         *,
         reminder: str,
         list_paused: bool,
-        action_fn: Callable[..., str],
+        action_fn: Callable[..., tuple],
+        bulk_action_fn: Callable[..., int],
         action_kwargs: Optional[Dict[str, Any]] = None,
-        success_result: str,
         already_result: str,
         success_message: str,
         already_message: str,
@@ -329,9 +313,8 @@ class ReminderCog(commands.Cog):
             await self._apply_bulk_reminder_action(
                 interaction,
                 paused=list_paused,
-                action_fn=action_fn,
+                bulk_action_fn=bulk_action_fn,
                 action_kwargs=action_kwargs,
-                success_result=success_result,
                 empty_message=empty_bulk_message,
                 success_message=bulk_success_message,
                 ephemeral=ephemeral,
@@ -371,8 +354,8 @@ class ReminderCog(commands.Cog):
             reminder=reminder.strip(),
             list_paused=False,
             action_fn=ReminderFunctions.pause_reminder,
+            bulk_action_fn=ReminderFunctions.pause_reminders,
             action_kwargs=action_kwargs,
-            success_result="paused",
             already_result="already_paused",
             success_message="Paused reminder `{reminder}`.",
             already_message="Reminder `{reminder}` is already paused.",
@@ -643,6 +626,7 @@ class ReminderCog(commands.Cog):
             ReminderFunctions.delete_reminder,
             reminder_value,
             interaction.guild_id,
+            job=job,
         )
 
         if not deleted:
@@ -833,7 +817,7 @@ class ReminderCog(commands.Cog):
             reminder=reminder_value,
             list_paused=True,
             action_fn=ReminderFunctions.resume_reminder,
-            success_result="resumed",
+            bulk_action_fn=ReminderFunctions.resume_reminders,
             already_result="already_resumed",
             success_message="Resumed reminder `{reminder}`.",
             already_message="Reminder `{reminder}` is already active.",

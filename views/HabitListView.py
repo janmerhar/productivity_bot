@@ -192,10 +192,7 @@ class HabitListView(discord.ui.View):
         interaction: discord.Interaction,
         session_id: str,
     ) -> Optional["HabitListView"]:
-        session = await asyncio.to_thread(
-            habit_list_sessions.get_session,
-            session_id,
-        )
+        session = habit_list_sessions.get_session(session_id)
         if session is None:
             return None
 
@@ -239,10 +236,7 @@ class HabitListView(discord.ui.View):
 
     async def ensure_session(self) -> str:
         if self.session_id is None:
-            self.session_id = await asyncio.to_thread(
-                habit_list_sessions.create_session,
-                self.session_state(),
-            )
+            self.session_id = habit_list_sessions.create_session(self.session_state())
         else:
             await self.save_session()
         self._build()
@@ -251,11 +245,7 @@ class HabitListView(discord.ui.View):
     async def save_session(self) -> None:
         if self.session_id is None:
             return
-        await asyncio.to_thread(
-            habit_list_sessions.save_session,
-            self.session_id,
-            self.session_state(),
-        )
+        habit_list_sessions.save_session(self.session_id, self.session_state())
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.user_id is None or interaction.user.id == self.user_id:

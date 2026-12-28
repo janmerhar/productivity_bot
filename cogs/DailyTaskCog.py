@@ -321,13 +321,6 @@ class DailyTaskCog(commands.Cog):
                 )
                 await self._retry_one_time_job(job)
 
-        try:
-            await asyncio.to_thread(manager.fetch_jobs)
-        except Exception:
-            logging.getLogger(__name__).exception(
-                "Failed to refresh scheduled jobs after runner pass"
-            )
-
     @staticmethod
     def _is_one_time_job(job: DailyJob) -> bool:
         schedule = job.schedule
@@ -570,7 +563,11 @@ class DailyTaskCog(commands.Cog):
             if job.type == "todo":
                 data = job.data or {}
                 task_id = data.get("task_id")
-                todo = TodoFunctions.fetch_todo(task_id, job.guild_id)
+                todo = await asyncio.to_thread(
+                    TodoFunctions.fetch_todo,
+                    task_id,
+                    job.guild_id,
+                )
                 if not todo or TodoFunctions.item_status(todo) == "done":
                     continue
                 todo_list = None
@@ -676,7 +673,11 @@ class DailyTaskCog(commands.Cog):
                 continue
             if job.type == "habit":
                 habit_id = job.data.get("habit_id")
-                habit = HabitFunctions.fetch_habit(habit_id, job.guild_id)
+                habit = await asyncio.to_thread(
+                    HabitFunctions.fetch_habit,
+                    habit_id,
+                    job.guild_id,
+                )
                 if not habit:
                     continue
                 if not HabitFunctions.needs_completion_today(habit):

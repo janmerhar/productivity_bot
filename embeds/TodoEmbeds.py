@@ -363,6 +363,7 @@ class TodoItemEditModal(discord.ui.Modal):
                 due_value_to_save,
                 self.timezone,
                 self.locale_code,
+                todo_list=self.parent_view.todo_list,
             )
         except ValueError as exc:
             await handle_interaction_error(
@@ -420,6 +421,8 @@ class TodoItemEditModal(discord.ui.Modal):
                 TodoFunctions.set_item_assignee,
                 self.item_id,
                 assignee_id,
+                item=updated,
+                todo_list=self.parent_view.todo_list,
             )
         except ValueError as exc:
             await handle_interaction_error(
@@ -548,7 +551,7 @@ class TodoItemEditModal(discord.ui.Modal):
 
         final_list = self.parent_view.todo_list
         final_list_id = final_item.get("list_id")
-        if final_list_id:
+        if final_list_id and final_list_id != final_list.get("_id"):
             try:
                 resolved_list = await asyncio.to_thread(
                     TodoFunctions.fetch_todo_list_by_id,
@@ -1314,10 +1317,7 @@ class TodoListItemsView(discord.ui.View):
         interaction: discord.Interaction,
         session_id: str,
     ) -> Optional["TodoListItemsView"]:
-        session = await asyncio.to_thread(
-            todo_list_item_sessions.get_session,
-            session_id,
-        )
+        session = todo_list_item_sessions.get_session(session_id)
         if session is None:
             return None
 
@@ -1384,10 +1384,7 @@ class TodoListItemsView(discord.ui.View):
 
     async def ensure_session(self) -> str:
         if self.session_id is None:
-            self.session_id = await asyncio.to_thread(
-                todo_list_item_sessions.create_session,
-                self.session_state(),
-            )
+            self.session_id = todo_list_item_sessions.create_session(self.session_state())
         else:
             await self.save_session()
         self._build()
@@ -1396,11 +1393,7 @@ class TodoListItemsView(discord.ui.View):
     async def save_session(self) -> None:
         if self.session_id is None:
             return
-        await asyncio.to_thread(
-            todo_list_item_sessions.save_session,
-            self.session_id,
-            self.session_state(),
-        )
+        todo_list_item_sessions.save_session(self.session_id, self.session_state())
 
     def _page_slice(self) -> List[Dict[str, Any]]:
         start = (self.page - 1) * self.page_size
@@ -1439,6 +1432,7 @@ class TodoListItemsView(discord.ui.View):
                 TodoFunctions.list_items_on_list,
                 self.todo_list.get("_id"),
                 self.sort,
+                todo_list=self.todo_list,
             )
         self._apply_filters()
 
@@ -2357,6 +2351,7 @@ class TodoAssignSelectModal(discord.ui.Modal):
                     TodoFunctions.set_item_assignee,
                     self.item_id,
                     assignee_id,
+                    todo_list=self.todo_list,
                 )
             if reminder_delivery == "dm_assignee" and assignee_id is None:
                 raise ValidationError("`DM assignee` reminders need an assignee.")
@@ -2406,7 +2401,7 @@ class TodoAssignSelectModal(discord.ui.Modal):
             )
             return
 
-        updated_list = await self._resolve_list_for_item(updated_item)
+        updated_list = self.todo_list
         await self._refresh_source_card(interaction, updated_list, updated_item)
 
         notify_failed = False
@@ -2626,10 +2621,11 @@ class TodoAssignPickerView(discord.ui.View):
             TodoFunctions.set_item_assignee,
             self.item_id,
             assignee_id,
+            todo_list=self.todo_list,
         )
         if not updated_item:
             return False
-        updated_list = await self._resolve_list_for_item(updated_item)
+        updated_list = self.todo_list
         await self._refresh_source_card(interaction, updated_list, updated_item)
         return True
 
@@ -2910,6 +2906,7 @@ class TodoItemActionsView(discord.ui.View):
                 TodoFunctions.list_items_on_list,
                 current_list["_id"],
                 "ascending",
+                todo_list=current_list,
             )
         except Exception as exc:
             await handle_interaction_error(
@@ -3030,6 +3027,8 @@ class TodoItemActionsView(discord.ui.View):
             TodoFunctions.set_item_status,
             self.item_id,
             next_status,
+            item=current_item,
+            todo_list=current_list,
         )
         if not updated_item:
             await interaction.followup.send(
@@ -3038,8 +3037,7 @@ class TodoItemActionsView(discord.ui.View):
             )
             return
 
-        updated_list = await self._resolve_list_for_item(updated_item)
-        await self._refresh_source_card(interaction, updated_list, updated_item)
+        await self._refresh_source_card(interaction, current_list, updated_item)
 
     @discord.ui.button(emoji="🗑️", style=discord.ButtonStyle.danger, row=0)
     async def delete_todo(

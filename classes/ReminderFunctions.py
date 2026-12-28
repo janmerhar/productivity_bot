@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import dateparser
+from pymongo import UpdateOne
 
 from classes.DailyJob import CronSchedule, DailyJob, OneTimeSchedule2, ScheduleConfig
 from classes.DailyJobManager import DailyJobManager
@@ -783,13 +784,16 @@ class ReminderFunctions:
     def delete_reminder(
         reminder_id: str,
         guild_id: Optional[int],
+        *,
+        job: Optional[DailyJob] = None,
     ) -> bool:
         manager = DailyJobManager()
         normalized_id = reminder_id.strip()
-        job = manager.get_job(
-            normalized_id,
-            guild_id=guild_id,
-        )
+        if job is None:
+            job = manager.get_job(
+                normalized_id,
+                guild_id=guild_id,
+            )
         if job is None:
             return False
 
@@ -923,53 +927,17 @@ class ReminderFunctions:
 
     @staticmethod
     def pause_all_reminders(guild_id: Optional[int]) -> int:
-        manager = DailyJobManager()
         reminders = ReminderFunctions.list_reminders(guild_id, paused=False)
-        paused_count = 0
-
-        for job in reminders:
-            data = dict(job.data or {})
-            data["paused"] = True
-            data.pop("pause_until", None)
-            data["source"] = "reminder"
-            updated = manager.update_job(
-                str(job.id),
-                data=data,
-                guild_id=guild_id,
-            )
-            if updated:
-                paused_count += 1
-
-        return paused_count
+        return ReminderFunctions.pause_reminders(reminders, guild_id)
 
     @staticmethod
-    def pause_reminder(
-        reminder_id: str,
-        guild_id: Optional[int],
-        until: Optional[str] = None,
-        timezone: Optional[str] = None,
-        ephemeral: bool = True,
-    ) -> str:
-        manager = DailyJobManager()
-        normalized_id = reminder_id.strip()
-        job = manager.get_job(
-            normalized_id,
-            guild_id=guild_id,
-        )
-        if job is None:
-            return "missing"
-
-        if not ReminderFunctions.is_reminder_job(job):
-            raise ValidationError("That ID belongs to a scheduled job, not a reminder.")
-
+    def _prepare_paused_data(
+        job: DailyJob,
+        pause_until: Optional[datetime.datetime],
+    ) -> Tuple[bool, Dict[str, Any]]:
         data = dict(job.data or {})
-        pause_until = ReminderFunctions._parse_pause_until(
-            until,
-            timezone,
-            ephemeral,
-        )
+        currently_paused = ReminderFunctions.is_paused(job)
         existing_pause_until = ReminderFunctions.pause_until_for_job(job)
-        pause_state_changed = not ReminderFunctions.is_paused(job)
         pause_until_changed = (
             pause_until is not None
             and (
@@ -978,29 +946,86 @@ class ReminderFunctions:
                 != pause_until.replace(second=0, microsecond=0)
             )
         )
-
-        if not pause_state_changed and not pause_until_changed:
-            return "already_paused"
+        if currently_paused and not pause_until_changed:
+            return False, data
 
         data["paused"] = True
         if pause_until is not None:
             data["pause_until"] = pause_until.isoformat()
-        elif not ReminderFunctions.is_paused(job):
+        elif not currently_paused:
             data.pop("pause_until", None)
         data["source"] = "reminder"
-
-        updated = manager.update_job(
-            normalized_id,
-            data=data,
-            guild_id=guild_id,
-        )
-        return "paused" if updated else "missing"
+        return True, data
 
     @staticmethod
-    def resume_reminder(
+    def _prepare_resumed_data(job: DailyJob) -> Tuple[bool, Dict[str, Any]]:
+        data = dict(job.data or {})
+        had_pause_until = bool(str(data.get("pause_until") or "").strip())
+        if not ReminderFunctions.is_paused(job) and not had_pause_until:
+            return False, data
+
+        data["paused"] = False
+        data.pop("pause_until", None)
+        data["source"] = "reminder"
+        return True, data
+
+    @staticmethod
+    def _bulk_update_reminder_data(
+        updates: List[Tuple[DailyJob, Dict[str, Any]]],
+        guild_id: Optional[int],
+    ) -> int:
+        if not updates:
+            return 0
+
+        operations = []
+        for job, data in updates:
+            query: Dict[str, Any] = {"_id": job.id}
+            if guild_id is not None:
+                query["guild_id"] = guild_id
+            operations.append(
+                UpdateOne(
+                    query,
+                    {"$set": {"data": data}, "$inc": {"revision": 1}},
+                )
+            )
+        result = mongo_db["tasks"].bulk_write(operations, ordered=False)
+        return result.matched_count
+
+    @staticmethod
+    def pause_reminders(
+        reminders: List[DailyJob],
+        guild_id: Optional[int],
+        until: Optional[str] = None,
+        timezone: Optional[str] = None,
+        ephemeral: bool = True,
+    ) -> int:
+        pause_until = ReminderFunctions._parse_pause_until(
+            until,
+            timezone,
+            ephemeral,
+        )
+        updates: List[Tuple[DailyJob, Dict[str, Any]]] = []
+        for job in reminders:
+            if not ReminderFunctions.is_reminder_job(job):
+                raise ValidationError(
+                    "That ID belongs to a scheduled job, not a reminder."
+                )
+            changed, data = ReminderFunctions._prepare_paused_data(
+                job,
+                pause_until,
+            )
+            if changed:
+                updates.append((job, data))
+        return ReminderFunctions._bulk_update_reminder_data(updates, guild_id)
+
+    @staticmethod
+    def pause_reminder(
         reminder_id: str,
         guild_id: Optional[int],
-    ) -> str:
+        until: Optional[str] = None,
+        timezone: Optional[str] = None,
+        ephemeral: bool = True,
+    ) -> Tuple[str, Optional[DailyJob]]:
         manager = DailyJobManager()
         normalized_id = reminder_id.strip()
         job = manager.get_job(
@@ -1008,47 +1033,82 @@ class ReminderFunctions:
             guild_id=guild_id,
         )
         if job is None:
-            return "missing"
+            return "missing", None
 
         if not ReminderFunctions.is_reminder_job(job):
             raise ValidationError("That ID belongs to a scheduled job, not a reminder.")
 
-        data = dict(job.data or {})
-        had_pause_until = bool(str(data.get("pause_until") or "").strip())
-        if not ReminderFunctions.is_paused(job) and not had_pause_until:
-            return "already_resumed"
-
-        data["paused"] = False
-        data.pop("pause_until", None)
-        data["source"] = "reminder"
+        pause_until = ReminderFunctions._parse_pause_until(
+            until,
+            timezone,
+            ephemeral,
+        )
+        changed, data = ReminderFunctions._prepare_paused_data(
+            job,
+            pause_until,
+        )
+        if not changed:
+            return "already_paused", job
 
         updated = manager.update_job(
             normalized_id,
             data=data,
             guild_id=guild_id,
         )
-        return "resumed" if updated else "missing"
+        if updated is None:
+            return "missing", None
+        return "paused", updated
+
+    @staticmethod
+    def resume_reminder(
+        reminder_id: str,
+        guild_id: Optional[int],
+    ) -> Tuple[str, Optional[DailyJob]]:
+        manager = DailyJobManager()
+        normalized_id = reminder_id.strip()
+        job = manager.get_job(
+            normalized_id,
+            guild_id=guild_id,
+        )
+        if job is None:
+            return "missing", None
+
+        if not ReminderFunctions.is_reminder_job(job):
+            raise ValidationError("That ID belongs to a scheduled job, not a reminder.")
+
+        changed, data = ReminderFunctions._prepare_resumed_data(job)
+        if not changed:
+            return "already_resumed", job
+
+        updated = manager.update_job(
+            normalized_id,
+            data=data,
+            guild_id=guild_id,
+        )
+        if updated is None:
+            return "missing", None
+        return "resumed", updated
 
     @staticmethod
     def resume_all_reminders(guild_id: Optional[int]) -> int:
-        manager = DailyJobManager()
         reminders = ReminderFunctions.list_reminders(guild_id, paused=True)
-        resumed_count = 0
+        return ReminderFunctions.resume_reminders(reminders, guild_id)
 
+    @staticmethod
+    def resume_reminders(
+        reminders: List[DailyJob],
+        guild_id: Optional[int],
+    ) -> int:
+        updates: List[Tuple[DailyJob, Dict[str, Any]]] = []
         for job in reminders:
-            data = dict(job.data or {})
-            data["paused"] = False
-            data.pop("pause_until", None)
-            data["source"] = "reminder"
-            updated = manager.update_job(
-                str(job.id),
-                data=data,
-                guild_id=guild_id,
-            )
-            if updated:
-                resumed_count += 1
-
-        return resumed_count
+            if not ReminderFunctions.is_reminder_job(job):
+                raise ValidationError(
+                    "That ID belongs to a scheduled job, not a reminder."
+                )
+            changed, data = ReminderFunctions._prepare_resumed_data(job)
+            if changed:
+                updates.append((job, data))
+        return ReminderFunctions._bulk_update_reminder_data(updates, guild_id)
 
     @staticmethod
     def update_reminder(
@@ -1165,17 +1225,7 @@ class ReminderFunctions:
                 ephemeral=ephemeral,
             )
 
-        updated_job = manager.get_job(
-            normalized_id,
-            guild_id=guild_id,
-        )
-        if updated_job is None:
-            raise UserVisibleError(
-                "Reminder updated, but it could not be reloaded.",
-                ephemeral=ephemeral,
-            )
-
-        return updated_job
+        return updated
 
     @staticmethod
     def create_reminder(

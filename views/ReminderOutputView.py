@@ -11,6 +11,9 @@ from services.error_reporting import ValidationError, handle_interaction_error
 from services.schedule_time import resolve_zoneinfo, schedule_timezone_name
 
 
+_UNSET = object()
+
+
 class ReminderDeleteConfirmModal(discord.ui.Modal):
     def __init__(self, parent_view: "ReminderOutputView") -> None:
         super().__init__(title="Delete Reminder")
@@ -89,12 +92,19 @@ class ReminderOutputView(discord.ui.View):
         source_message: Optional[discord.Message] = None,
         jump_to_last_page: bool = False,
         result_message: Optional[str] = None,
+        job: object = _UNSET,
     ) -> bool:
         del jump_to_last_page
         if result_message is not None:
             self.result_message = result_message
 
-        await self.refresh_state()
+        if job is _UNSET:
+            await self.refresh_state()
+        else:
+            self.job = job
+            if self.job is not None:
+                self.channel_id = self.job.channel_id
+            self._rebuild_items()
         candidates = []
         for candidate in (source_message, interaction.message, self.message):
             if candidate is None:
@@ -366,6 +376,7 @@ class ReminderOutputView(discord.ui.View):
                 ReminderFunctions.delete_reminder,
                 self.job_id,
                 self.guild_id,
+                job=self.job,
             )
         except ValueError as exc:
             await handle_interaction_error(
@@ -395,6 +406,7 @@ class ReminderOutputView(discord.ui.View):
                 interaction,
                 source_message=interaction.message,
                 result_message=self.result_message,
+                job=None,
             )
             await interaction.followup.send(
                 "That reminder is no longer available.",
@@ -410,4 +422,5 @@ class ReminderOutputView(discord.ui.View):
             interaction,
             source_message=interaction.message,
             result_message=self.result_message,
+            job=None,
         )

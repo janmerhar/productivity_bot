@@ -137,6 +137,7 @@ class TodoListShowButton(
                     TodoFunctions.list_items_on_list,
                     todo_list.get("_id"),
                     "ascending",
+                    todo_list=todo_list,
                 )
         except Exception as exc:
             await handle_interaction_error(

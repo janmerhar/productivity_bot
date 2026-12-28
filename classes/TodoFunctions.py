@@ -73,10 +73,16 @@ class TodoFunctions:
         return normalized
 
     @staticmethod
-    def _account_id_for_item(todo: Dict[str, Any]):
+    def _account_id_for_item(
+        todo: Dict[str, Any],
+        todo_list: Optional[Dict[str, Any]] = None,
+    ):
         existing = todo.get("account_id")
         if isinstance(existing, ObjectId):
             return existing
+        list_account_id = (todo_list or {}).get("account_id")
+        if isinstance(list_account_id, ObjectId):
+            return list_account_id
         return owner_account_id(
             mongo_db,
             todo.get("created_by_user_id") or todo.get("user_id"),
@@ -367,6 +373,17 @@ class TodoFunctions:
             enriched["user_id"] = todo_list.get("user_id")
             enriched["list_name"] = TodoFunctions.display_list_name(todo_list, "Unnamed")
         return enriched
+
+    @staticmethod
+    def _updated_item_with_context(
+        item: Optional[Dict[str, Any]],
+        todo_list: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if item is None:
+            return None
+        if todo_list is None or todo_list.get("_id") != item.get("list_id"):
+            todo_list = TodoFunctions.fetch_todo_list_by_id(item.get("list_id"))
+        return TodoFunctions._item_with_list_context(item, todo_list)
 
     @staticmethod
     def _listless_item_with_context(
@@ -774,6 +791,7 @@ class TodoFunctions:
         due_dt: datetime.datetime,
         reminder_delivery: str = "auto",
         reminder_channel_id: Optional[int] = None,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> None:
         from classes.DailyJobManager import DailyJobManager
 
@@ -786,6 +804,7 @@ class TodoFunctions:
             todo,
             delivery,
             reminder_channel_id,
+            todo_list=todo_list,
         )
 
         manager = DailyJobManager()
@@ -795,7 +814,7 @@ class TodoFunctions:
             type="todo",
             data=data,
             schedule=schedule,
-            account_id=TodoFunctions._account_id_for_item(todo),
+            account_id=TodoFunctions._account_id_for_item(todo, todo_list),
         )
 
     @staticmethod
@@ -803,10 +822,13 @@ class TodoFunctions:
         todo: Dict[str, Any],
         reminder_delivery: str,
         reminder_channel_id: Optional[int],
+        *,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[int], Optional[int], Dict[str, Any]]:
         delivery = TodoFunctions.normalize_todo_reminder_delivery(reminder_delivery)
         task_id = str(todo.get("_id"))
-        todo_list = TodoFunctions.fetch_todo_list_by_id(todo.get("list_id"))
+        if todo_list is None:
+            todo_list = TodoFunctions.fetch_todo_list_by_id(todo.get("list_id"))
         guild_id = None if todo_list is None else todo_list.get("guild_id")
         channel_id = None
         if delivery == "channel" or (
@@ -877,16 +899,12 @@ class TodoFunctions:
 
         if delivery == "off":
             deleted = mongo_db["tasks"].delete_many(query).deleted_count
-            if deleted:
-                DailyJobManager().fetch_jobs()
             return "deleted" if deleted else "off"
 
         due_value = enriched_item.get("due_at")
         due_dt = DueDateService.coerce_due_datetime(due_value)
         if due_dt is None:
             deleted = mongo_db["tasks"].delete_many(query).deleted_count
-            if deleted:
-                DailyJobManager().fetch_jobs()
             return "no_due"
         if due_dt.tzinfo is not None and due_dt.utcoffset() is not None:
             due_dt = due_dt.astimezone().replace(tzinfo=None)
@@ -896,13 +914,17 @@ class TodoFunctions:
             enriched_item,
             delivery,
             reminder_channel_id,
+            todo_list=todo_list,
         )
         update = {
             "$set": {
                 "guild_id": guild_id,
                 "channel_id": channel_id,
                 "data": data,
-                "account_id": TodoFunctions._account_id_for_item(enriched_item),
+                "account_id": TodoFunctions._account_id_for_item(
+                    enriched_item,
+                    todo_list,
+                ),
                 "schedule": {
                     "datetime": schedule.datetime,
                     "mode": schedule.mode,
@@ -912,7 +934,6 @@ class TodoFunctions:
         result = mongo_db["tasks"].update_one(query, update)
         manager = DailyJobManager()
         if result.matched_count:
-            manager.fetch_jobs()
             return "updated"
 
         manager.insert_job(
@@ -921,7 +942,7 @@ class TodoFunctions:
             type="todo",
             data=data,
             schedule=schedule,
-            account_id=TodoFunctions._account_id_for_item(enriched_item),
+            account_id=TodoFunctions._account_id_for_item(enriched_item, todo_list),
         )
         return "created"
 
@@ -1099,7 +1120,7 @@ class TodoFunctions:
         todo_id: str,
         guild_id: Optional[int],
         user_id: int,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]]:
         try:
             object_id = ObjectId(todo_id)
         except Exception:
@@ -1115,14 +1136,17 @@ class TodoFunctions:
                 owner_id = int(todo.get("user_id") or todo.get("created_by_user_id") or 0)
                 if owner_id != user_id:
                     return None
-                return TodoFunctions._listless_item_with_context(
-                    todo,
-                    list_name="Personal",
+                return (
+                    TodoFunctions._listless_item_with_context(
+                        todo,
+                        list_name="Personal",
+                    ),
+                    None,
                 )
 
             if todo.get("guild_id") != guild_id:
                 return None
-            return TodoFunctions._listless_item_with_context(todo)
+            return TodoFunctions._listless_item_with_context(todo), None
 
         scope_value = TodoFunctions._normalize_scope(str(todo_list.get("scope") or "channel"))
         if guild_id is None:
@@ -1132,7 +1156,7 @@ class TodoFunctions:
             if scope_value != "channel" or todo_list.get("guild_id") != guild_id:
                 return None
 
-        return TodoFunctions._item_with_list_context(todo, todo_list)
+        return TodoFunctions._item_with_list_context(todo, todo_list), todo_list
 
     @staticmethod
     def complete_todo(
@@ -1640,12 +1664,15 @@ class TodoFunctions:
     def list_items_on_list(
         list_id: Any,
         sort: str = "ascending",
+        *,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         object_id = TodoFunctions._coerce_object_id(list_id)
         if object_id is None:
             return []
 
-        todo_list = mongo_db["todo_lists"].find_one({"_id": object_id})
+        if todo_list is None:
+            todo_list = mongo_db["todo_lists"].find_one({"_id": object_id})
         sort_direction = 1 if sort == "ascending" else -1
         cursor = (
             mongo_db["todos"]
@@ -1839,6 +1866,9 @@ class TodoFunctions:
     def set_item_text(
         item_id: Any,
         text: str,
+        *,
+        item: Optional[Dict[str, Any]] = None,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         object_id = TodoFunctions._coerce_object_id(item_id)
         if object_id is None:
@@ -1858,10 +1888,12 @@ class TodoFunctions:
             },
             return_document=ReturnDocument.AFTER,
             bot_write=True,
+            item=item,
+            parent=todo_list,
         )
-        return TodoFunctions._item_with_list_context(
+        return TodoFunctions._updated_item_with_context(
             updated,
-            TodoFunctions.fetch_todo_list_by_id(updated.get("list_id")) if updated else None,
+            todo_list,
         )
 
     @staticmethod
@@ -1873,6 +1905,9 @@ class TodoFunctions:
         due: Optional[str],
         timezone: Optional[str] = None,
         locale_code: Optional[str] = None,
+        *,
+        item: Optional[Dict[str, Any]] = None,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         object_id = TodoFunctions._coerce_object_id(item_id)
         if object_id is None:
@@ -1903,16 +1938,21 @@ class TodoFunctions:
             },
             return_document=ReturnDocument.AFTER,
             bot_write=True,
+            item=item,
+            parent=todo_list,
         )
-        return TodoFunctions._item_with_list_context(
+        return TodoFunctions._updated_item_with_context(
             updated,
-            TodoFunctions.fetch_todo_list_by_id(updated.get("list_id")) if updated else None,
+            todo_list,
         )
 
     @staticmethod
     def set_item_status(
         item_id: Any,
         status: str,
+        *,
+        item: Optional[Dict[str, Any]] = None,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         object_id = TodoFunctions._coerce_object_id(item_id)
         if object_id is None:
@@ -1931,20 +1971,30 @@ class TodoFunctions:
             },
             return_document=ReturnDocument.AFTER,
             bot_write=True,
+            item=item,
+            parent=todo_list,
         )
-        return TodoFunctions._item_with_list_context(
+        return TodoFunctions._updated_item_with_context(
             updated,
-            TodoFunctions.fetch_todo_list_by_id(updated.get("list_id")) if updated else None,
+            todo_list,
         )
 
     @staticmethod
     def delete_item(
         item_id: Any,
+        *,
+        item: Optional[Dict[str, Any]] = None,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> bool:
         object_id = TodoFunctions._coerce_object_id(item_id)
         if object_id is None:
             return False
-        deleted = guarded_item_delete(mongo_db, {"_id": object_id})
+        deleted = guarded_item_delete(
+            mongo_db,
+            {"_id": object_id},
+            item=item,
+            parent=todo_list,
+        )
         return deleted.deleted_count > 0
 
     @staticmethod
@@ -1993,6 +2043,9 @@ class TodoFunctions:
     def set_item_assignee(
         item_id: Any,
         user_id: Optional[int],
+        *,
+        item: Optional[Dict[str, Any]] = None,
+        todo_list: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         object_id = TodoFunctions._coerce_object_id(item_id)
         if object_id is None:
@@ -2008,8 +2061,10 @@ class TodoFunctions:
             },
             return_document=ReturnDocument.AFTER,
             bot_write=True,
+            item=item,
+            parent=todo_list,
         )
-        return TodoFunctions._item_with_list_context(
+        return TodoFunctions._updated_item_with_context(
             updated,
-            TodoFunctions.fetch_todo_list_by_id(updated.get("list_id")) if updated else None,
+            todo_list,
         )
