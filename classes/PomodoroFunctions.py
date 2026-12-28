@@ -528,7 +528,8 @@ class PomodoroFunctions:
         personal_jobs = [job for job in user_jobs if job.guild_id is None]
         personal_session_ids: Dict[str, Optional[str]] = {}
         for job in personal_jobs:
-            raw_doc = mongo_db["tasks"].find_one(
+            raw_doc = await asyncio.to_thread(
+                mongo_db["tasks"].find_one,
                 {"_id": job.id},
                 {"mcp_session_id": 1},
             )
@@ -590,7 +591,8 @@ class PomodoroFunctions:
                 "break_minutes": marker_break,
                 "stopped_at": stopped_at,
             }
-            mongo_db["user_stats"].update_one(
+            await asyncio.to_thread(
+                mongo_db["user_stats"].update_one,
                 {"user_id": str(interaction.user.id)},
                 {"$set": {"pomodoro.mcp_stopped": marker}},
                 upsert=True,
