@@ -513,7 +513,6 @@ class ReminderToggleButton(
                     ReminderFunctions.resume_reminder,
                     self.job_id,
                     parent_view.guild_id,
-                    job=parent_view.job,
                 )
                 desired_message = f"Resumed reminder `{self.job_id}`."
                 no_change_message = f"Reminder `{self.job_id}` is already active."
@@ -522,7 +521,6 @@ class ReminderToggleButton(
                     ReminderFunctions.pause_reminder,
                     self.job_id,
                     parent_view.guild_id,
-                    job=parent_view.job,
                 )
                 desired_message = f"Paused reminder `{self.job_id}`."
                 no_change_message = f"Reminder `{self.job_id}` is already paused."

@@ -5,7 +5,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from classes.DailyJob import DailyJob
 from classes.ReminderFunctions import ReminderFunctions
 from embeds.DailyTaskEmbeds import DailyTaskEmbeds
 from services.channel_visibility import can_view_channel
@@ -260,7 +259,6 @@ class ReminderCog(commands.Cog):
         interaction: discord.Interaction,
         *,
         reminder: str,
-        job: Optional[DailyJob] = None,
         action_fn: Callable[..., tuple],
         action_kwargs: Optional[Dict[str, Any]] = None,
         already_result: str,
@@ -269,17 +267,10 @@ class ReminderCog(commands.Cog):
         missing_message: str,
         ephemeral: bool,
     ) -> None:
-        if job is None:
-            job = await self._get_visible_reminder(
-                interaction,
-                reminder,
-                ephemeral=ephemeral,
-            )
         result, updated_job = await asyncio.to_thread(
             action_fn,
             reminder,
             interaction.guild_id,
-            job=job,
             **(action_kwargs or {}),
         )
 
@@ -307,7 +298,6 @@ class ReminderCog(commands.Cog):
         *,
         reminder: str,
         list_paused: bool,
-        job: Optional[DailyJob] = None,
         action_fn: Callable[..., tuple],
         bulk_action_fn: Callable[..., int],
         action_kwargs: Optional[Dict[str, Any]] = None,
@@ -334,7 +324,6 @@ class ReminderCog(commands.Cog):
         await self._apply_single_reminder_action(
             interaction,
             reminder=reminder,
-            job=job,
             action_fn=action_fn,
             action_kwargs=action_kwargs,
             already_result=already_result,
@@ -352,7 +341,6 @@ class ReminderCog(commands.Cog):
         until: Optional[str],
         ephemeral: bool,
         timezone: Optional[str],
-        job: Optional[DailyJob] = None,
     ) -> None:
         action_kwargs: Dict[str, Any] = {}
         until_value = (until or "").strip()
@@ -365,7 +353,6 @@ class ReminderCog(commands.Cog):
             interaction,
             reminder=reminder.strip(),
             list_paused=False,
-            job=job,
             action_fn=ReminderFunctions.pause_reminder,
             bulk_action_fn=ReminderFunctions.pause_reminders,
             action_kwargs=action_kwargs,
@@ -773,7 +760,6 @@ class ReminderCog(commands.Cog):
                 until=until_value,
                 ephemeral=ephemeral,
                 timezone=resolved_timezone,
-                job=job,
             )
 
         timezone = None
@@ -794,7 +780,6 @@ class ReminderCog(commands.Cog):
             until=until_value,
             ephemeral=ephemeral,
             timezone=timezone,
-            job=job,
         )
 
     @reminder_group.command(
@@ -831,7 +816,6 @@ class ReminderCog(commands.Cog):
             interaction,
             reminder=reminder_value,
             list_paused=True,
-            job=job,
             action_fn=ReminderFunctions.resume_reminder,
             bulk_action_fn=ReminderFunctions.resume_reminders,
             already_result="already_resumed",

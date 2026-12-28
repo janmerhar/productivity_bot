@@ -1025,16 +1025,13 @@ class ReminderFunctions:
         until: Optional[str] = None,
         timezone: Optional[str] = None,
         ephemeral: bool = True,
-        *,
-        job: Optional[DailyJob] = None,
     ) -> Tuple[str, Optional[DailyJob]]:
         manager = DailyJobManager()
         normalized_id = reminder_id.strip()
-        if job is None:
-            job = manager.get_job(
-                normalized_id,
-                guild_id=guild_id,
-            )
+        job = manager.get_job(
+            normalized_id,
+            guild_id=guild_id,
+        )
         if job is None:
             return "missing", None
 
@@ -1066,16 +1063,13 @@ class ReminderFunctions:
     def resume_reminder(
         reminder_id: str,
         guild_id: Optional[int],
-        *,
-        job: Optional[DailyJob] = None,
     ) -> Tuple[str, Optional[DailyJob]]:
         manager = DailyJobManager()
         normalized_id = reminder_id.strip()
-        if job is None:
-            job = manager.get_job(
-                normalized_id,
-                guild_id=guild_id,
-            )
+        job = manager.get_job(
+            normalized_id,
+            guild_id=guild_id,
+        )
         if job is None:
             return "missing", None
 

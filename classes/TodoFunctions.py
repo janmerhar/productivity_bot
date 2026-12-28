@@ -381,7 +381,7 @@ class TodoFunctions:
     ) -> Optional[Dict[str, Any]]:
         if item is None:
             return None
-        if todo_list is None:
+        if todo_list is None or todo_list.get("_id") != item.get("list_id"):
             todo_list = TodoFunctions.fetch_todo_list_by_id(item.get("list_id"))
         return TodoFunctions._item_with_list_context(item, todo_list)
 

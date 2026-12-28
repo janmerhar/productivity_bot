@@ -480,6 +480,8 @@ def guarded_item_update(
     parent=None,
     **kwargs,
 ):
+    provided_item = item
+    original_query = query
     if item is None:
         item = db.todos.find_one(query)
     if item is None:
@@ -507,14 +509,19 @@ def guarded_item_update(
             "due_at" in changes and changes["due_at"] != item.get("due_at") and "reminder" not in changes
         )):
             changes.update(reminder=None, remind_at=None)
-        return db.todos.find_one_and_update(
+        updated = db.todos.find_one_and_update(
             {**query, "list_id": item.get("list_id"), "revision": item.get("revision")},
             {**update, "$set": changes, "$inc": {**update.get("$inc", {}), "revision": 1}},
             return_document=ReturnDocument.AFTER,
         )
+    if updated is None and provided_item is not None:
+        return guarded_item_update(db, original_query, update, bot_write=bot_write, **kwargs)
+    return updated
 
 
 def guarded_item_delete(db: Database, query: dict, *, item=None, parent=None):
+    provided_item = item
+    original_query = query
     if item is None:
         item = db.todos.find_one(query)
     if isinstance(item, dict) and isinstance(item.get("_id"), ObjectId):
@@ -524,7 +531,10 @@ def guarded_item_delete(db: Database, query: dict, *, item=None, parent=None):
         item.get("list_id") if item else None,
         known_lists=[parent] if parent is not None else None,
     ):
-        return db.todos.delete_one({**query, **({"list_id": item.get("list_id"), "revision": item.get("revision")} if item else {})})
+        deleted = db.todos.delete_one({**query, **({"list_id": item.get("list_id"), "revision": item.get("revision")} if item else {})})
+    if deleted.deleted_count == 0 and provided_item is not None:
+        return guarded_item_delete(db, original_query)
+    return deleted
 
 
 def guarded_insert(db: Database, parent: dict, document: dict):
