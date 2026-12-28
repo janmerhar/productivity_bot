@@ -753,12 +753,7 @@ def register_todo_tools(
             if (item.get("status") or "todo") == status:
                 return _todo(item, parent)
 
-            now = datetime.now(UTC)
-            changes = {
-                "status": status,
-                "updated_at": now,
-                "completed_at": now if status == "done" else None,
-            }
+            changes = {"status": status, "updated_at": datetime.now(UTC)}
             if status == "done" and item.get("reminder"):
                 changes.update(remind_at=None, reminder=None)
             updated = guarded_item_update(db,
