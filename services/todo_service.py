@@ -564,6 +564,11 @@ def guarded_item_update(
             raise TodoValidationError("Destination must belong to the same personal owner.")
         if "title" in changes:
             changes["title_key"] = changes["title"].strip().lower()
+        if "status" in changes:
+            if changes["status"] != "done":
+                changes["completed_at"] = None
+            elif item.get("status") != "done":
+                changes["completed_at"] = changes.get("updated_at") or datetime.now(UTC)
         if bot_write and item.get("reminder") and (changes.get("status") == "done" or (
             "due_at" in changes and changes["due_at"] != item.get("due_at") and "reminder" not in changes
         )):
