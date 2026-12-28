@@ -38,6 +38,7 @@ from mcp_tools.common import (
     UPDATE,
 )
 from mcp_tools.events import active_subscription
+from mcp_tools.reminder_jobs import _stored_local_utc
 from mcp_tools.reminders import (
     MONITOR_FIRST,
     reminder_changes,
@@ -110,6 +111,39 @@ def _todo(item: dict, parent: dict, *, notification_note: str | None = None) -> 
 
 def _todo_job_time(value: datetime) -> str:
     return value.astimezone().replace(tzinfo=None).isoformat()
+
+
+def _card_reminders(db: Database, user_id: int | ObjectId | None, rows: list[tuple[dict, dict]]) -> dict:
+    reminders = {}
+    discord_ids = []
+    for item, _ in rows:
+        if item.get("status") == "done":
+            continue
+        key = str(item["_id"])
+        state = (item.get("reminder") or {}).get("state")
+        when = stored_time(item.get("remind_at"))
+        if state == "pending" and when:
+            reminders[key] = {"at": when.isoformat(), "delivery": "chatgpt"}
+        elif isinstance(user_id, int) and item.get("due_at"):
+            discord_ids.append(key)
+
+    # Discord-created tasks keep their schedule only in the job collection.
+    if discord_ids:
+        jobs = db.tasks.find({
+            "type": "todo", "data.task_id": {"$in": discord_ids},
+            "data.created_by_user_id": user_id, "last_run": None,
+        }, {"data.task_id": 1, "data.reminder_delivery": 1, "schedule.datetime": 1})
+        for job in jobs:
+            data = job.get("data")
+            schedule = job.get("schedule")
+            if not isinstance(data, dict) or not isinstance(schedule, dict):
+                continue
+            when = _stored_local_utc(schedule.get("datetime"))
+            if when and data.get("task_id") in discord_ids and data.get("reminder_delivery") != "off":
+                reminders[data["task_id"]] = {
+                    "at": when.isoformat(), "delivery": data.get("reminder_delivery", "auto"),
+                }
+    return reminders
 
 
 def _discord_dm_reminder(due_at: datetime, minutes: int | None, delivery: str) -> dict:
@@ -210,6 +244,7 @@ TodoStatus = Annotated[
     Literal["todo", "in_progress", "done"],
     Field(description="New status; todo or in_progress reopens a completed task."),
 ]
+OptionalRevision = Annotated[Revision | None, Field(description="Current task revision to reject a stale edit.")]
 TodoSort = Annotated[
     Literal["ascending", "descending"] | None,
     Field(description="Sort by completion time for history, deadline for due filters, otherwise creation time."),
@@ -332,7 +367,7 @@ def register_todo_tools(
 
     @mcp.resource(list_uri, mime_type=UI_MIME_TYPE, app=AppConfig(prefers_border=True))
     def task_list_card() -> str:
-        """Interactive personal task list with completion and pagination."""
+        """Personal tasks with local dates, reminders, pagination and undo for the last completion."""
         return Path(__file__).with_name("task_list.html").read_text(encoding="utf-8")
 
     @mcp.tool(
@@ -362,9 +397,7 @@ def register_todo_tools(
             raise ToolError("Use completed without a due filter or an open task status.")
         status = "done" if completed else status or "open"
         with account(for_list=list_id is not None) as (db, user_id, internal):
-            timezone = None
-            if completed or due in ("today", "today_or_overdue"):
-                timezone = saved_timezone(db, user_id, internal)
+            timezone = saved_timezone(db, user_id, internal)
             if user_id is None:
                 parents = {}
             elif list_id is None:
@@ -378,6 +411,7 @@ def register_todo_tools(
                 due_range=due_window(due, timezone, _now()) if due else None,
                 completed_range=completion_window(completed, timezone, _now()) if completed else None,
             )
+            reminders = _card_reminders(db, user_id, rows)
         page = TodoPage(
             items=[_todo(item, parent) for item, parent in rows],
             total=total,
@@ -385,6 +419,8 @@ def register_todo_tools(
         )
         return ToolResult(structured_content=page.model_dump(), meta={
             "canWrite": current_identity().can_write,
+            "timezone": timezone or "UTC",
+            "reminders": reminders,
             "filters": {
                 "status": status, "limit": limit, "offset": offset, "list_id": list_id,
                 "query": query, "sort": sort, "due": due, "completed": completed,
@@ -546,6 +582,7 @@ def register_todo_tools(
         remind_before_minutes: OptionalRemindBeforeMinutes = None,
         remind_at: OptionalRemindAt = None,
         reminder_delivery: OptionalReminderDelivery = None,
+        revision: OptionalRevision = None,
     ) -> Todo:
         """Edit a personal task. To move it, pass the destination list_id from browse_todo_lists.
         Omit unchanged fields. Use an empty string to clear a description or due date.
@@ -566,7 +603,6 @@ def register_todo_tools(
             list_move_lock if list_id is not None else nullcontext(),
         ):
             destination = owned_list(db, user_id, list_id) if list_id is not None else None
-            revision = None
             reminder_state = None
             dm_job_to_schedule = None
             remove_dm_jobs = False
@@ -578,6 +614,8 @@ def register_todo_tools(
                 if row is None:
                     raise ToolError("Todo not found.")
                 item, parent = row
+                if revision is not None and revision != item.get("revision", 0):
+                    raise ToolError("Task changed. Refresh and retry.")
                 revision = item.get("revision", 0)
                 due = changes.get("due_at", stored_time(item.get("due_at")))
                 raw_previous = item.get("reminder")
@@ -755,13 +793,15 @@ def register_todo_tools(
         return _todo(*row, notification_note=note)
 
     @mcp.tool(title="Set Todo Status", annotations=UPDATE)
-    def set_todo_status(todo_id: TodoId, status: TodoStatus) -> Todo:
+    def set_todo_status(todo_id: TodoId, status: TodoStatus, revision: OptionalRevision = None) -> Todo:
         """Set a personal task's status. Use todo or in_progress to reopen a completed task."""
         with account(write=True) as (db, user_id, internal):
             row = get_personal(db, user_id, todo_id)
             if row is None:
                 raise ToolError("Todo not found.")
             item, parent = row
+            if revision is not None and revision != item.get("revision", 0):
+                raise ToolError("Task changed. Refresh and retry.")
             if (item.get("status") or "todo") == status:
                 return _todo(item, parent)
 
@@ -780,9 +820,9 @@ def register_todo_tools(
             return _todo(updated, parent)
 
     @mcp.tool(title="Complete Todo", annotations=UPDATE)
-    def complete_todo(todo_id: TodoId) -> Todo:
+    def complete_todo(todo_id: TodoId, revision: OptionalRevision = None) -> Todo:
         """Mark one personal task as done. Repeating this leaves it completed."""
-        return set_todo_status(todo_id, "done")
+        return set_todo_status(todo_id, "done", revision)
 
     @mcp.tool(title="Delete Todo", annotations=DESTRUCTIVE)
     def delete_todo(
