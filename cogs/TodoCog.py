@@ -569,6 +569,7 @@ class TodoCog(commands.Cog):
     @app_commands.describe(
         sort="Sort order for items",
         status="Filter by item status",
+        due="Filter by deadline and sort by due time",
         list_target="Which list to show",
         assignee="Filter by assignee (None = unassigned, Me = yourself)",
         visibility=VISIBILITY_DESC,
@@ -576,6 +577,11 @@ class TodoCog(commands.Cog):
     @app_commands.choices(
         sort=_SORT_CHOICES,
         status=_LIST_STATUS_FILTER_CHOICES,
+        due=[
+            app_commands.Choice(name="Today", value="today"),
+            app_commands.Choice(name="Overdue", value="overdue"),
+            app_commands.Choice(name="Today and overdue", value="today_or_overdue"),
+        ],
         visibility=VISIBILITY_CHOICES,
     )
     async def list_view(
@@ -586,7 +592,20 @@ class TodoCog(commands.Cog):
         list_target: Optional[str] = None,
         assignee: Optional[str] = None,
         visibility: Optional[app_commands.Choice[str]] = None,
+        due: Optional[app_commands.Choice[str]] = None,
     ) -> None:
+        due_value = due.value if due else None
+        timezone = None
+        if due_value in ("today", "today_or_overdue"):
+            async def resume(submission: discord.Interaction, zone: str) -> None:
+                await self._show_list(submission, sort, status, list_target, assignee, visibility, due_value, zone)
+
+            timezone = await ensure_user_timezone(interaction, resume)
+            if timezone is None:
+                return
+        await self._show_list(interaction, sort, status, list_target, assignee, visibility, due_value, timezone)
+
+    async def _show_list(self, interaction, sort, status, list_target, assignee, visibility, due, timezone):
         list_target_value = (list_target or "").strip()
         is_server_inbox_view = list_target_value == "__server_inbox__"
         if is_server_inbox_view:
@@ -628,7 +647,8 @@ class TodoCog(commands.Cog):
                     )
                 except ValueError as exc:
                     raise ValidationError(str(exc), ephemeral=ephemeral, cause=exc)
-        await interaction.response.defer(ephemeral=ephemeral)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=ephemeral)
 
         try:
             if is_server_inbox_view:
@@ -661,6 +681,8 @@ class TodoCog(commands.Cog):
             items=items,
             sort=sort_value,
             status_filter=status_value,
+            due_filter=due,
+            due_timezone=timezone,
             assignee_filter_id=assignee_filter_user_id,
             assignee_filter_unassigned=assignee_filter_unassigned,
             user_id=interaction.user.id,

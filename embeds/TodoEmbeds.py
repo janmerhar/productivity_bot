@@ -8,6 +8,7 @@ import discord
 from classes.TodoFunctions import TodoFunctions
 from classes.UserSettingsFunctions import UserSettingsFunctions
 from services.due_datetime import DueDateService
+from services.todo_service import DueFilter, due_window
 from services import todo_list_item_sessions
 from services.error_reporting import (
     UserVisibleError,
@@ -1267,8 +1268,12 @@ class TodoListItemsView(discord.ui.View):
         response_ephemeral: bool = True,
         session_id: Optional[str] = None,
         timeout: float | None = None,
+        due_filter: DueFilter | None = None,
+        due_timezone: str | None = None,
     ) -> None:
         super().__init__(timeout=timeout)
+        self.due_filter = due_filter
+        self.due_timezone = due_timezone
         self.todo_list = todo_list
         self._all_items = items
         self.items: List[Dict[str, Any]] = []
@@ -1344,6 +1349,8 @@ class TodoListItemsView(discord.ui.View):
             items=[],
             sort=str(session.get("sort") or "ascending").strip(),
             status_filter=str(session.get("status_filter") or "active").strip(),
+            due_filter=session.get("due_filter"),
+            due_timezone=session.get("due_timezone"),
             assignee_filter_ids=list(session.get("assignee_filter_ids") or []),
             assignee_filter_unassigned=bool(
                 session.get("assignee_filter_unassigned", False)
@@ -1371,6 +1378,8 @@ class TodoListItemsView(discord.ui.View):
             "todo_user_id": self.todo_list.get("user_id"),
             "sort": self.sort,
             "status_filter": self.status_filter,
+            "due_filter": self.due_filter,
+            "due_timezone": self.due_timezone,
             "assignee_filter_ids": self.assignee_filter_ids,
             "assignee_filter_unassigned": self.assignee_filter_unassigned,
             "user_id": self.user_id,
@@ -1416,6 +1425,7 @@ class TodoListItemsView(discord.ui.View):
             total_items=len(self.items),
             status_counts=TodoEmbeds._status_counts(self.items),
             status_filter=self.status_filter,
+            due_filter=self.due_filter,
             assignee_filter_label=self.assignee_filter_label,
             search_filter_label=self.search_filter_label(),
         )
@@ -1719,6 +1729,16 @@ class TodoListItemsView(discord.ui.View):
                 for item in filtered_items
                 if TodoFunctions.item_status(item) == self.status_filter
             ]
+        if self.due_filter:
+            start, end = due_window(self.due_filter, self.due_timezone, datetime.datetime.now(datetime.UTC))
+            dated = [
+                (due, str(item.get("_id")), item)
+                for item in filtered_items
+                if isinstance(due := TodoFunctions.item_due(item), datetime.datetime)
+                and (start is None or due >= start) and due < end
+            ]
+            dated.sort(key=lambda row: row[:2], reverse=self.sort == "descending")
+            filtered_items = [item for _, _, item in dated]
         self.items = filtered_items
         self.total_pages = max(1, math.ceil(len(self.items) / self.page_size))
         self.page = max(1, min(self.page, self.total_pages))
@@ -3643,6 +3663,7 @@ class TodoEmbeds:
         status_filter: str = "all",
         assignee_filter_label: str = "All",
         search_filter_label: str = "All",
+        due_filter: DueFilter | None = None,
     ) -> dict:
         embed = discord.Embed(
             title=TodoEmbeds._list_title(todo_list),
@@ -3652,11 +3673,13 @@ class TodoEmbeds:
         filters_text = TodoEmbeds._active_filters_footer(
             sort, status_filter, assignee_filter_label, search_filter_label
         )
+        if due_filter:
+            filters_text += f"  ·  Due: {due_filter.replace('_', ' ')}"
         footer_text = f"Page {page} of {total_pages}  ·  {total_items} items  ·  {filters_text}"
 
         if not items:
             has_active_filter = (
-                (status_filter and status_filter.lower() != "all")
+                due_filter or (status_filter and status_filter.lower() != "all")
                 or (assignee_filter_label and assignee_filter_label.lower() != "all")
                 or (search_filter_label and search_filter_label.lower() != "all")
             )
