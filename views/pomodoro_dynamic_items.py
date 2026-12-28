@@ -920,7 +920,7 @@ class PomodoroStartStopButton(
     def __init__(self, user_id: int, *, disabled: bool = False) -> None:
         super().__init__(
             discord.ui.Button(
-                label="Stop Pomodoro",
+                label="Stop & reset streak",
                 style=discord.ButtonStyle.danger,
                 custom_id=f"pomodoro:start:stop:{user_id}",
                 disabled=disabled,

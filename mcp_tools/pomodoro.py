@@ -17,7 +17,7 @@ from pymongo.errors import PyMongoError
 from mcp_tools import pomodoro_jobs
 from mcp_tools.account import todo_account
 from mcp_tools.auth import Identity
-from mcp_tools.common import CREATE, READ, RequestId, UPDATE
+from mcp_tools.common import CREATE, DESTRUCTIVE, READ, RequestId, UPDATE
 from mcp_tools.events import active_subscription, pomodoro_completed_event
 from mcp_tools.pomodoro_state import (
     MAX_PENDING,
@@ -243,7 +243,7 @@ def register_pomodoro_tools(
 
     @mcp.tool(title="Pause Pomodoro", annotations=UPDATE)
     def pause_pomodoro() -> Pomodoro:
-        """Pause your running timer. Its remaining time stays fixed until resumed."""
+        """Pause a running timer to keep its remaining time and current streak until resumed."""
         with account(write=True) as (storage_db, owner_key, owner, now):
             if isinstance(owner_key, int):
                 return pomodoro_jobs.pause_linked(storage_db, owner_key, owner, now)
@@ -287,9 +287,10 @@ def register_pomodoro_tools(
                 "end_at": end, "duration_minutes": item["duration_minutes"] + minutes,
             }), now)
 
-    @mcp.tool(title="Stop Pomodoro", annotations=UPDATE)
+    @mcp.tool(title="Stop Pomodoro", annotations=DESTRUCTIVE)
     def stop_pomodoro() -> Pomodoro:
-        """Stop a running or paused timer, resetting the current streak and retaining your best."""
+        """End a running or paused timer. This discards remaining time, ends auto-cycle and
+        resets the current streak. The personal best is kept. Use pause_pomodoro for a temporary break."""
         with account(write=True) as (storage_db, owner_key, owner, now):
             if isinstance(owner_key, int):
                 return pomodoro_jobs.stop_linked(storage_db, owner_key, owner, now)
