@@ -14,8 +14,8 @@ from services.timezone_settings import normalize_timezone, resolve_timezone
 
 
 class UserSettingsFunctions:
-    # Cache up to 5000 user settings for 7 days (604800 seconds)
-    _cache = TTLCache(maxsize=5000, ttl=604800.0)
+    # Cache up to 5000 user settings for 5 minutes (300 seconds)
+    _cache = TTLCache(maxsize=5000, ttl=300.0)
     _cache_lock = threading.RLock()
 
     @staticmethod
@@ -23,12 +23,11 @@ class UserSettingsFunctions:
         return mongo_db["user_settings"]
 
     @staticmethod
-    def fetch(user_id: int, *, force_refresh: bool = False) -> UserSettings:
+    def fetch(user_id: int) -> UserSettings:
         key = int(user_id)
-        if not force_refresh:
-            cached = UserSettingsFunctions._cache_get(key)
-            if cached is not None:
-                return cached
+        cached = UserSettingsFunctions._cache_get(key)
+        if cached is not None:
+            return cached
 
         document = UserSettingsFunctions._collection().find_one({"user_id": key})
         settings = UserSettings.from_document(document, user_id=key)
@@ -37,8 +36,7 @@ class UserSettingsFunctions:
 
     @staticmethod
     def get_timezone(user_id: int) -> Optional[str]:
-        # Refresh so timezone changes from the MCP server apply immediately.
-        settings = UserSettingsFunctions.fetch(user_id, force_refresh=True)
+        settings = UserSettingsFunctions.fetch(user_id)
         timezone = settings.timezone
         if not isinstance(timezone, str):
             return None
