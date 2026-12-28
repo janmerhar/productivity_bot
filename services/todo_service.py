@@ -114,16 +114,47 @@ def resolve_todo_account(db: Database, identity, discord_db: Database | None, *,
 
 
 DueFilter = Literal["today", "overdue", "today_or_overdue"]
+CompletionFilter = Literal["today", "yesterday", "this_week", "last_week", "this_month", "last_month"]
+
+
+def _local_midnight(timezone: str | None, now: datetime) -> datetime:
+    if not timezone:
+        raise TodoValidationError("Ask for the user's timezone and save it with set_timezone first.")
+    return now.astimezone(ZoneInfo(timezone)).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
 
 
 def due_window(due: DueFilter, timezone: str | None, now: datetime) -> tuple[datetime | None, datetime]:
     if due == "overdue":
         return None, now
-    if not timezone:
-        raise TodoValidationError("Ask for the user's timezone and save it with set_timezone first.")
-    midnight = now.astimezone(ZoneInfo(timezone)).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    midnight = _local_midnight(timezone, now)
     tomorrow = (midnight + timedelta(days=1)).astimezone(UTC)
     return (midnight.astimezone(UTC) if due == "today" else None), tomorrow
+
+
+def completion_window(period: CompletionFilter, timezone: str | None, now: datetime) -> tuple[datetime, datetime]:
+    today = _local_midnight(timezone, now)
+    if period in ("today", "yesterday"):
+        start = today if period == "today" else today - timedelta(days=1)
+        end = start + timedelta(days=1)
+    elif period in ("this_week", "last_week"):
+        start = today - timedelta(days=today.weekday())
+        if period == "last_week":
+            start -= timedelta(weeks=1)
+        end = start + timedelta(weeks=1)
+    else:
+        start = today.replace(day=1)
+        if period == "last_month":
+            start = (start - timedelta(days=1)).replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1)
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
+def personal_lists(db: Database, user_id: int | ObjectId) -> dict[ObjectId, dict]:
+    lists = db.todo_lists.find(
+        personal_query(user_id),
+        {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
+    )
+    return {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
 
 
 def list_personal(
@@ -137,17 +168,14 @@ def list_personal(
     limit: int | None = None,
     offset: int = 0,
 ) -> list[tuple[dict, dict]]:
-    lists = db.todo_lists.find(
-        personal_query(user_id),
-        {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
+    rows, _ = list_items_page(
+        db, personal_lists(db, user_id), sort=sort, status=status, query=query,
+        due_range=due_range, limit=limit, offset=offset,
     )
-    parents = {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
-    return list_items(
-        db, parents, sort=sort, status=status, query=query, due_range=due_range, limit=limit, offset=offset,
-    )
+    return rows
 
 
-def list_items(
+def list_items_page(
     db: Database,
     parents: dict[ObjectId, dict],
     *,
@@ -155,11 +183,12 @@ def list_items(
     status: str,
     query: str | None = None,
     due_range: tuple[datetime | None, datetime] | None = None,
+    completed_range: tuple[datetime, datetime] | None = None,
     limit: int | None,
     offset: int,
-) -> list[tuple[dict, dict]]:
+) -> tuple[list[tuple[dict, dict]], int]:
     if not parents:
-        return []
+        return [], 0
 
     # MongoDB's $in also matches arrays containing an owned ID.
     filters: list[dict] = [{"list_id": {"$in": list(parents), "$not": {"$type": "array"}}}]
@@ -179,12 +208,15 @@ def list_items(
     elif status != "all":
         raise ValueError("Invalid Todo status filter.")
 
-    if due_range:
-        start, end = due_range
+    window = completed_range or due_range
+    sort_field = "created_at"
+    if window:
+        sort_field = "completed_at" if completed_range else "due_at"
+        start, end = window
         bounds = {"$lt": end, "$not": {"$type": "array"}}
         if start is not None:
             bounds["$gte"] = start
-        filters.append({"due_at": bounds})
+        filters.append({sort_field: bounds})
 
     search_text = (query or "").strip()
     if search_text:
@@ -200,15 +232,18 @@ def list_items(
 
     item_query = filters[0] if len(filters) == 1 else {"$and": filters}
     direction = 1 if sort == "ascending" else -1
-    ordering = [("due_at" if due_range else "created_at", direction)]
-    if limit is not None or due_range:
+    ordering = [(sort_field, direction)]
+    if limit is not None or window:
         ordering.append(("_id", direction))  # Break ties between pages.
     cursor = db.todos.find(item_query).sort(ordering)
     if offset:
         cursor = cursor.skip(offset)
     if limit is not None:
-        cursor = cursor.limit(limit)
-    return [(item, parents[item["list_id"]]) for item in cursor]
+        cursor = cursor.limit(limit + 1)
+    rows = [(item, parents[item["list_id"]]) for item in cursor]
+    if (limit is not None and len(rows) > limit) or (offset and not rows):
+        return rows[:limit], db.todos.count_documents(item_query)
+    return rows, offset + len(rows)
 
 
 def get_personal(db: Database, user_id: int | ObjectId, todo_id: str) -> tuple[dict, dict] | None:
