@@ -55,6 +55,7 @@ MODAL_DELETE_TODO = "confirm_delete_personal_todo_modal"
 ACTION_COMPLETE_TODO = "complete_personal_todo"
 ACTION_REOPEN_TODO = "reopen_personal_todo"
 ACTION_EDIT_TODO = "edit_personal_todo"
+ACTION_MOVE_TODO = "move_personal_todo"
 ACTION_DELETE_TODO = "delete_personal_todo"
 ACTION_PREV_PAGE = "previous_personal_todo_page"
 ACTION_NEXT_PAGE = "next_personal_todo_page"
@@ -586,6 +587,7 @@ def todo_blocks(
                 "elements": [
                     primary,
                     _button("Details/Edit", ACTION_EDIT_TODO, task_value),
+                    _button("Move", ACTION_MOVE_TODO, task_value),
                     _button(
                         "Delete",
                         ACTION_DELETE_TODO,
@@ -622,7 +624,7 @@ def todo_blocks(
                 {
                     "type": "mrkdwn",
                     "text": (
-                        "Use `/pbot today`, `/pbot settings`, "
+                        "Use `/pbot lists`, `/pbot today`, `/pbot settings`, "
                         "`/pbot add [title]`, the **Add to Personal Todo** "
                         "message shortcut, or `/pbot help`."
                     ),
