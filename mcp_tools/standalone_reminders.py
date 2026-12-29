@@ -35,6 +35,7 @@ from mcp_tools.common import (
     Title,
     UPDATE,
 )
+from mcp_tools.event_catalog import TODO_MONITOR_REQUEST
 from mcp_tools.events import active_reminder_subscription, reminder_due_event
 from mcp_tools.reminder_delivery import (
     RETRY_DELAYS,
@@ -146,7 +147,7 @@ LINKED_DISCORD_NOTE = (
     "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. Tell the user "
     "it will arrive on Discord. Standalone reminders for Discord-linked accounts are delivered through Discord only. "
     'To configure ChatGPT to report reminders here instead, the user can enable todo.due monitoring by saying '
-    '"Monitor my todo reminders in this chat", then use a todo reminder with reminder_delivery="chatgpt".'
+    f'"{TODO_MONITOR_REQUEST}" Then use a todo reminder with reminder_delivery="chatgpt".'
 )
 
 
