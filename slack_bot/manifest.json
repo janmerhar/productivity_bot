@@ -11,7 +11,16 @@
     "bot_user": {
       "display_name": "Productivity Bot",
       "always_online": true
-    }
+    },
+    "slash_commands": [
+      {
+        "command": "/pbot",
+        "url": "https://example.com/slack/commands",
+        "description": "Show Productivity Bot help",
+        "usage_hint": "help",
+        "should_escape": false
+      }
+    ]
   },
   "oauth_config": {
     "scopes": {
