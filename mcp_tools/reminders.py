@@ -12,6 +12,7 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from mcp_tools import pomodoro, standalone_reminders
+from mcp_tools.event_catalog import TODO_MONITOR_REQUEST
 from mcp_tools.events import active_subscription, todo_due_event
 from mcp_tools.reminder_delivery import (
     RETRY_DELAYS,
@@ -30,7 +31,7 @@ MONITOR_FIRST = (
     'No reminder was created or changed because ChatGPT is not monitoring todo reminders in this chat. '
     'Tell the user notifications are not active and offer to enable todo.due monitoring here. '
     'If they agree and you can subscribe to events in this conversation, subscribe to todo.due and retry. '
-    'Otherwise ask the user to say "Monitor my todo reminders in this chat", then retry. Do not claim it succeeded.'
+    f'Otherwise ask the user to say "{TODO_MONITOR_REQUEST}" Then retry. Do not claim it succeeded.'
 )
 
 
