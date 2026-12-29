@@ -8,11 +8,14 @@ services:
       dockerfile: Dockerfile
     env_file:
       - .env
+    environment:
+      APP_LOG_FILE: /app/logs/discord.log
+      DEPENDENCY_LOG_FILE: /app/logs/discord.deps.log
     restart: unless-stopped
     volumes:
-      # - type: bind
-        # source: ./discord-docker.log
-        # target: /app/discord.log
+      - type: bind
+        source: /var/log/productivity_bot
+        target: /app/logs
       - type: bind
         source: ./.env
         target: /app/.env
