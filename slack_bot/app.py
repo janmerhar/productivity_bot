@@ -11,38 +11,82 @@ from slack_bolt.async_app import AsyncApp
 
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
+from services.timezone_settings import resolve_timezone
 from services.todo_service import TodoValidationError, ensure_mcp_indexes
-from slack_bot.home import publish_home
+from slack_bot.home import (
+    MODAL_SETTINGS,
+    SETTINGS_TIMEZONE_BLOCK_ID,
+    SETTINGS_TIMEZONE_ERROR,
+    parse_settings_modal_metadata,
+    publish_home,
+    save_timezone,
+    saved_timezone,
+    settings_modal_view,
+    submitted_timezone,
+)
 from slack_bot.identity import owner, verified_slack_identity
 from slack_bot.todos import (
     ACTION_COMPLETE_TODO,
+    ACTION_DELETE_TODO,
+    ACTION_EDIT_TODO,
+    ACTION_FILTER_ALL,
+    ACTION_FILTER_COMPLETED,
+    ACTION_FILTER_OVERDUE,
+    ACTION_FILTER_TODAY,
     ACTION_NEXT_PAGE,
     ACTION_PREV_PAGE,
+    ACTION_REOPEN_TODO,
+    DUE_DATE_BLOCK_ID,
+    EDIT_TITLE_BLOCK_ID,
     MODAL_ADD_TODO,
+    MODAL_DELETE_TODO,
+    MODAL_EDIT_TODO,
     SHORTCUT_ADD_TODO,
     SOURCE_HOME,
     SOURCE_LIST,
+    STALE_TASK_ERROR,
+    TIMEZONE_REQUIRED_MESSAGE,
     TITLE_BLOCK_ID,
     TITLE_ERROR,
+    VIEW_ALL,
+    VIEW_COMPLETED,
+    VIEW_OVERDUE,
+    VIEW_TODAY,
+    TimezoneRequiredError,
     add_modal_view,
     capture,
     complete_personal,
+    delete_modal_view,
+    delete_personal_task,
+    edit_modal_view,
+    edit_personal_task,
     escape_slack_text,
     is_valid_title,
-    open_tasks_page,
-    parse_complete_action,
+    normalize_view_filter,
+    owned_task,
+    parse_filter_action,
+    parse_local_due,
     parse_modal_metadata,
-    parse_page_action,
+    parse_page_navigation,
+    parse_task_action_value,
+    parse_task_modal_metadata,
+    reopen_personal,
+    submitted_edit_fields,
     submitted_modal_title,
     todo_blocks,
+    validate_due_fields,
+    validate_edit_fields,
+    view_page,
 )
 
 logger = logging.getLogger(__name__)
 
+MAX_MESSAGE_BLOCKS = 50
+
 HELP_TEXT = (
-    "Productivity Bot help: /pbot, /pbot help, /pbot add [title], or /pbot list. "
-    "Use the Add to Personal Todo message shortcut. "
-    "Open App Home for your private dashboard."
+    "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
+    "/pbot today, or /pbot settings. Use the Add to Personal Todo message "
+    "shortcut. Open App Home for your private dashboard."
 )
 
 
@@ -84,7 +128,9 @@ def _help_blocks() -> list[dict]:
                     "- `/pbot` - Show this help.\n"
                     "- `/pbot help` - Show this help.\n"
                     "- `/pbot add [title]` - Add a personal task; omit the title to open a form.\n"
-                    "- `/pbot list` - Open your private open-task list.\n"
+                    "- `/pbot list` - Open your private personal-task list.\n"
+                    "- `/pbot today` - Show tasks due today in your saved timezone.\n"
+                    "- `/pbot settings` - Set your personal timezone.\n"
                     "Message shortcut: **Add to Personal Todo**.\n"
                     "Open the App Home tab for your private dashboard."
                 ),
@@ -94,10 +140,20 @@ def _help_blocks() -> list[dict]:
 
 
 def _slack_request_id(team: str, user: str, trigger_id: object) -> str | None:
-    if not isinstance(trigger_id, str) or not trigger_id.strip():
+    trigger = _trigger_id({"trigger_id": trigger_id})
+    if trigger is None:
         return None
-    seed = f"{team}:{user}:{trigger_id.strip()}".encode()
+    seed = f"{team}:{user}:{trigger}".encode()
     return f"slack:{hashlib.sha256(seed).hexdigest()}"
+
+
+def _trigger_id(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    trigger = payload.get("trigger_id")
+    if not isinstance(trigger, str) or not trigger.strip():
+        return None
+    return trigger.strip()
 
 
 async def _respond_private(respond, **payload) -> None:
@@ -119,7 +175,8 @@ async def _open_add_modal(
     respond,
 ) -> None:
     request_id = _slack_request_id(team, user, trigger_id)
-    if client is None or request_id is None or not isinstance(trigger_id, str):
+    trigger = _trigger_id({"trigger_id": trigger_id})
+    if client is None or request_id is None or trigger is None:
         await _respond_private(
             respond,
             response_type="ephemeral",
@@ -127,13 +184,14 @@ async def _open_add_modal(
         )
         return
     await client.views_open(
-        trigger_id=trigger_id.strip(),
+        trigger_id=trigger,
         view=add_modal_view(team, user, request_id, title),
     )
 
 
 async def _capture_and_confirm(
     db: Database | None,
+    client,
     team: str,
     user: str,
     title: str,
@@ -172,29 +230,71 @@ async def _capture_and_confirm(
         response_type="ephemeral",
         text=f"Saved to your personal todos: {escape_slack_text(item.get('title', title))}",
     )
+    if client is not None:
+        await publish_home(client, db, team, user)
 
 
-async def _todo_blocks_for(
+async def _timezone_for(db: Database | None, account_owner) -> str | None:
+    if db is None or account_owner is None:
+        return None
+    return await asyncio.to_thread(saved_timezone, db, account_owner)
+
+
+async def _list_blocks_for(
     db: Database | None,
     account_owner,
     *,
-    page: int,
     source: str,
+    page: int,
+    view_filter: str,
 ) -> list[dict]:
+    selected = normalize_view_filter(view_filter)
     if db is None or account_owner is None:
-        return todo_blocks([], source=source, page=0, has_more=False)
-    rows, current_page, has_more = await asyncio.to_thread(
-        open_tasks_page,
-        db,
-        account_owner,
-        page,
-    )
+        return todo_blocks(
+            [],
+            source=source,
+            page=0,
+            has_more=False,
+            view_filter=selected,
+            timezone_missing=selected in (VIEW_TODAY, VIEW_COMPLETED),
+        )[:MAX_MESSAGE_BLOCKS]
+    zone = None
+    if selected in (VIEW_TODAY, VIEW_COMPLETED):
+        zone = await _timezone_for(db, account_owner)
+        if zone is None:
+            return todo_blocks(
+                [],
+                source=source,
+                page=0,
+                has_more=False,
+                view_filter=selected,
+                timezone_missing=True,
+            )[:MAX_MESSAGE_BLOCKS]
+    try:
+        rows, current_page, has_more = await asyncio.to_thread(
+            view_page,
+            db,
+            account_owner,
+            selected,
+            page,
+            timezone=zone,
+        )
+    except TimezoneRequiredError:
+        return todo_blocks(
+            [],
+            source=source,
+            page=0,
+            has_more=False,
+            view_filter=selected,
+            timezone_missing=True,
+        )[:MAX_MESSAGE_BLOCKS]
     return todo_blocks(
         rows,
         source=source,
         page=current_page,
         has_more=has_more,
-    )
+        view_filter=selected,
+    )[:MAX_MESSAGE_BLOCKS]
 
 
 async def _refresh_list(
@@ -202,20 +302,158 @@ async def _refresh_list(
     account_owner,
     page: int,
     respond,
+    view_filter: str = VIEW_ALL,
 ) -> None:
-    blocks = await _todo_blocks_for(
+    selected = normalize_view_filter(view_filter)
+    blocks = await _list_blocks_for(
         db,
         account_owner,
-        page=page,
         source=SOURCE_LIST,
+        page=page,
+        view_filter=selected,
     )
+    messages = {
+        VIEW_ALL: "Your personal tasks.",
+        VIEW_TODAY: "Your tasks due today.",
+        VIEW_OVERDUE: "Your overdue tasks.",
+        VIEW_COMPLETED: "Your tasks completed today.",
+    }
     await _respond_private(
         respond,
         response_type="ephemeral",
         replace_original=True,
-        text="Your open personal tasks.",
+        text=messages[selected],
         blocks=blocks,
     )
+
+
+async def _refresh_task_views(
+    db: Database,
+    client,
+    team: str,
+    user: str,
+    account_owner,
+    *,
+    page: int,
+    source: str,
+    view_filter: str,
+    respond,
+) -> None:
+    selected = normalize_view_filter(view_filter)
+    if client is not None:
+        await publish_home(
+            client,
+            db,
+            team,
+            user,
+            page=page if source == SOURCE_HOME else 0,
+            view_filter=selected,
+        )
+    if source != SOURCE_HOME:
+        await _refresh_list(db, account_owner, page, respond, selected)
+
+
+async def _open_task_modal(
+    db: Database,
+    client,
+    team: str,
+    user: str,
+    account_owner,
+    *,
+    kind: str,
+    raw_value: object,
+    body: object,
+    respond,
+) -> None:
+    parsed = parse_task_action_value(raw_value)
+    if parsed is None:
+        if client is not None:
+            await publish_home(client, db, team, user)
+        return
+    todo_id, revision, page, source, selected = parsed
+    trigger = _trigger_id(body)
+    row = None
+    if account_owner is not None:
+        row = await asyncio.to_thread(
+            owned_task,
+            db,
+            account_owner,
+            todo_id,
+            revision,
+        )
+    if row is None:
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=selected,
+            respond=respond,
+        )
+        return
+    if client is None or trigger is None:
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=selected,
+            respond=respond,
+        )
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text="Couldn't open the task form. Try again.",
+        )
+        return
+    item, _parent = row
+    if kind == "edit":
+        zone = await _timezone_for(db, account_owner)
+        if zone is None:
+            await _refresh_task_views(
+                db,
+                client,
+                team,
+                user,
+                account_owner,
+                page=page,
+                source=source,
+                view_filter=selected,
+                respond=respond,
+            )
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=TIMEZONE_REQUIRED_MESSAGE,
+            )
+            return
+        view = edit_modal_view(
+            team,
+            user,
+            item,
+            revision=revision,
+            page=page,
+            source=source,
+            view_filter=selected,
+            timezone=zone,
+        )
+    else:
+        view = delete_modal_view(
+            team,
+            user,
+            item,
+            revision=revision,
+            page=page,
+            source=source,
+            view_filter=selected,
+        )
+    await client.views_open(trigger_id=trigger, view=view)
 
 
 def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
@@ -257,6 +495,7 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             await ack()
             await _capture_and_confirm(
                 db,
+                client,
                 team,
                 user,
                 title,
@@ -274,7 +513,79 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 )
                 return
             account_owner = await owner(db, team, user, create=False)
-            await _refresh_list(db, account_owner, 0, respond)
+            await _refresh_list(db, account_owner, 0, respond, VIEW_ALL)
+            return
+        if route == "settings":
+            await ack()
+            if db is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Personal settings are unavailable right now.",
+                )
+                return
+            trigger = _trigger_id(command)
+            if client is None or trigger is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Couldn't open settings. Try `/pbot settings` again.",
+                )
+                return
+            account_owner = await owner(db, team, user, create=False)
+            zone = await _timezone_for(db, account_owner)
+            await client.views_open(
+                trigger_id=trigger,
+                view=settings_modal_view(team, user, zone),
+            )
+            return
+        if route == "today":
+            await ack()
+            if db is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Personal tasks are unavailable right now.",
+                )
+                return
+            account_owner = await owner(db, team, user, create=False)
+            zone = await _timezone_for(db, account_owner)
+            if account_owner is None or zone is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=TIMEZONE_REQUIRED_MESSAGE,
+                )
+                return
+            try:
+                rows, current_page, has_more = await asyncio.to_thread(
+                    view_page,
+                    db,
+                    account_owner,
+                    VIEW_TODAY,
+                    0,
+                    timezone=zone,
+                )
+            except TimezoneRequiredError:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=TIMEZONE_REQUIRED_MESSAGE,
+                )
+                return
+            blocks = todo_blocks(
+                rows,
+                source=SOURCE_LIST,
+                page=current_page,
+                has_more=has_more,
+                view_filter=VIEW_TODAY,
+            )[:MAX_MESSAGE_BLOCKS]
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Your tasks due today.",
+                blocks=blocks,
+            )
             return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
         await ack(
@@ -315,6 +626,7 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         await ack()
         await _capture_and_confirm(
             db,
+            client,
             team,
             user,
             title,
@@ -358,6 +670,176 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         if client is not None:
             await publish_home(client, db, team, user)
 
+    @app.view(MODAL_SETTINGS)
+    async def handle_settings_modal_submit(ack, view, context, client=None) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_settings_modal_metadata(raw_metadata)
+        if metadata is None or metadata != (team, user):
+            await ack()
+            return
+        raw_timezone = submitted_timezone(view).strip()
+        resolved = resolve_timezone(raw_timezone)
+        if resolved is None:
+            await ack(
+                response_action="errors",
+                errors={SETTINGS_TIMEZONE_BLOCK_ID: SETTINGS_TIMEZONE_ERROR},
+            )
+            return
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=True)
+        try:
+            await asyncio.to_thread(
+                save_timezone,
+                db,
+                account_owner,
+                resolved,
+            )
+        except (TodoValidationError, ValueError):
+            return
+        if client is not None:
+            await publish_home(client, db, team, user)
+
+    @app.view(MODAL_EDIT_TODO)
+    async def handle_edit_modal_submit(ack, view, context, client=None) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_task_modal_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        fields = submitted_edit_fields(view)
+        errors = validate_edit_fields(
+            fields["title"],
+            fields["body"],
+            fields["status"],
+        )
+        due_error = validate_due_fields(fields["due_date"], fields["due_time"])
+        if due_error is not None:
+            errors[DUE_DATE_BLOCK_ID] = due_error
+        if errors:
+            await ack(response_action="errors", errors=errors)
+            return
+        if db is None:
+            await ack()
+            return
+        account_owner = await owner(db, team, user, create=False)
+        row = None
+        if account_owner is not None:
+            row = await asyncio.to_thread(
+                owned_task,
+                db,
+                account_owner,
+                metadata["task"],
+                metadata["revision"],
+            )
+        if row is None:
+            await ack(
+                response_action="errors",
+                errors={EDIT_TITLE_BLOCK_ID: STALE_TASK_ERROR},
+            )
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
+                    view_filter=metadata["filter"],
+                )
+            return
+        due_at = None
+        if fields["due_date"] or fields["due_time"]:
+            zone = await _timezone_for(db, account_owner)
+            due_at, due_error = parse_local_due(
+                fields["due_date"],
+                fields["due_time"],
+                zone,
+            )
+            if due_error is not None:
+                await ack(
+                    response_action="errors",
+                    errors={DUE_DATE_BLOCK_ID: due_error},
+                )
+                return
+        await ack()
+        try:
+            await asyncio.to_thread(
+                edit_personal_task,
+                db,
+                account_owner,
+                metadata["task"],
+                metadata["revision"],
+                title=fields["title"],
+                body=fields["body"],
+                due_at=due_at,
+                status=fields["status"],
+            )
+        except TodoValidationError:
+            pass
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
+                view_filter=metadata["filter"],
+            )
+
+    @app.view(MODAL_DELETE_TODO)
+    async def handle_delete_modal_submit(ack, view, context, client=None) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_task_modal_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        if db is None:
+            await ack()
+            return
+        account_owner = await owner(db, team, user, create=False)
+        row = None
+        if account_owner is not None:
+            row = await asyncio.to_thread(
+                owned_task,
+                db,
+                account_owner,
+                metadata["task"],
+                metadata["revision"],
+            )
+        await ack()
+        if row is not None:
+            try:
+                await asyncio.to_thread(
+                    delete_personal_task,
+                    db,
+                    account_owner,
+                    metadata["task"],
+                    metadata["revision"],
+                )
+            except TodoValidationError:
+                pass
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
+                view_filter=metadata["filter"],
+            )
+
     @app.action(ACTION_COMPLETE_TODO)
     async def handle_complete_todo(
         ack,
@@ -371,12 +853,12 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         if db is None:
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
-        parsed = parse_complete_action(raw_value)
+        parsed = parse_task_action_value(raw_value)
         if parsed is None:
             if client is not None:
                 await publish_home(client, db, team, user)
             return
-        todo_id, revision, page, source = parsed
+        todo_id, revision, page, source, view_filter = parsed
         account_owner = await owner(db, team, user, create=False)
         if account_owner is not None:
             try:
@@ -389,16 +871,114 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 )
             except TodoValidationError:
                 pass
-        if client is not None:
-            await publish_home(
-                client,
-                db,
-                team,
-                user,
-                page=page if source == SOURCE_HOME else 0,
-            )
-        if source == SOURCE_LIST:
-            await _refresh_list(db, account_owner, page, respond)
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=view_filter,
+            respond=respond,
+        )
+
+    @app.action(ACTION_REOPEN_TODO)
+    async def handle_reopen_todo(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_task_action_value(raw_value)
+        if parsed is None:
+            if client is not None:
+                await publish_home(client, db, team, user)
+            return
+        todo_id, revision, page, source, view_filter = parsed
+        account_owner = await owner(db, team, user, create=False)
+        if account_owner is not None:
+            try:
+                await asyncio.to_thread(
+                    reopen_personal,
+                    db,
+                    account_owner,
+                    todo_id,
+                    revision,
+                )
+            except TodoValidationError:
+                pass
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=view_filter,
+            respond=respond,
+        )
+
+    @app.action(ACTION_EDIT_TODO)
+    async def handle_edit_todo(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _open_task_modal(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            kind="edit",
+            raw_value=raw_value,
+            body=body,
+            respond=respond,
+        )
+
+    @app.action(ACTION_DELETE_TODO)
+    async def handle_delete_todo(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _open_task_modal(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            kind="delete",
+            raw_value=raw_value,
+            body=body,
+            respond=respond,
+        )
 
     @app.action(ACTION_PREV_PAGE)
     @app.action(ACTION_NEXT_PAGE)
@@ -414,17 +994,59 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         if db is None:
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
-        parsed = parse_page_action(raw_value)
+        parsed = parse_page_navigation(raw_value)
         if parsed is None:
-            page, source = 0, SOURCE_HOME
+            page, source, view_filter = 0, SOURCE_HOME, VIEW_ALL
         else:
-            page, source = parsed
-        account_owner = await owner(db, team, user, create=False)
+            page, source, view_filter = parsed
         if source == SOURCE_HOME:
             if client is not None:
-                await publish_home(client, db, team, user, page=page)
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    page=page,
+                    view_filter=view_filter,
+                )
             return
-        await _refresh_list(db, account_owner, page, respond)
+        account_owner = await owner(db, team, user, create=False)
+        await _refresh_list(db, account_owner, page, respond, view_filter)
+
+    @app.action(ACTION_FILTER_ALL)
+    @app.action(ACTION_FILTER_TODAY)
+    @app.action(ACTION_FILTER_OVERDUE)
+    @app.action(ACTION_FILTER_COMPLETED)
+    async def handle_filter_todos(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_filter_action(raw_value)
+        if parsed is None:
+            view_filter, page, source = VIEW_ALL, 0, SOURCE_HOME
+        else:
+            view_filter, page, source = parsed
+        if source == SOURCE_HOME:
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    page=page,
+                    view_filter=view_filter,
+                )
+            return
+        account_owner = await owner(db, team, user, create=False)
+        await _refresh_list(db, account_owner, page, respond, view_filter)
 
     @app.event("app_home_opened")
     async def handle_app_home_opened(context, client) -> None:
