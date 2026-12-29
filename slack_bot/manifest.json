@@ -25,7 +25,7 @@
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
         "description": "Manage personal todos",
-        "usage_hint": "add [title] | list | today | settings | help",
+        "usage_hint": "add [title] | list | lists | today | settings | help",
         "should_escape": false
       }
     ]
