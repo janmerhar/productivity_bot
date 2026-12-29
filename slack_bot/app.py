@@ -4,11 +4,13 @@ import asyncio
 import logging
 
 from pymongo import MongoClient
+from pymongo.database import Database
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
+from slack_bot.identity import owner, verified_slack_identity
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +28,14 @@ def configure_logging() -> None:
     logging.getLogger("aiohttp").setLevel(logging.WARNING)
 
 
-def create_app(settings: SlackSettings) -> AsyncApp:
+def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
     app = AsyncApp(token=settings.slack_bot_token.get_secret_value())
 
     @app.event("app_home_opened")
-    async def handle_app_home_opened() -> None:
+    async def handle_app_home_opened(context) -> None:
+        team, user = verified_slack_identity(context)
+        if db is not None:
+            await owner(db, team, user, create=False)
         # Home rendering is implemented in a follow-up ticket.
         return None
 
@@ -43,8 +48,8 @@ async def main() -> None:
     handler: AsyncSocketModeHandler | None = None
     try:
         # Resolve the shared database early; later handlers reuse this client.
-        mongo_client.get_default_database(DEFAULT_MONGO_DB)
-        app = create_app(settings)
+        db = mongo_client.get_default_database(DEFAULT_MONGO_DB)
+        app = create_app(settings, db)
         handler = AsyncSocketModeHandler(app, settings.slack_app_token.get_secret_value())
         logger.info("Slack bot starting")
         await handler.start_async()
