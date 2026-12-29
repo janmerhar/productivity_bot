@@ -12,12 +12,20 @@
       "display_name": "Productivity Bot",
       "always_online": true
     },
+    "shortcuts": [
+      {
+        "name": "Add to Personal Todo",
+        "callback_id": "add_personal_todo",
+        "description": "Save a message as a private personal task",
+        "type": "message"
+      }
+    ],
     "slash_commands": [
       {
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
-        "description": "Show Productivity Bot help",
-        "usage_hint": "help",
+        "description": "Manage personal todos",
+        "usage_hint": "add [title] | list | help",
         "should_escape": false
       }
     ]
