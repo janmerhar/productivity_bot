@@ -25,6 +25,42 @@ from slack_bot.home import (
     submitted_timezone,
 )
 from slack_bot.identity import owner, verified_slack_identity
+from slack_bot.lists import (
+    ACTION_CLEAR_LIST,
+    ACTION_CREATE_LIST,
+    ACTION_DELETE_LIST,
+    ACTION_NEXT_LIST_PAGE,
+    ACTION_PREV_LIST_PAGE,
+    ACTION_RENAME_LIST,
+    LIST_NAME_BLOCK_ID,
+    LIST_NAME_ERROR,
+    LIST_NOT_FOUND_ERROR,
+    MODAL_CONFIRM_LIST,
+    MODAL_CREATE_LIST,
+    MODAL_MOVE_TODO,
+    MODAL_RENAME_LIST,
+    confirmation_modal_view,
+    confirmation_target,
+    confirm_list_removal,
+    create_list_modal_view,
+    create_personal_list,
+    is_valid_list_name,
+    list_blocks_for,
+    list_error_message,
+    move_personal_task,
+    move_task_and_destinations,
+    move_todo_modal_view,
+    parse_confirm_list_metadata,
+    parse_create_list_metadata,
+    parse_list_action_value,
+    parse_list_page_action,
+    parse_rename_list_metadata,
+    rename_list_modal_view,
+    rename_list_target,
+    rename_personal_list,
+    submitted_list_name,
+    submitted_move_destination,
+)
 from slack_bot.todos import (
     ACTION_COMPLETE_TODO,
     ACTION_DELETE_TODO,
@@ -36,6 +72,7 @@ from slack_bot.todos import (
     ACTION_NEXT_PAGE,
     ACTION_PREV_PAGE,
     ACTION_REOPEN_TODO,
+    ACTION_MOVE_TODO,
     DUE_DATE_BLOCK_ID,
     EDIT_TITLE_BLOCK_ID,
     MODAL_ADD_TODO,
@@ -85,8 +122,8 @@ MAX_MESSAGE_BLOCKS = 50
 
 HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
-    "/pbot today, or /pbot settings. Use the Add to Personal Todo message "
-    "shortcut. Open App Home for your private dashboard."
+    "/pbot lists, /pbot today, or /pbot settings. Use the Add to Personal Todo "
+    "message shortcut. Open App Home for your private dashboard."
 )
 
 
@@ -129,6 +166,7 @@ def _help_blocks() -> list[dict]:
                     "- `/pbot help` - Show this help.\n"
                     "- `/pbot add [title]` - Add a personal task; omit the title to open a form.\n"
                     "- `/pbot list` - Open your private personal-task list.\n"
+                    "- `/pbot lists` - Browse, create, rename, clear, or delete your personal lists.\n"
                     "- `/pbot today` - Show tasks due today in your saved timezone.\n"
                     "- `/pbot settings` - Set your personal timezone.\n"
                     "Message shortcut: **Add to Personal Todo**.\n"
@@ -353,6 +391,170 @@ async def _refresh_task_views(
         await _refresh_list(db, account_owner, page, respond, selected)
 
 
+async def _send_lists(
+    db: Database | None,
+    account_owner,
+    page: int,
+    respond,
+    *,
+    replace: bool = False,
+) -> None:
+    blocks = await asyncio.to_thread(list_blocks_for, db, account_owner, page)
+    payload = {
+        "response_type": "ephemeral",
+        "text": "Your personal lists.",
+        "blocks": blocks,
+    }
+    if replace:
+        payload["replace_original"] = True
+    await _respond_private(respond, **payload)
+
+
+async def _open_list_confirmation(
+    db: Database,
+    client,
+    team: str,
+    user: str,
+    account_owner,
+    raw_value: object,
+    body,
+    respond,
+    *,
+    delete: bool,
+) -> None:
+    parsed = parse_list_action_value(raw_value)
+    page = parsed[2] if parsed is not None else 0
+    if parsed is None or account_owner is None:
+        await _send_lists(db, account_owner, page, respond, replace=True)
+        return
+    list_id, revision, page = parsed
+    try:
+        summary = await asyncio.to_thread(
+            confirmation_target,
+            db,
+            account_owner,
+            list_id,
+            revision,
+            delete=delete,
+        )
+    except TodoValidationError:
+        await _send_lists(db, account_owner, page, respond, replace=True)
+        return
+    trigger = _trigger_id(body)
+    if client is None or trigger is None:
+        await _send_lists(db, account_owner, page, respond, replace=True)
+        return
+    await client.views_open(
+        trigger_id=trigger,
+        view=confirmation_modal_view(
+            team, user, summary, page=page, delete=delete
+        ),
+    )
+
+
+async def _open_rename_list(
+    db: Database,
+    client,
+    team: str,
+    user: str,
+    account_owner,
+    raw_value: object,
+    body,
+    respond,
+) -> None:
+    parsed = parse_list_action_value(raw_value)
+    page = parsed[2] if parsed is not None else 0
+    if parsed is None or account_owner is None:
+        await _send_lists(db, account_owner, page, respond, replace=True)
+        return
+    list_id, _, page = parsed
+    try:
+        summary = await asyncio.to_thread(
+            rename_list_target, db, account_owner, list_id
+        )
+    except TodoValidationError:
+        await _send_lists(db, account_owner, page, respond, replace=True)
+        return
+    trigger = _trigger_id(body)
+    if client is None or trigger is None:
+        await _send_lists(db, account_owner, page, respond, replace=True)
+        return
+    await client.views_open(
+        trigger_id=trigger,
+        view=rename_list_modal_view(
+            team, user, summary.id, summary.name, page=page
+        ),
+    )
+
+
+async def _open_move_modal(
+    db: Database,
+    client,
+    team: str,
+    user: str,
+    account_owner,
+    raw_value: object,
+    body,
+    respond,
+) -> None:
+    parsed = parse_task_action_value(raw_value)
+    if parsed is None:
+        if client is not None:
+            await publish_home(client, db, team, user)
+        return
+    todo_id, revision, page, source, selected = parsed
+    loaded = None
+    if account_owner is not None:
+        loaded = await asyncio.to_thread(
+            move_task_and_destinations,
+            db,
+            account_owner,
+            todo_id,
+            revision,
+        )
+    if loaded is None:
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=selected,
+            respond=respond,
+        )
+        return
+    item, destinations = loaded
+    trigger = _trigger_id(body)
+    if client is None or trigger is None:
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=selected,
+            respond=respond,
+        )
+        return
+    await client.views_open(
+        trigger_id=trigger,
+        view=move_todo_modal_view(
+            team,
+            user,
+            item,
+            destinations,
+            revision=revision,
+            page=page,
+            source=source,
+            view_filter=selected,
+        ),
+    )
+
+
 async def _open_task_modal(
     db: Database,
     client,
@@ -514,6 +716,18 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 return
             account_owner = await owner(db, team, user, create=False)
             await _refresh_list(db, account_owner, 0, respond, VIEW_ALL)
+            return
+        if route == "lists":
+            await ack()
+            if db is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Personal lists are unavailable right now.",
+                )
+                return
+            account_owner = await owner(db, team, user, create=False)
+            await _send_lists(db, account_owner, 0, respond)
             return
         if route == "settings":
             await ack()
@@ -840,6 +1054,187 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 view_filter=metadata["filter"],
             )
 
+    @app.view(MODAL_CREATE_LIST)
+    async def handle_create_list_modal_submit(
+        ack, view, context, client=None, respond=None
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_create_list_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        name = submitted_list_name(view)
+        if not is_valid_list_name(name):
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: LIST_NAME_ERROR},
+            )
+            return
+        if db is None:
+            await ack()
+            return
+        account_owner = await owner(db, team, user, create=True)
+        try:
+            await asyncio.to_thread(create_personal_list, db, account_owner, name)
+        except TodoValidationError as exc:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: list_error_message(exc)},
+            )
+            return
+        await ack()
+        if client is not None:
+            await publish_home(client, db, team, user)
+        if respond is not None:
+            await _send_lists(
+                db, account_owner, metadata["page"], respond, replace=True
+            )
+
+    @app.view(MODAL_RENAME_LIST)
+    async def handle_rename_list_modal_submit(
+        ack, view, context, client=None, respond=None
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_rename_list_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        name = submitted_list_name(view)
+        if not is_valid_list_name(name):
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: LIST_NAME_ERROR},
+            )
+            return
+        if db is None:
+            await ack()
+            return
+        account_owner = await owner(db, team, user, create=False)
+        if account_owner is None:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: LIST_NOT_FOUND_ERROR},
+            )
+            return
+        try:
+            await asyncio.to_thread(
+                rename_personal_list,
+                db,
+                account_owner,
+                metadata["list"],
+                name,
+            )
+        except TodoValidationError as exc:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: list_error_message(exc)},
+            )
+            return
+        await ack()
+        if client is not None:
+            await publish_home(client, db, team, user)
+        if respond is not None:
+            await _send_lists(
+                db, account_owner, metadata["page"], respond, replace=True
+            )
+
+    @app.view(MODAL_CONFIRM_LIST)
+    async def handle_confirm_list_modal_submit(
+        ack, view, context, client=None, respond=None
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_confirm_list_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        if account_owner is not None:
+            try:
+                await asyncio.to_thread(
+                    confirm_list_removal,
+                    db,
+                    account_owner,
+                    metadata["list"],
+                    metadata["revision"],
+                    delete=metadata["delete"],
+                )
+            except TodoValidationError:
+                pass
+        if client is not None:
+            await publish_home(client, db, team, user)
+        if respond is not None:
+            await _send_lists(
+                db, account_owner, metadata["page"], respond, replace=True
+            )
+
+    @app.view(MODAL_MOVE_TODO)
+    async def handle_move_todo_modal_submit(
+        ack, view, context, client=None, respond=None
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_task_modal_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        destination_id = submitted_move_destination(view)
+        if db is None:
+            await ack()
+            return
+        await ack()
+        account_owner = await owner(db, team, user, create=False)
+        if destination_id is not None and account_owner is not None:
+            try:
+                await asyncio.to_thread(
+                    move_personal_task,
+                    db,
+                    account_owner,
+                    metadata["task"],
+                    metadata["revision"],
+                    destination_id,
+                )
+            except TodoValidationError:
+                pass
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
+                view_filter=metadata["filter"],
+            )
+        if respond is not None and metadata["source"] == SOURCE_LIST:
+            await _refresh_list(
+                db,
+                account_owner,
+                metadata["page"],
+                respond,
+                metadata["filter"],
+            )
+
     @app.action(ACTION_COMPLETE_TODO)
     async def handle_complete_todo(
         ack,
@@ -1047,6 +1442,157 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             return
         account_owner = await owner(db, team, user, create=False)
         await _refresh_list(db, account_owner, page, respond, view_filter)
+
+    @app.action(ACTION_MOVE_TODO)
+    async def handle_move_todo(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        account_owner = await owner(db, team, user, create=False)
+        await _open_move_modal(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            raw_value,
+            body,
+            respond,
+        )
+
+    @app.action(ACTION_CREATE_LIST)
+    async def handle_create_list(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed_page = parse_list_page_action(raw_value)
+        page = 0 if parsed_page is None else parsed_page
+        trigger = _trigger_id(body)
+        if client is None or trigger is None:
+            if db is not None:
+                account_owner = await owner(db, team, user, create=False)
+                await _send_lists(db, account_owner, page, respond, replace=True)
+            return
+        await client.views_open(
+            trigger_id=trigger,
+            view=create_list_modal_view(team, user, page),
+        )
+
+    @app.action(ACTION_RENAME_LIST)
+    async def handle_rename_list(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        account_owner = await owner(db, team, user, create=False)
+        await _open_rename_list(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            raw_value,
+            body,
+            respond,
+        )
+
+    @app.action(ACTION_CLEAR_LIST)
+    async def handle_clear_list(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        account_owner = await owner(db, team, user, create=False)
+        await _open_list_confirmation(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            raw_value,
+            body,
+            respond,
+            delete=False,
+        )
+
+    @app.action(ACTION_DELETE_LIST)
+    async def handle_delete_list(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        account_owner = await owner(db, team, user, create=False)
+        await _open_list_confirmation(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            raw_value,
+            body,
+            respond,
+            delete=True,
+        )
+
+    @app.action(ACTION_PREV_LIST_PAGE)
+    @app.action(ACTION_NEXT_LIST_PAGE)
+    async def handle_page_lists(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed_page = parse_list_page_action(raw_value)
+        page = 0 if parsed_page is None else parsed_page
+        account_owner = await owner(db, team, user, create=False)
+        await _send_lists(db, account_owner, page, respond, replace=True)
 
     @app.event("app_home_opened")
     async def handle_app_home_opened(context, client) -> None:
