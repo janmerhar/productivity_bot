@@ -35,6 +35,7 @@ from slack_bot.home import (
     settings_modal_view,
     submitted_timezone,
     VIEW_HABITS,
+    VIEW_TIMER,
     VIEW_TODOS,
 )
 from slack_bot.habits import (
@@ -122,6 +123,32 @@ from slack_bot.reminders import (
     submitted_reminder_fields,
     validate_pause_fields,
     validate_reminder_fields,
+)
+from slack_bot.pomodoro import (
+    ACTION_AUTO_CYCLE_TIMER,
+    ACTION_EXTEND_TIMER,
+    ACTION_PAUSE_TIMER,
+    ACTION_RESTART_TIMER,
+    ACTION_RESUME_TIMER,
+    ACTION_STOP_TIMER,
+    ACTION_TIMER_REFRESH,
+    CYCLE_BLOCK_ID,
+    FOCUS_MINUTES_ACTION_ID,
+    BREAK_MINUTES_ACTION_ID,
+    MODAL_CONFIGURE_CYCLE,
+    SHORTCUT_START_POMODORO,
+    SlackPomodoroError,
+    TIMER_ERROR,
+    apply_auto_cycle,
+    apply_transition,
+    cycle_modal_view,
+    ensure_pomodoro_indexes,
+    get_timer,
+    parse_timer_action,
+    parse_timer_metadata,
+    start as start_pomodoro,
+    submitted_cycle_fields,
+    timer_blocks,
 )
 from slack_bot.lists import (
     ACTION_CLEAR_LIST,
@@ -224,9 +251,11 @@ MAX_MESSAGE_BLOCKS = 50
 
 HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
-    "/pbot lists, /pbot today, /pbot remind [text], /pbot reminders, or "
-    "/pbot habits, /pbot settings. Use the Add to Personal Todo or Create "
-    "Reminder message shortcut. Open App Home for your private dashboard."
+    "/pbot lists, /pbot today, /pbot remind [text], /pbot reminders, "
+    "/pbot habits, /pbot focus [minutes], /pbot break [minutes], "
+    "/pbot timer, or /pbot settings. Use the Add to Personal Todo, "
+    "Create Reminder, or Start Pomodoro message shortcut. Open App Home "
+    "for your private dashboard."
 )
 
 
@@ -274,8 +303,11 @@ def _help_blocks() -> list[dict]:
                     "- `/pbot remind [text]` - Schedule a private one-time or repeating reminder.\n"
                     "- `/pbot reminders` - Show, edit, pause, resume, duplicate, or delete reminders.\n"
                     "- `/pbot habits` - Manage private habits and daily check-ins.\n"
+                    "- `/pbot focus [minutes]` - Start a private focus timer (default 30).\n"
+                    "- `/pbot break [minutes]` - Start a private break timer (default 5).\n"
+                    "- `/pbot timer` - Show your private Pomodoro timer card.\n"
                     "- `/pbot settings` - Set your personal timezone.\n"
-                    "Message shortcuts: **Add to Personal Todo** and **Create Reminder**.\n"
+                    "Message shortcuts: **Add to Personal Todo**, **Create Reminder**, and **Start Pomodoro**.\n"
                     "Open the App Home tab for your private dashboard."
                 ),
             },
@@ -1075,6 +1107,175 @@ async def _refresh_habit_detail_or_list(
         )
 
 
+def _command_minutes(text: str) -> int | None:
+    value = text.strip()
+    if not value:
+        return None
+    if not value.isascii() or not value.isdigit():
+        raise SlackPomodoroError(TIMER_ERROR)
+    minutes = int(value)
+    if minutes <= 0:
+        raise SlackPomodoroError(TIMER_ERROR)
+    return minutes
+
+
+async def _send_timer_card(
+    db: Database | None,
+    team: str,
+    user: str,
+    account_owner,
+    respond,
+    *,
+    replace: bool = False,
+    client=None,
+    body=None,
+) -> None:
+    if db is None or account_owner is None:
+        timer = {"state": "empty"}
+    else:
+        zone = await asyncio.to_thread(
+            habit_saved_timezone, db, account_owner
+        )
+        timer = await asyncio.to_thread(
+            get_timer,
+            db,
+            team,
+            account_owner,
+            now=slack_delivery.current_utc(),
+            timezone=zone,
+        )
+    container = body.get("container") if isinstance(body, dict) else None
+    from_home = isinstance(container, dict) and container.get("type") == "view"
+    if from_home and client is not None and db is not None:
+        await publish_home(client, db, team, user, section=VIEW_TIMER)
+        return
+    blocks = timer_blocks(timer, team=team, user=user)
+    if respond is not None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            replace_original=replace,
+            text="Your private Pomodoro timer.",
+            blocks=blocks,
+        )
+    elif client is not None and db is not None:
+        await publish_home(client, db, team, user, section=VIEW_TIMER)
+
+
+async def _start_timer_and_respond(
+    db: Database | None,
+    team: str,
+    user: str,
+    request_id: str | None,
+    mode: str,
+    minutes: int | None,
+    respond,
+) -> None:
+    if db is None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text="Pomodoro timers are unavailable right now.",
+        )
+        return
+    if request_id is None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text="Couldn't start the timer. Try again.",
+        )
+        return
+    account_owner = await owner(db, team, user, create=True)
+    try:
+        timer = await asyncio.to_thread(
+            start_pomodoro,
+            db,
+            team,
+            account_owner,
+            user,
+            request_id,
+            mode,
+            minutes,
+            slack_delivery.current_utc(),
+        )
+    except SlackPomodoroError as exc:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=str(exc),
+        )
+        return
+    await _respond_private(
+        respond,
+        response_type="ephemeral",
+        text="Your private Pomodoro timer.",
+        blocks=timer_blocks(timer, team=team, user=user),
+    )
+
+
+async def _transition_timer_and_respond(
+    db: Database | None,
+    client,
+    team: str,
+    user: str,
+    parsed: dict | None,
+    action: str,
+    respond,
+    body,
+    *,
+    minutes: int | None = None,
+) -> None:
+    if db is None:
+        return
+    account_owner = await owner(db, team, user, create=False)
+    if (
+        parsed is None
+        or parsed["team"] != team
+        or parsed["user"] != user
+        or account_owner is None
+    ):
+        await _send_timer_card(
+            db,
+            team,
+            user,
+            account_owner,
+            respond,
+            replace=True,
+            client=client,
+            body=body,
+        )
+        return
+    zone = await asyncio.to_thread(
+        habit_saved_timezone, db, account_owner
+    )
+    try:
+        await asyncio.to_thread(
+            apply_transition,
+            db,
+            team,
+            account_owner,
+            action,
+            session_id=parsed["session_id"],
+            phase_id=parsed["phase_id"],
+            revision=parsed["revision"],
+            now=slack_delivery.current_utc(),
+            minutes=minutes,
+            timezone=zone,
+        )
+    except SlackPomodoroError:
+        pass
+    await _send_timer_card(
+        db,
+        team,
+        user,
+        account_owner,
+        respond,
+        replace=True,
+        client=client,
+        body=body,
+    )
+
+
 def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
     app = AsyncApp(token=settings.slack_bot_token.get_secret_value())
 
@@ -1298,6 +1499,43 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 respond,
             )
             return
+        if route in ("focus", "break"):
+            try:
+                minutes = _command_minutes(title)
+            except SlackPomodoroError as exc:
+                await ack(response_type="ephemeral", text=str(exc))
+                return
+            await ack()
+            trigger_id = command.get("trigger_id") if isinstance(command, dict) else None
+            request_id = _slack_request_id(team, user, trigger_id)
+            await _start_timer_and_respond(
+                db,
+                team,
+                user,
+                request_id,
+                route,
+                minutes,
+                respond,
+            )
+            return
+        if route == "timer":
+            await ack()
+            if db is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Pomodoro timers are unavailable right now.",
+                )
+                return
+            account_owner = await owner(db, team, user, create=False)
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+            )
+            return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
         await ack(
             response_type="ephemeral",
@@ -1399,6 +1637,31 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 zone,
                 title=title,
             ),
+        )
+
+    @app.shortcut(SHORTCUT_START_POMODORO)
+    async def handle_start_pomodoro_shortcut(
+        ack,
+        shortcut,
+        context,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        trigger_id = (
+            shortcut.get("trigger_id")
+            if isinstance(shortcut, dict)
+            else None
+        )
+        request_id = _slack_request_id(team, user, trigger_id)
+        await _start_timer_and_respond(
+            db,
+            team,
+            user,
+            request_id,
+            "focus",
+            None,
+            respond,
         )
 
     @app.view(MODAL_ADD_TODO)
@@ -1509,6 +1772,14 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             )
         except (TodoValidationError, ValueError):
             return
+        try:
+            await asyncio.to_thread(
+                slack_delivery.repair_habit_jobs,
+                db,
+                now=slack_delivery.current_utc(),
+            )
+        except Exception:
+            pass
         if client is not None:
             await publish_home(client, db, team, user)
 
@@ -3519,6 +3790,285 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 habit_id=metadata["habit"],
             )
 
+    @app.action(ACTION_TIMER_REFRESH)
+    async def handle_refresh_timer(
+        ack,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        await _send_timer_card(
+            db,
+            team,
+            user,
+            account_owner,
+            respond,
+            replace=True,
+            client=client,
+            body=body,
+        )
+
+    @app.action(ACTION_PAUSE_TIMER)
+    async def handle_pause_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _transition_timer_and_respond(
+            db,
+            client,
+            team,
+            user,
+            parse_timer_action(raw_value),
+            "pause",
+            respond,
+            body,
+        )
+
+    @app.action(ACTION_RESUME_TIMER)
+    async def handle_resume_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _transition_timer_and_respond(
+            db,
+            client,
+            team,
+            user,
+            parse_timer_action(raw_value),
+            "resume",
+            respond,
+            body,
+        )
+
+    @app.action(ACTION_EXTEND_TIMER)
+    async def handle_extend_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _transition_timer_and_respond(
+            db,
+            client,
+            team,
+            user,
+            parse_timer_action(raw_value),
+            "extend",
+            respond,
+            body,
+            minutes=5,
+        )
+
+    @app.action(ACTION_STOP_TIMER)
+    async def handle_stop_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _transition_timer_and_respond(
+            db,
+            client,
+            team,
+            user,
+            parse_timer_action(raw_value),
+            "stop",
+            respond,
+            body,
+        )
+
+    @app.action(ACTION_RESTART_TIMER)
+    async def handle_restart_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        await _transition_timer_and_respond(
+            db,
+            client,
+            team,
+            user,
+            parse_timer_action(raw_value),
+            "restart",
+            respond,
+            body,
+        )
+
+    @app.action(ACTION_AUTO_CYCLE_TIMER)
+    async def handle_auto_cycle_timer(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_timer_action(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+            or account_owner is None
+        ):
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+            )
+            return
+        zone = await asyncio.to_thread(
+            habit_saved_timezone, db, account_owner
+        )
+        timer = await asyncio.to_thread(
+            get_timer,
+            db,
+            team,
+            account_owner,
+            now=slack_delivery.current_utc(),
+            timezone=zone,
+        )
+        trigger_id = _trigger_id(body)
+        if (
+            timer.get("session_id") != parsed["session_id"]
+            or timer.get("phase_id") != parsed["phase_id"]
+            or timer.get("revision") != parsed["revision"]
+            or client is None
+            or trigger_id is None
+        ):
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+            )
+            return
+        await client.views_open(
+            trigger_id=trigger_id,
+            view=cycle_modal_view(team, user, timer),
+        )
+
+    @app.view(MODAL_CONFIGURE_CYCLE)
+    async def handle_configure_cycle_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_timer_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        enabled, focus_raw, break_raw = submitted_cycle_fields(view)
+        errors: dict[str, str] = {}
+        try:
+            focus_minutes = _command_minutes(focus_raw)
+            if focus_minutes is None:
+                raise SlackPomodoroError(TIMER_ERROR)
+        except SlackPomodoroError:
+            focus_minutes = None
+            errors["pomodoro_focus_minutes_block"] = TIMER_ERROR
+        try:
+            break_minutes = _command_minutes(break_raw)
+            if break_minutes is None:
+                raise SlackPomodoroError(TIMER_ERROR)
+        except SlackPomodoroError:
+            break_minutes = None
+            errors["pomodoro_break_minutes_block"] = TIMER_ERROR
+        if errors:
+            await ack(response_action="errors", errors=errors)
+            return
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        if account_owner is not None:
+            zone = await asyncio.to_thread(
+                habit_saved_timezone, db, account_owner
+            )
+            try:
+                await asyncio.to_thread(
+                    apply_auto_cycle,
+                    db,
+                    team,
+                    account_owner,
+                    session_id=metadata["session_id"],
+                    phase_id=metadata["phase_id"],
+                    revision=metadata["revision"],
+                    enabled=enabled,
+                    focus_minutes=focus_minutes,
+                    break_minutes=break_minutes,
+                    now=slack_delivery.current_utc(),
+                    timezone=zone,
+                )
+            except SlackPomodoroError:
+                pass
+        if client is not None:
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                None,
+                client=client,
+            )
+
     @app.action(ACTION_HOME_TODOS)
     async def handle_home_todos(
         ack,
@@ -3539,7 +4089,9 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         team, user = verified_slack_identity(context)
         await ack()
         if db is not None and client is not None:
-            await publish_home(client, db, team, user)
+            await publish_home(
+                client, db, team, user, section=VIEW_TIMER
+            )
 
     @app.event("app_home_opened")
     async def handle_app_home_opened(context, client) -> None:
@@ -3561,6 +4113,7 @@ async def main() -> None:
         await asyncio.to_thread(ensure_mcp_indexes, db)
         await asyncio.to_thread(ensure_delivery_indexes, db)
         await asyncio.to_thread(ensure_habit_indexes, db)
+        await asyncio.to_thread(ensure_pomodoro_indexes, db)
         app = create_app(settings, db)
         delivery_client = AsyncWebClient(
             token=settings.slack_bot_token.get_secret_value(),
