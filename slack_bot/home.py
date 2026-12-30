@@ -13,13 +13,13 @@ from services.timezone_settings import normalize_timezone, resolve_timezone
 from slack_bot.habits import (
     ACTION_SHOW_HABITS,
     get_habit as get_private_habit,
-    habit_action_value,
     habit_detail_blocks,
     habit_list_blocks,
     list_habits as list_private_habits,
     normalize_page as normalize_habit_page,
 )
 from slack_bot.identity import owner
+from slack_bot.pomodoro import peek_timer, timer_blocks
 from slack_bot.todos import (
     SOURCE_HOME,
     VIEW_ALL,
@@ -34,6 +34,7 @@ from slack_bot.todos import (
 MAX_HOME_BLOCKS = 100
 VIEW_TODOS = "todos"
 VIEW_HABITS = "habits"
+VIEW_TIMER = "timer"
 ACTION_HOME_TODOS = "show_home_todos"
 ACTION_HOME_TIMER = "show_home_timer"
 MODAL_SETTINGS = "settings_modal"
@@ -168,7 +169,7 @@ def home_navigation_blocks(active: str) -> list[dict]:
                 "style": "primary",
             }
         )
-    if active != "timer":
+    if active != VIEW_TIMER:
         elements.append(
             {
                 "type": "button",
@@ -204,6 +205,9 @@ async def publish_home(
             habit_page=habit_page,
             habit_id=habit_id,
         )
+        return
+    if section == VIEW_TIMER:
+        await _publish_timer_home(client, db, team, user)
         return
     selected = normalize_view_filter(view_filter)
     owner_id = await owner(db, team, user, create=False)
@@ -241,6 +245,29 @@ async def publish_home(
         timezone_missing=timezone_missing,
         timezone=zone,
     )
+    if owner_id is not None:
+        timer = await asyncio.to_thread(
+            peek_timer, db, team, owner_id, timezone=zone
+        )
+        if timer.get("state") == "empty":
+            timer_text = "*Pomodoro:* No active timer."
+        else:
+            timer_text = (
+                f"*Pomodoro:* {str(timer.get('mode') or 'focus').title()} "
+                f"is {timer.get('state')} with "
+                f"{int(timer.get('remaining_seconds') or 0)} seconds left."
+            )
+            if timer.get("local_end_at"):
+                timer_text += (
+                    f" Local end: {timer['local_end_at']} "
+                    f"({timer.get('timezone')})."
+                )
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": timer_text},
+            }
+        )
     blocks.extend(home_navigation_blocks(VIEW_TODOS))
     blocks = blocks[:MAX_HOME_BLOCKS]
     await client.views_publish(
@@ -300,5 +327,32 @@ async def _publish_habits_home(
     )
 
 
-def home_habit_action_value(user: str, page: int = 0) -> str:
-    return habit_action_value("", user, page=page)
+async def _publish_timer_home(
+    client,
+    db: Database,
+    team: str,
+    user: str,
+) -> None:
+    owner_id = (
+        await owner(db, team, user, create=False)
+        if db is not None
+        else None
+    )
+    zone = (
+        await asyncio.to_thread(saved_timezone, db, owner_id)
+        if db is not None and owner_id is not None
+        else None
+    )
+    timer = (
+        await asyncio.to_thread(
+            peek_timer, db, team, owner_id, timezone=zone
+        )
+        if db is not None and owner_id is not None
+        else {"state": "empty"}
+    )
+    blocks = timer_blocks(timer, team=team, user=user, home=True)
+    blocks.extend(home_navigation_blocks(VIEW_TIMER))
+    await client.views_publish(
+        user_id=user,
+        view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},
+    )

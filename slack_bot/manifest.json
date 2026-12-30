@@ -24,14 +24,20 @@
         "callback_id": "create_slack_reminder",
         "description": "Schedule a private reminder",
         "type": "message"
+      },
+      {
+        "name": "Start Pomodoro",
+        "callback_id": "start_slack_pomodoro",
+        "description": "Start a private focus timer",
+        "type": "message"
       }
     ],
     "slash_commands": [
       {
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
-        "description": "Manage private todos and reminders",
-        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | habits | settings | help",
+        "description": "Manage private todos, reminders, habits and timers",
+        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | habits | focus [minutes] | break [minutes] | timer | settings | help",
         "should_escape": false
       }
     ]
