@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 REMINDER_KIND = "standalone_reminder"
 TODO_KIND = "todo_due"
+HABIT_KIND = "habit_prompt"
+POMODORO_KIND = "pomodoro_completion"
 PAGE_SIZE = 5
 LEASE_SECONDS = 30
 REQUEST_TIMEOUT_SECONDS = 10
@@ -779,6 +781,284 @@ def repair_todo_jobs(db: Database, *, now: datetime | None = None) -> None:
             cancel_todo_jobs(db, todo_ids=[job.get("source_id")], now=now)
 
 
+def _habit_cron(reminder_time: str) -> dict:
+    hour, minute = (int(part) for part in reminder_time.split(":"))
+    return {"cron": f"{minute} {hour} * * *"}
+
+
+def cancel_habit_jobs(
+    db: Database,
+    habit_id: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    stamp = stored_utc(now) or current_utc()
+    db.slack_jobs.update_many(
+        {
+            "kind": HABIT_KIND,
+            "source_id": str(habit_id),
+            "status": {"$in": ["active", "paused", "leased"]},
+        },
+        {
+            "$set": {
+                "status": "cancelled",
+                "next_attempt_at": None,
+                "claim_token": None,
+                "lease_until": None,
+                "dispatch_state": None,
+                "updated_at": stamp,
+            }
+        },
+    )
+
+
+def _habit_next(
+    reminder_time: str,
+    zone_name: str,
+    after: datetime,
+) -> datetime | None:
+    schedule = {
+        **_habit_cron(reminder_time),
+        "timezone": zone_name,
+    }
+    try:
+        return next_occurrence(schedule, after)
+    except ReminderScheduleError:
+        return None
+
+
+def _habit_local_date(value: datetime, zone_name: str) -> str:
+    return value.astimezone(ZoneInfo(zone_name)).date().isoformat()
+
+
+def sync_habit_jobs(
+    db: Database,
+    *,
+    team: str,
+    account: ObjectId,
+    recipient: str,
+    habit: dict,
+    now: datetime | None = None,
+    suppress_today: bool = False,
+) -> dict | None:
+    from slack_bot import habits as slack_habits
+
+    stamp = stored_utc(now) or current_utc()
+    habit_id = str(habit.get("_id") or "")
+    if not ObjectId.is_valid(habit_id):
+        return None
+    current = db.habits.find_one(
+        {
+            "_id": ObjectId(habit_id),
+            "scope": "personal",
+            "user_id": account,
+            "account_id": account,
+        }
+    )
+    zone_name = slack_habits.saved_timezone(db, account)
+    reminder_time = (
+        current.get("reminder_time") if isinstance(current, dict) else None
+    )
+    normalized = None
+    if isinstance(reminder_time, str) and reminder_time and zone_name:
+        try:
+            normalized = slack_habits.parse_reminder_time(reminder_time)
+        except ValueError:
+            normalized = None
+    base = {
+        "kind": HABIT_KIND,
+        "team": team,
+        "source_id": habit_id,
+        "recipient": recipient,
+    }
+    if current is None or normalized is None or zone_name is None:
+        cancel_habit_jobs(db, habit_id, now=stamp)
+        return None
+    after = stamp
+    if suppress_today:
+        zone = ZoneInfo(zone_name)
+        local_today = stamp.astimezone(zone).date()
+        after = datetime.combine(
+            local_today + timedelta(days=1),
+            datetime.min.time(),
+            tzinfo=zone,
+        ).astimezone(UTC)
+    future = _habit_next(normalized, zone_name, after)
+    if future is None:
+        cancel_habit_jobs(db, habit_id, now=stamp)
+        return None
+    occurrence = _habit_local_date(future, zone_name)
+    identity = {**base, "occurrence_key": occurrence}
+    db.slack_jobs.update_many(
+        {
+            **base,
+            "status": {"$in": ["active", "paused", "leased"]},
+            "occurrence_key": {"$ne": occurrence},
+        },
+        {
+            "$set": {
+                "status": "cancelled",
+                "next_attempt_at": None,
+                "claim_token": None,
+                "lease_until": None,
+                "dispatch_state": None,
+                "updated_at": stamp,
+            }
+        },
+    )
+    fields = {
+        "team": team,
+        "kind": HABIT_KIND,
+        "account_id": account,
+        "recipient": recipient,
+        "source_id": habit_id,
+        "occurrence_key": occurrence,
+        "scheduled_at": future,
+        "next_attempt_at": future,
+        "reminder_time": normalized,
+        "timezone": zone_name,
+        "revision": current.get("revision", 0),
+        "updated_at": stamp,
+    }
+    existing = db.slack_jobs.find_one(identity)
+    if existing is None:
+        document = {
+            "_id": ObjectId(),
+            **fields,
+            "title": str(current.get("name") or "Habit"),
+            "status": "active",
+            "attempts": 0,
+            "claim_token": None,
+            "lease_until": None,
+            "dispatch_state": None,
+            "last_error": None,
+            "channel_id": None,
+            "message_ts": None,
+            "created_at": stamp,
+        }
+        try:
+            db.slack_jobs.insert_one(document)
+            return document
+        except DuplicateKeyError:
+            return db.slack_jobs.find_one(identity)
+    if (
+        existing.get("status") == "active"
+        and stored_utc(existing.get("scheduled_at")) == future
+        and existing.get("reminder_time") == normalized
+        and existing.get("timezone") == zone_name
+    ):
+        return existing
+    updated = db.slack_jobs.find_one_and_update(
+        {"_id": existing["_id"]},
+        {
+            "$set": {
+                **fields,
+                "title": str(current.get("name") or "Habit"),
+                "status": "active",
+                "attempts": 0,
+                "claim_token": None,
+                "lease_until": None,
+                "dispatch_state": None,
+                "last_error": None,
+                "channel_id": None,
+                "message_ts": None,
+            }
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    return updated
+
+
+def repair_habit_jobs(db: Database, *, now: datetime | None = None) -> None:
+    from slack_bot import habits as slack_habits
+
+    stamp = stored_utc(now) or current_utc()
+    for job in db.slack_jobs.find(
+        {
+            "kind": HABIT_KIND,
+            "status": {"$in": ["active", "paused", "leased"]},
+        }
+    ):
+        account = job.get("account_id")
+        habit_id = str(job.get("source_id") or "")
+        current = None
+        if isinstance(account, ObjectId) and ObjectId.is_valid(habit_id):
+            current = db.habits.find_one(
+                {
+                    "_id": ObjectId(habit_id),
+                    "scope": "personal",
+                    "user_id": account,
+                    "account_id": account,
+                }
+            )
+        zone_name = (
+            slack_habits.saved_timezone(db, account)
+            if isinstance(account, ObjectId)
+            else None
+        )
+        team = str(job.get("team") or "")
+        recipient = str(job.get("recipient") or "")
+        valid = (
+            current is not None
+            and zone_name is not None
+            and job.get("timezone") == zone_name
+            and _identity_matches(db, team, recipient, account)
+            and current.get("reminder_time") == job.get("reminder_time")
+        )
+        if not valid:
+            cancel_habit_jobs(db, habit_id, now=stamp)
+            continue
+        if job.get("status") == "active":
+            scheduled = stored_utc(job.get("scheduled_at"))
+            if scheduled is None or job.get("occurrence_key") != _habit_local_date(
+                scheduled, zone_name
+            ):
+                sync_habit_jobs(
+                    db,
+                    team=team,
+                    account=account,
+                    recipient=recipient,
+                    habit=current,
+                    now=stamp,
+                )
+    for habit in db.habits.find(
+        {
+            "scope": "personal",
+            "reminder_time": {"$type": "string", "$nin": [""]},
+            "slack_team": {"$type": "string", "$ne": ""},
+            "slack_recipient": {"$type": "string", "$ne": ""},
+        }
+    ):
+        account = habit.get("account_id")
+        if not isinstance(account, ObjectId):
+            continue
+        team = habit.get("slack_team")
+        recipient = habit.get("slack_recipient")
+        if not _identity_matches(db, team, recipient, account):
+            continue
+        current_jobs = list(
+            db.slack_jobs.find(
+                {
+                    "kind": HABIT_KIND,
+                    "team": team,
+                    "source_id": str(habit["_id"]),
+                    "recipient": recipient,
+                    "status": "active",
+                },
+                {"_id": 1},
+            )
+        )
+        if not current_jobs:
+            sync_habit_jobs(
+                db,
+                team=team,
+                account=account,
+                recipient=recipient,
+                habit=habit,
+                now=stamp,
+            )
+
+
 def _identity_matches(
     db: Database,
     team: str,
@@ -915,6 +1195,86 @@ def _todo_payload(db: Database, job: dict, stamp: datetime) -> dict:
     }
 
 
+def _habit_payload(db: Database, job: dict, stamp: datetime) -> dict:
+    from slack_bot import habits as slack_habits
+
+    account = job.get("account_id")
+    team = job.get("team", "")
+    recipient = job.get("recipient", "")
+    if not isinstance(account, ObjectId) or not _identity_matches(
+        db, team, recipient, account
+    ):
+        return {"action": "cancel"}
+    source_id = str(job.get("source_id") or "")
+    if not ObjectId.is_valid(source_id):
+        return {"action": "cancel"}
+    habit = db.habits.find_one(
+        {
+            "_id": ObjectId(source_id),
+            "scope": "personal",
+            "user_id": account,
+            "account_id": account,
+        }
+    )
+    if habit is None:
+        return {"action": "cancel"}
+    zone_name = slack_habits.saved_timezone(db, account)
+    reminder_time = habit.get("reminder_time")
+    if (
+        zone_name is None
+        or not isinstance(reminder_time, str)
+        or reminder_time != job.get("reminder_time")
+        or zone_name != job.get("timezone")
+        or habit.get("slack_team") not in (None, team)
+        or habit.get("slack_recipient") not in (None, recipient)
+    ):
+        return {"action": "cancel"}
+    scheduled = stored_utc(job.get("scheduled_at"))
+    if scheduled is None:
+        return {"action": "cancel"}
+    local_date = scheduled.astimezone(ZoneInfo(zone_name)).date()
+    if job.get("occurrence_key") != local_date.isoformat():
+        return {"action": "cancel"}
+    if scheduled < stamp - DOWNTIME_GRACE:
+        future = _habit_next(reminder_time, zone_name, stamp)
+        if future is None:
+            return {"action": "cancel"}
+        return {
+            "action": "reschedule",
+            "future": future,
+            "occurrence_key": _habit_local_date(future, zone_name),
+        }
+    status = slack_habits.status_on_date(habit, local_date, zone_name)
+    if status in ("complete", "skip"):
+        future = _habit_next(reminder_time, zone_name, max(stamp, scheduled))
+        if future is None:
+            return {"action": "cancel"}
+        return {
+            "action": "reschedule",
+            "future": future,
+            "occurrence_key": _habit_local_date(future, zone_name),
+        }
+    if scheduled > stamp:
+        return {"action": "wait", "scheduled_at": scheduled}
+    name = _escape(habit.get("name") or "Habit")
+    return {
+        "action": "send",
+        "payload": {
+            "channel": recipient,
+            "text": (
+                f"Habit check-in: {name}\n"
+                "Open App Home to mark Complete or Skip."
+            ),
+            "unfurl_links": False,
+            "unfurl_media": False,
+        },
+    }
+
+
+def _pomodoro_payload(db: Database, job: dict, stamp: datetime) -> dict:
+    return {"action": "cancel"}
+
+
 def _source_action(db: Database, job: dict, stamp: datetime) -> dict:
     current = db.slack_jobs.find_one(_claim_filter(job))
     if current is None:
@@ -923,6 +1283,10 @@ def _source_action(db: Database, job: dict, stamp: datetime) -> dict:
         return _reminder_payload(db, current, stamp)
     if current["kind"] == TODO_KIND:
         return _todo_payload(db, current, stamp)
+    if current["kind"] == HABIT_KIND:
+        return _habit_payload(db, current, stamp)
+    if current["kind"] == POMODORO_KIND:
+        return _pomodoro_payload(db, current, stamp)
     return {"action": "cancel"}
 
 
@@ -935,23 +1299,33 @@ def _prepare_claim(db: Database, job: dict, stamp: datetime) -> dict:
         return action
     if kind == "reschedule":
         future = action["future"]
-        db.slack_jobs.update_one(
-            _claim_filter(job),
-            {
-                "$set": {
-                    "status": "active",
-                    "occurrence_key": occurrence_key(future),
-                    "scheduled_at": future,
-                    "next_attempt_at": future,
-                    "attempts": 0,
-                    "claim_token": None,
-                    "lease_until": None,
-                    "dispatch_state": None,
-                    "last_error": None,
-                    "updated_at": stamp,
-                }
-            },
-        )
+        next_key = action.get("occurrence_key") or occurrence_key(future)
+        try:
+            db.slack_jobs.update_one(
+                _claim_filter(job),
+                {
+                    "$set": {
+                        "status": "active",
+                        "occurrence_key": next_key,
+                        "scheduled_at": future,
+                        "next_attempt_at": future,
+                        "attempts": 0,
+                        "claim_token": None,
+                        "lease_until": None,
+                        "dispatch_state": None,
+                        "last_error": None,
+                        "updated_at": stamp,
+                    }
+                },
+            )
+        except DuplicateKeyError:
+            _cancel_claim(
+                db,
+                job,
+                stamp,
+                status="cancelled",
+                next_attempt_at=None,
+            )
     elif kind == "wait":
         db.slack_jobs.update_one(
             _claim_filter(job),
@@ -1036,6 +1410,8 @@ def _claim_next(db: Database, stamp: datetime) -> dict | None:
             "$or": [
                 {"kind": REMINDER_KIND},
                 {"kind": TODO_KIND},
+                {"kind": HABIT_KIND},
+                {"kind": POMODORO_KIND},
             ],
         },
         {
@@ -1122,24 +1498,35 @@ def _reschedule_claim(
     job: dict,
     future: datetime,
     stamp: datetime,
+    *,
+    next_key: str | None = None,
 ) -> None:
-    db.slack_jobs.update_one(
-        _claim_filter(job),
-        {
-            "$set": {
-                "status": "active",
-                "occurrence_key": occurrence_key(future),
-                "scheduled_at": future,
-                "next_attempt_at": future,
-                "attempts": 0,
-                "claim_token": None,
-                "lease_until": None,
-                "dispatch_state": None,
-                "last_error": None,
-                "updated_at": stamp,
-            }
-        },
-    )
+    try:
+        db.slack_jobs.update_one(
+            _claim_filter(job),
+            {
+                "$set": {
+                    "status": "active",
+                    "occurrence_key": next_key or occurrence_key(future),
+                    "scheduled_at": future,
+                    "next_attempt_at": future,
+                    "attempts": 0,
+                    "claim_token": None,
+                    "lease_until": None,
+                    "dispatch_state": None,
+                    "last_error": None,
+                    "updated_at": stamp,
+                }
+            },
+        )
+    except DuplicateKeyError:
+        _cancel_claim(
+            db,
+            job,
+            stamp,
+            status="cancelled",
+            next_attempt_at=None,
+        )
 
 
 def _extend_rate_limit(
@@ -1225,6 +1612,22 @@ def _record_success(
             )
     elif job["kind"] == REMINDER_KIND:
         updates.update(status="delivered", next_attempt_at=None, paused_until=None)
+    elif job["kind"] == HABIT_KIND:
+        reminder_time = job.get("reminder_time")
+        zone_name = job.get("timezone")
+        future = None
+        if isinstance(reminder_time, str) and isinstance(zone_name, str):
+            future = _habit_next(reminder_time, zone_name, stamp)
+        if future is None:
+            updates.update(status="cancelled", next_attempt_at=None)
+        else:
+            updates.update(
+                status="active",
+                occurrence_key=_habit_local_date(future, zone_name),
+                scheduled_at=future,
+                next_attempt_at=future,
+                attempts=0,
+            )
     else:
         updates.update(status="delivered", next_attempt_at=None)
     result = db.slack_jobs.update_one(
@@ -1345,6 +1748,7 @@ async def deliver_due(
     if stamp is None:
         raise ValueError("deliver_due requires an aware or UTC datetime.")
     await asyncio.to_thread(repair_todo_jobs, db, now=stamp)
+    await asyncio.to_thread(repair_habit_jobs, db, now=stamp)
     await asyncio.to_thread(_recover_due, db, stamp)
     confirmed = 0
     auth_checked = False
@@ -1417,6 +1821,7 @@ async def deliver_due(
                     job,
                     checked["future"],
                     stamp,
+                    next_key=checked.get("occurrence_key"),
                 )
             elif checked["action"] == "wait":
                 await asyncio.to_thread(
