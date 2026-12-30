@@ -2,4 +2,5 @@ slack_bolt>=1.23,<2
 aiohttp>=3.12,<4
 pymongo
 pydantic-settings>=2.0
+croniter>=6,<7
 tzdata; sys_platform == "win32"

@@ -5,8 +5,8 @@
   "features": {
     "app_home": {
       "home_tab_enabled": true,
-      "messages_tab_enabled": false,
-      "messages_tab_read_only_enabled": false
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": true
     },
     "bot_user": {
       "display_name": "Productivity Bot",
@@ -18,14 +18,20 @@
         "callback_id": "add_personal_todo",
         "description": "Save a message as a private personal task",
         "type": "message"
+      },
+      {
+        "name": "Create Reminder",
+        "callback_id": "create_slack_reminder",
+        "description": "Schedule a private reminder",
+        "type": "message"
       }
     ],
     "slash_commands": [
       {
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
-        "description": "Manage personal todos",
-        "usage_hint": "add [title] | list | lists | today | settings | help",
+        "description": "Manage private todos and reminders",
+        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | settings | help",
         "should_escape": false
       }
     ]
