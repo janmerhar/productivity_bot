@@ -31,7 +31,7 @@
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
         "description": "Manage private todos and reminders",
-        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | settings | help",
+        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | habits | settings | help",
         "should_escape": false
       }
     ]
