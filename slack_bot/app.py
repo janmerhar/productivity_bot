@@ -22,6 +22,8 @@ from slack_bot.delivery import (
     ensure_delivery_indexes,
 )
 from slack_bot.home import (
+    ACTION_HOME_TODOS,
+    ACTION_HOME_TIMER,
     MODAL_SETTINGS,
     SETTINGS_TIMEZONE_BLOCK_ID,
     SETTINGS_TIMEZONE_ERROR,
@@ -31,6 +33,41 @@ from slack_bot.home import (
     saved_timezone,
     settings_modal_view,
     submitted_timezone,
+    VIEW_HABITS,
+    VIEW_TODOS,
+)
+from slack_bot.habits import (
+    ACTION_ADD_HABIT,
+    ACTION_BACK_TO_HABITS,
+    ACTION_DELETE_HABIT,
+    ACTION_EDIT_HABIT,
+    ACTION_NEXT_HABIT_PAGE,
+    ACTION_PREV_HABIT_PAGE,
+    ACTION_SHOW_HABIT,
+    ACTION_SHOW_HABITS,
+    DESCRIPTION_BLOCK_ID,
+    DESCRIPTION_ERROR,
+    MODAL_CREATE_HABIT,
+    MODAL_DELETE_HABIT,
+    MODAL_EDIT_HABIT,
+    NAME_ERROR,
+    NAME_BLOCK_ID,
+    SlackHabitError,
+    create as create_habit,
+    create_habit_modal_view,
+    delete_habit,
+    delete_habit_modal_view,
+    edit_habit_modal_view,
+    get_habit,
+    ensure_habit_indexes,
+    habit_action_value,
+    habit_detail_blocks,
+    habit_list_blocks,
+    list_habits,
+    parse_habit_action,
+    parse_modal_metadata as parse_habit_modal_metadata,
+    submitted_habit_fields,
+    update_habit,
 )
 from slack_bot.identity import owner, verified_slack_identity
 from slack_bot.reminders import (
@@ -172,8 +209,8 @@ MAX_MESSAGE_BLOCKS = 50
 HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
     "/pbot lists, /pbot today, /pbot remind [text], /pbot reminders, or "
-    "/pbot settings. Use the Add to Personal Todo or Create Reminder message "
-    "shortcut. Open App Home for your private dashboard."
+    "/pbot habits, /pbot settings. Use the Add to Personal Todo or Create "
+    "Reminder message shortcut. Open App Home for your private dashboard."
 )
 
 
@@ -220,6 +257,7 @@ def _help_blocks() -> list[dict]:
                     "- `/pbot today` - Show tasks due today in your saved timezone.\n"
                     "- `/pbot remind [text]` - Schedule a private one-time or repeating reminder.\n"
                     "- `/pbot reminders` - Show, edit, pause, resume, duplicate, or delete reminders.\n"
+                    "- `/pbot habits` - Manage private habits and daily check-ins.\n"
                     "- `/pbot settings` - Set your personal timezone.\n"
                     "Message shortcuts: **Add to Personal Todo** and **Create Reminder**.\n"
                     "Open the App Home tab for your private dashboard."
@@ -855,6 +893,166 @@ async def _open_task_modal(
     await client.views_open(trigger_id=trigger, view=view)
 
 
+async def _send_habits(
+    db: Database | None,
+    team: str,
+    user: str,
+    account_owner,
+    page: int,
+    respond,
+    *,
+    replace: bool = False,
+) -> None:
+    if db is None or account_owner is None:
+        blocks = habit_list_blocks(
+            [],
+            team=team,
+            user=user,
+            page=0,
+            has_more=False,
+        )
+    else:
+        try:
+            rows, current_page, has_more = await asyncio.to_thread(
+                list_habits, db, account_owner, page
+            )
+        except Exception:
+            rows, current_page, has_more = [], 0, False
+        blocks = habit_list_blocks(
+            rows,
+            team=team,
+            user=user,
+            page=current_page,
+            has_more=has_more,
+        )
+    await _respond_private(
+        respond,
+        response_type="ephemeral",
+        replace_original=replace,
+        text="Your private habits.",
+        blocks=blocks[:MAX_MESSAGE_BLOCKS],
+    )
+
+
+async def _refresh_habits(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    account_owner,
+    page: int,
+    respond,
+    body,
+    *,
+    habit_id: str | None = None,
+) -> None:
+    container = body.get("container") if isinstance(body, dict) else None
+    from_home = isinstance(container, dict) and container.get("type") == "view"
+    if from_home and client is not None and db is not None:
+        await publish_home(
+            client,
+            db,
+            team,
+            user,
+            section=VIEW_HABITS,
+            habit_page=page,
+            habit_id=habit_id,
+        )
+        return
+    if respond is not None:
+        await _send_habits(
+            db,
+            team,
+            user,
+            account_owner,
+            page,
+            respond,
+            replace=True,
+        )
+        return
+    if client is not None and db is not None:
+        await publish_home(
+            client,
+            db,
+            team,
+            user,
+            section=VIEW_HABITS,
+            habit_page=page,
+            habit_id=habit_id,
+        )
+
+
+async def _refresh_habit_detail_or_list(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    account_owner,
+    parsed: dict,
+    respond,
+    body,
+) -> None:
+    habit = None
+    if db is not None and account_owner is not None:
+        habit = await asyncio.to_thread(
+            get_habit,
+            db,
+            account_owner,
+            parsed["habit"],
+            parsed["revision"],
+        )
+    if habit is None:
+        await _refresh_habits(
+            client,
+            db,
+            team,
+            user,
+            account_owner,
+            parsed["page"],
+            respond,
+            body,
+        )
+        return
+    blocks = habit_detail_blocks(
+        habit,
+        team=team,
+        user=user,
+        page=parsed["page"],
+    )
+    container = body.get("container") if isinstance(body, dict) else None
+    from_home = isinstance(container, dict) and container.get("type") == "view"
+    if from_home and client is not None and db is not None:
+        await publish_home(
+            client,
+            db,
+            team,
+            user,
+            section=VIEW_HABITS,
+            habit_page=parsed["page"],
+            habit_id=str(habit["_id"]),
+        )
+        return
+    if respond is not None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            replace_original=True,
+            text="Habit details.",
+            blocks=blocks,
+        )
+        return
+    if client is not None and db is not None:
+        await publish_home(
+            client,
+            db,
+            team,
+            user,
+            section=VIEW_HABITS,
+            habit_page=parsed["page"],
+            habit_id=str(habit["_id"]),
+        )
+
+
 def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
     app = AsyncApp(token=settings.slack_bot_token.get_secret_value())
 
@@ -1057,6 +1255,25 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 0,
                 respond,
                 replace=False,
+            )
+            return
+        if route == "habits":
+            await ack()
+            if db is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Private habits are unavailable right now.",
+                )
+                return
+            account_owner = await owner(db, team, user, create=False)
+            await _send_habits(
+                db,
+                team,
+                user,
+                account_owner,
+                0,
+                respond,
             )
             return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
@@ -2552,6 +2769,496 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             page = parsed["page"]
         await _refresh_reminders_after_stale(db, team, user, page, respond)
 
+    @app.action(ACTION_SHOW_HABITS)
+    async def handle_show_habits(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_habit_action(raw_value, require_habit=False)
+        page = 0
+        if parsed is not None and (
+            parsed["team"] != team or parsed["user"] != user
+        ):
+            page = 0
+        elif parsed is not None:
+            page = parsed["page"]
+        container = body.get("container") if isinstance(body, dict) else None
+        from_home = isinstance(container, dict) and container.get("type") == "view"
+        if from_home and client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                section=VIEW_HABITS,
+                habit_page=page,
+            )
+            return
+        account_owner = await owner(db, team, user, create=False)
+        if respond is not None:
+            await _send_habits(
+                db,
+                team,
+                user,
+                account_owner,
+                page,
+                respond,
+                replace=True,
+            )
+        elif client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                section=VIEW_HABITS,
+                habit_page=page,
+            )
+
+    @app.action(ACTION_ADD_HABIT)
+    async def handle_add_habit(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_habit_action(raw_value, require_habit=False)
+        page = (
+            parsed["page"]
+            if parsed is not None
+            and parsed["team"] == team
+            and parsed["user"] == user
+            else 0
+        )
+        trigger_id = _trigger_id(body)
+        request_id = _slack_request_id(team, user, trigger_id)
+        if client is None or trigger_id is None or request_id is None:
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                await owner(db, team, user, create=False),
+                page,
+                respond,
+                body,
+            )
+            return
+        await client.views_open(
+            trigger_id=trigger_id,
+            view=create_habit_modal_view(
+                team,
+                user,
+                request_id,
+                page,
+            ),
+        )
+
+    @app.action(ACTION_PREV_HABIT_PAGE)
+    @app.action(ACTION_NEXT_HABIT_PAGE)
+    @app.action(ACTION_BACK_TO_HABITS)
+    async def handle_habit_pages(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_habit_action(raw_value, require_habit=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+        ):
+            page = 0
+        else:
+            page = parsed["page"]
+        account_owner = await owner(db, team, user, create=False)
+        await _refresh_habits(
+            client,
+            db,
+            team,
+            user,
+            account_owner,
+            page,
+            respond,
+            body,
+        )
+
+    @app.action(ACTION_SHOW_HABIT)
+    async def handle_show_habit(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_habit_action(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+        ):
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                account_owner,
+                0,
+                respond,
+                body,
+            )
+            return
+        await _refresh_habit_detail_or_list(
+            client,
+            db,
+            team,
+            user,
+            account_owner,
+            parsed,
+            respond,
+            body,
+        )
+
+    @app.action(ACTION_EDIT_HABIT)
+    async def handle_edit_habit(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_habit_action(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+            or account_owner is None
+        ):
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                account_owner,
+                0,
+                respond,
+                body,
+            )
+            return
+        habit = await asyncio.to_thread(
+            get_habit,
+            db,
+            account_owner,
+            parsed["habit"],
+            parsed["revision"],
+        )
+        trigger_id = _trigger_id(body)
+        if habit is None or client is None or trigger_id is None:
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                account_owner,
+                parsed["page"],
+                respond,
+                body,
+            )
+            return
+        await client.views_open(
+            trigger_id=trigger_id,
+            view=edit_habit_modal_view(
+                team,
+                user,
+                habit,
+                parsed["page"],
+            ),
+        )
+
+    @app.action(ACTION_DELETE_HABIT)
+    async def handle_delete_habit(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_habit_action(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+            or account_owner is None
+        ):
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                account_owner,
+                0,
+                respond,
+                body,
+            )
+            return
+        habit = await asyncio.to_thread(
+            get_habit,
+            db,
+            account_owner,
+            parsed["habit"],
+            parsed["revision"],
+        )
+        trigger_id = _trigger_id(body)
+        if habit is None or client is None or trigger_id is None:
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                account_owner,
+                parsed["page"],
+                respond,
+                body,
+            )
+            return
+        await client.views_open(
+            trigger_id=trigger_id,
+            view=delete_habit_modal_view(
+                team,
+                user,
+                habit,
+                parsed["page"],
+            ),
+        )
+
+    @app.view(MODAL_CREATE_HABIT)
+    async def handle_create_habit_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_habit_modal_metadata(
+            raw_metadata, require_request=True
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        name, description = submitted_habit_fields(view)
+        errors: dict[str, str] = {}
+        clean_name = name.strip()
+        if (
+            not clean_name
+            or len(clean_name) > 100
+            or "\n" in clean_name
+            or "\r" in clean_name
+        ):
+            errors[NAME_BLOCK_ID] = NAME_ERROR
+        if len(description.strip()) > 800:
+            errors[DESCRIPTION_BLOCK_ID] = DESCRIPTION_ERROR
+        if errors:
+            await ack(response_action="errors", errors=errors)
+            return
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=True)
+        try:
+            await asyncio.to_thread(
+                create_habit,
+                db,
+                account_owner,
+                metadata["request_id"],
+                name,
+                description,
+            )
+        except SlackHabitError:
+            pass
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                section=VIEW_HABITS,
+                habit_page=metadata["page"],
+            )
+
+    @app.view(MODAL_EDIT_HABIT)
+    async def handle_edit_habit_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_habit_modal_metadata(raw_metadata, require_habit=True)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        name, description = submitted_habit_fields(view)
+        errors: dict[str, str] = {}
+        clean_name = name.strip()
+        if (
+            not clean_name
+            or len(clean_name) > 100
+            or "\n" in clean_name
+            or "\r" in clean_name
+        ):
+            errors[NAME_BLOCK_ID] = NAME_ERROR
+        if len(description.strip()) > 800:
+            errors[DESCRIPTION_BLOCK_ID] = DESCRIPTION_ERROR
+        if errors:
+            await ack(response_action="errors", errors=errors)
+            return
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        if account_owner is not None:
+            try:
+                await asyncio.to_thread(
+                    update_habit,
+                    db,
+                    account_owner,
+                    metadata["habit"],
+                    metadata["revision"],
+                    name=name,
+                    description=description,
+                    description_supplied=True,
+                )
+            except SlackHabitError:
+                pass
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                section=VIEW_HABITS,
+                habit_page=metadata["page"],
+            )
+
+    @app.view(MODAL_DELETE_HABIT)
+    async def handle_delete_habit_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
+        metadata = parse_habit_modal_metadata(raw_metadata, require_habit=True)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        if account_owner is not None:
+            try:
+                await asyncio.to_thread(
+                    delete_habit,
+                    db,
+                    account_owner,
+                    metadata["habit"],
+                    metadata["revision"],
+                )
+            except SlackHabitError:
+                pass
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                section=VIEW_HABITS,
+                habit_page=metadata["page"],
+            )
+
+    @app.action(ACTION_HOME_TODOS)
+    async def handle_home_todos(
+        ack,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is not None and client is not None:
+            await publish_home(client, db, team, user)
+
+    @app.action(ACTION_HOME_TIMER)
+    async def handle_home_timer(
+        ack,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is not None and client is not None:
+            await publish_home(client, db, team, user)
+
     @app.event("app_home_opened")
     async def handle_app_home_opened(context, client) -> None:
         team, user = verified_slack_identity(context)
@@ -2571,6 +3278,7 @@ async def main() -> None:
         db = mongo_client.get_default_database(DEFAULT_MONGO_DB)
         await asyncio.to_thread(ensure_mcp_indexes, db)
         await asyncio.to_thread(ensure_delivery_indexes, db)
+        await asyncio.to_thread(ensure_habit_indexes, db)
         app = create_app(settings, db)
         delivery_client = AsyncWebClient(
             token=settings.slack_bot_token.get_secret_value(),

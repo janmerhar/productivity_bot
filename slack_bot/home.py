@@ -10,6 +10,15 @@ from pymongo.database import Database
 
 from schemas.settings import SettingsUpdate
 from services.timezone_settings import normalize_timezone, resolve_timezone
+from slack_bot.habits import (
+    ACTION_SHOW_HABITS,
+    get_habit as get_private_habit,
+    habit_action_value,
+    habit_detail_blocks,
+    habit_list_blocks,
+    list_habits as list_private_habits,
+    normalize_page as normalize_habit_page,
+)
 from slack_bot.identity import owner
 from slack_bot.todos import (
     SOURCE_HOME,
@@ -23,6 +32,10 @@ from slack_bot.todos import (
 )
 
 MAX_HOME_BLOCKS = 100
+VIEW_TODOS = "todos"
+VIEW_HABITS = "habits"
+ACTION_HOME_TODOS = "show_home_todos"
+ACTION_HOME_TIMER = "show_home_timer"
 MODAL_SETTINGS = "settings_modal"
 SETTINGS_TIMEZONE_BLOCK_ID = "timezone_block"
 SETTINGS_TIMEZONE_ACTION_ID = "timezone"
@@ -134,6 +147,42 @@ def submitted_timezone(view: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def home_navigation_blocks(active: str) -> list[dict]:
+    elements = []
+    if active != VIEW_TODOS:
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Tasks"},
+                "action_id": ACTION_HOME_TODOS,
+                "style": "primary",
+            }
+        )
+    if active != VIEW_HABITS:
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Habits"},
+                "action_id": ACTION_SHOW_HABITS,
+                "value": "{}",
+                "style": "primary",
+            }
+        )
+    if active != "timer":
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Timer"},
+                "action_id": ACTION_HOME_TIMER,
+                "style": "primary",
+            }
+        )
+    return [
+        {"type": "divider"},
+        {"type": "actions", "elements": elements},
+    ]
+
+
 async def publish_home(
     client,
     db: Database,
@@ -141,7 +190,21 @@ async def publish_home(
     user: str,
     page: int = 0,
     view_filter: str = VIEW_ALL,
+    *,
+    section: str = VIEW_TODOS,
+    habit_page: int = 0,
+    habit_id: str | None = None,
 ) -> None:
+    if section == VIEW_HABITS:
+        await _publish_habits_home(
+            client,
+            db,
+            team,
+            user,
+            habit_page=habit_page,
+            habit_id=habit_id,
+        )
+        return
     selected = normalize_view_filter(view_filter)
     owner_id = await owner(db, team, user, create=False)
     timezone_missing = False
@@ -177,8 +240,63 @@ async def publish_home(
         view_filter=selected,
         timezone_missing=timezone_missing,
         timezone=zone,
-    )[:MAX_HOME_BLOCKS]
+    )
+    blocks.extend(home_navigation_blocks(VIEW_TODOS))
+    blocks = blocks[:MAX_HOME_BLOCKS]
     await client.views_publish(
         user_id=user,
         view={"type": "home", "blocks": blocks},
     )
+
+
+async def _publish_habits_home(
+    client,
+    db: Database,
+    team: str,
+    user: str,
+    *,
+    habit_page: int = 0,
+    habit_id: str | None = None,
+) -> None:
+    if db is None:
+        owner_id = None
+    else:
+        owner_id = await owner(db, team, user, create=False)
+    habits: list[dict] = []
+    current_page = normalize_habit_page(habit_page)
+    has_more = False
+    detail: dict | None = None
+    if owner_id is not None:
+        if habit_id:
+            detail = await asyncio.to_thread(
+                get_private_habit, db, owner_id, habit_id
+            )
+        if detail is None:
+            habits, current_page, has_more = await asyncio.to_thread(
+                list_private_habits, db, owner_id, current_page
+            )
+    if detail is not None:
+        blocks = habit_detail_blocks(
+            detail,
+            team=team,
+            user=user,
+            page=current_page,
+        )
+    else:
+        blocks = habit_list_blocks(
+            habits,
+            team=team,
+            user=user,
+            page=current_page,
+            has_more=has_more,
+            home=True,
+        )
+    blocks.extend(home_navigation_blocks(VIEW_HABITS))
+    await client.views_publish(
+        user_id=user,
+        view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},
+    )
+
+
+def home_habit_action_value(user: str, page: int = 0) -> str:
+    return habit_action_value("", user, page=page)
