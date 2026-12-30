@@ -942,7 +942,7 @@ def sync_habit_jobs(
         except DuplicateKeyError:
             return db.slack_jobs.find_one(identity)
     if (
-        existing.get("status") == "active"
+        existing.get("status") in ("active", "leased")
         and stored_utc(existing.get("scheduled_at")) == future
         and existing.get("reminder_time") == normalized
         and existing.get("timezone") == zone_name
@@ -1043,7 +1043,7 @@ def repair_habit_jobs(db: Database, *, now: datetime | None = None) -> None:
                     "team": team,
                     "source_id": str(habit["_id"]),
                     "recipient": recipient,
-                    "status": "active",
+                    "status": {"$in": ["active", "leased"]},
                 },
                 {"_id": 1},
             )
@@ -1158,7 +1158,7 @@ def sync_pomodoro_job(
         except DuplicateKeyError:
             return db.slack_jobs.find_one(identity)
     if (
-        existing.get("status") == "active"
+        existing.get("status") in ("active", "leased")
         and stored_utc(existing.get("scheduled_at")) == end
         and existing.get("revision") == fields["revision"]
     ):
@@ -1197,13 +1197,16 @@ def repair_pomodoro_jobs(db: Database, *, now: datetime | None = None) -> None:
                 "team": timer.get("team"),
                 "account_id": timer.get("account_id"),
                 "occurrence_key": occurrence,
-                "status": "active",
+                "status": {"$in": ["active", "leased"]},
             }
         )
         if (
             current is None
             or stored_utc(current.get("scheduled_at")) != end
-            or current.get("revision") != timer.get("revision")
+            or (
+                current.get("status") == "active"
+                and current.get("revision") != timer.get("revision")
+            )
         ):
             sync_pomodoro_job(db, timer, now=stamp)
     for job in db.slack_jobs.find(

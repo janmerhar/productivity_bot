@@ -731,10 +731,6 @@ def _submitted(view: object, block_id: str, action_id: str) -> dict:
 
 
 def cycle_modal_view(team: str, user: str, timer: dict) -> dict:
-    enabled_option = {
-        "type": "plain_text_input",
-        "action_id": CYCLE_ENABLED_ACTION_ID,
-    }
     # A checkbox keeps the opt-in explicit and easy to scan.
     checkbox = {
         "type": "checkboxes",
@@ -896,6 +892,10 @@ def apply_auto_cycle(
     )
     if updated is None:
         raise SlackPomodoroError(STALE_TIMER_ERROR)
+    if updated.get("state") == "running":
+        from slack_bot import delivery
+
+        delivery.sync_pomodoro_job(db, updated, now=stamp)
     zone_name = timezone if isinstance(timezone, str) else saved_timezone(db, owner)
     return public_timer(updated, stamp, timezone=zone_name)
 
