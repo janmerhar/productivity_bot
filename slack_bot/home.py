@@ -276,11 +276,13 @@ async def _publish_habits_home(
                 list_private_habits, db, owner_id, current_page
             )
     if detail is not None:
+        zone = await asyncio.to_thread(saved_timezone, db, owner_id)
         blocks = habit_detail_blocks(
             detail,
             team=team,
             user=user,
             page=current_page,
+            timezone=zone,
         )
     else:
         blocks = habit_list_blocks(
