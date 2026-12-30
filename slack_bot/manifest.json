@@ -30,14 +30,20 @@
         "callback_id": "start_slack_pomodoro",
         "description": "Start a private focus timer",
         "type": "message"
+      },
+      {
+        "name": "Add to Todo",
+        "callback_id": "add_shared_todo",
+        "description": "Create a task in this channel's shared list",
+        "type": "message"
       }
     ],
     "slash_commands": [
       {
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
-        "description": "Manage private todos, reminders, habits and timers",
-        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | habits | focus [minutes] | break [minutes] | timer | settings | help",
+        "description": "Manage personal work and eligible shared channel tasks",
+        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | habits | focus [minutes] | break [minutes] | timer | shared | settings | help",
         "should_escape": false
       }
     ]
@@ -46,7 +52,10 @@
     "scopes": {
       "bot": [
         "commands",
-        "chat:write"
+        "chat:write",
+        "users:read",
+        "channels:read",
+        "groups:read"
       ]
     }
   },
