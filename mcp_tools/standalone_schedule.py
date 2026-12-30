@@ -13,6 +13,10 @@ from schemas.reminders import (
     ReminderSchedule,
     StandaloneReminderDelivery,
 )
+from services.reminder_schedule import (
+    ReminderScheduleError,
+    next_occurrence as _next_occurrence,
+)
 
 
 def occurrence(subscription: dict, when: datetime) -> dict:
@@ -52,30 +56,10 @@ def next_occurrence(
     schedule: Mapping[str, Any] | ReminderSchedule,
     after: datetime,
 ) -> datetime | None:
-    parsed = (
-        schedule
-        if isinstance(schedule, ReminderSchedule)
-        else ReminderSchedule.from_document(schedule)
-    )
-    if parsed.remind_at:
-        candidate = parse_time(parsed.remind_at)
-        if candidate <= after:
-            return None
-    else:
-        zone = ZoneInfo(parsed.timezone)
-        # Iterate naive wall times so DST gaps and folds are resolved explicitly.
-        iterator = croniter(parsed.cron, after.astimezone(zone).replace(tzinfo=None),
-                            max_years_between_matches=8)
-        try:
-            while True:
-                wall = iterator.get_next(datetime)
-                candidate = wall.replace(tzinfo=zone, fold=0).astimezone(UTC)
-                if candidate > after and candidate.astimezone(zone).replace(tzinfo=None) == wall:
-                    break
-        except ValueError:
-            raise ToolError("No matching cron occurrence within eight years.") from None
-    expiry = parsed.expires_at
-    return None if expiry and candidate >= parse_time(expiry) else candidate
+    try:
+        return _next_occurrence(schedule, after)
+    except ReminderScheduleError as exc:
+        raise ToolError(str(exc)) from None
 
 
 def public_reminder(item: dict) -> Reminder:

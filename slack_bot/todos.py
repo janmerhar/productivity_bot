@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,9 @@ from services.todo_service import (
     personal_lists,
     update_personal,
 )
+from slack_bot import delivery as slack_delivery
+
+logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 10
 MAX_TITLE_LENGTH = 100
@@ -37,12 +41,19 @@ DUE_TIME_BLOCK_ID = "task_due_time_block"
 DUE_TIME_ACTION_ID = "task_due_time"
 STATUS_BLOCK_ID = "task_status_block"
 STATUS_ACTION_ID = "task_status"
+DUE_ALERT_BLOCK_ID = "task_due_alert_block"
+DUE_ALERT_ACTION_ID = "task_due_alert"
+DUE_ALERT_VALUE = "enabled"
+DUE_ALERT_LABEL = "Send me a private Slack DM when due"
 EDIT_TITLE_BLOCK_ID = "task_title_block"
 EDIT_TITLE_ACTION_ID = "task_title"
 NOTES_ERROR = "Title and notes together must be at most 800 characters."
 STATUS_ERROR = "Choose To do, In progress, or Done."
 DUE_ERROR = "Set both a due date and time, or clear both."
 DUE_FORMAT_ERROR = "Choose a valid due date and time."
+SLACK_ALERT_DUE_ERROR = (
+    "Choose a future due date and time to enable a private Slack DM alert."
+)
 STALE_TASK_ERROR = "This task changed or is unavailable. Close the form and refresh."
 TIMEZONE_REQUIRED_MESSAGE = (
     "Set your timezone with `/pbot settings` before using local dates."
@@ -75,6 +86,7 @@ STATUS_LABELS = {
     "in_progress": "In progress",
     "done": "Done",
 }
+_UNSET = object()
 
 
 class TimezoneRequiredError(TodoValidationError):
@@ -83,6 +95,30 @@ class TimezoneRequiredError(TodoValidationError):
 
 def current_utc() -> datetime:
     return datetime.now(UTC)
+
+
+def _sync_todo_alert(db: Database, owner: ObjectId, todo_id: str) -> None:
+    try:
+        slack_delivery.sync_todo_job_from_db(db, owner, str(todo_id))
+    except Exception as exc:
+        logger.warning(
+            "Slack task alert sync deferred category=%s",
+            type(exc).__name__,
+        )
+
+
+def _cancel_todo_alert(db: Database, todo_id: object) -> None:
+    if not ObjectId.is_valid(str(todo_id)):
+        return
+    try:
+        slack_delivery.cancel_todo_jobs(
+            db, todo_ids=[ObjectId(str(todo_id))]
+        )
+    except Exception as exc:
+        logger.warning(
+            "Slack task alert cancellation deferred category=%s",
+            type(exc).__name__,
+        )
 
 
 def normalize_view_filter(value: object) -> str:
@@ -99,13 +135,32 @@ def is_valid_title(title: object) -> bool:
     )
 
 
-def capture(db: Database, owner: ObjectId, request_id: str, title: str) -> dict:
+def capture(
+    db: Database,
+    owner: ObjectId,
+    request_id: str,
+    title: str,
+    *,
+    body: str | None = None,
+    due_at: datetime | None = None,
+    slack_due_alert: dict | None = None,
+) -> dict:
     if not is_valid_title(title):
         raise TodoValidationError(TITLE_ERROR)
     parent = default_personal_list(db, owner, create=True)
     if parent is None:
         raise TodoValidationError("Personal list is unavailable.")
-    item, _ = create_in_list(db, parent, request_id, title, None, None)
+    item, _ = create_in_list(
+        db,
+        parent,
+        request_id,
+        title,
+        body,
+        due_at,
+        slack_due_alert=slack_due_alert,
+    )
+    if slack_due_alert is not None:
+        _sync_todo_alert(db, owner, str(item["_id"]))
     return item
 
 
@@ -197,6 +252,8 @@ def complete_personal(
     revision: int,
 ) -> bool:
     row = update_personal(db, owner, todo_id, {"status": "done"}, expected_revision=revision)
+    if row is not None:
+        _cancel_todo_alert(db, todo_id)
     return row is not None
 
 
@@ -207,6 +264,8 @@ def reopen_personal(
     revision: int,
 ) -> bool:
     row = update_personal(db, owner, todo_id, {"status": "todo"}, expected_revision=revision)
+    if row is not None:
+        _sync_todo_alert(db, owner, todo_id)
     return row is not None
 
 
@@ -220,6 +279,7 @@ def edit_personal_task(
     body: str | None,
     due_at: datetime | None,
     status: str,
+    slack_due_alert: dict | None | object = _UNSET,
 ) -> bool:
     errors = validate_edit_fields(title, body, status)
     if errors:
@@ -228,18 +288,23 @@ def edit_personal_task(
         if not isinstance(due_at, datetime) or due_at.tzinfo is None:
             raise TodoValidationError(DUE_FORMAT_ERROR)
         due_at = due_at.astimezone(UTC)
+    changes = {
+        "title": title,
+        "body": body,
+        "due_at": due_at,
+        "status": status,
+    }
+    if slack_due_alert is not _UNSET:
+        changes["slack_due_alert"] = slack_due_alert
     row = update_personal(
         db,
         owner,
         todo_id,
-        {
-            "title": title,
-            "body": body,
-            "due_at": due_at,
-            "status": status,
-        },
+        changes,
         expected_revision=revision,
     )
+    if row is not None:
+        _sync_todo_alert(db, owner, todo_id)
     return row is not None
 
 
@@ -249,7 +314,10 @@ def delete_personal_task(
     todo_id: str,
     revision: int,
 ) -> bool:
-    return delete_personal(db, owner, todo_id, revision)
+    deleted = delete_personal(db, owner, todo_id, revision)
+    if deleted:
+        _cancel_todo_alert(db, todo_id)
+    return deleted
 
 
 def validate_edit_fields(
@@ -479,6 +547,7 @@ def todo_blocks(
     has_more: bool,
     view_filter: str = VIEW_ALL,
     timezone_missing: bool = False,
+    timezone: str | None = None,
 ) -> list[dict]:
     selected = normalize_view_filter(view_filter)
     filter_labels = {
@@ -581,6 +650,30 @@ def todo_blocks(
                 "text": {"type": "mrkdwn", "text": title},
             }
         )
+        detail_parts = []
+        if timezone and isinstance(item.get("due_at"), datetime):
+            due_date, due_time = local_due_fields(item.get("due_at"), timezone)
+            if due_date and due_time:
+                detail_parts.append(
+                    f"Due {due_date} {due_time} ({timezone})"
+                )
+        alert = item.get("slack_due_alert")
+        if isinstance(alert, dict) and alert.get("enabled") is True:
+            detail_parts.append(
+                "Private Slack DM alert on (direct messages to you)"
+            )
+        if detail_parts:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "mrkdwn",
+                            "text": " · ".join(detail_parts),
+                        }
+                    ],
+                }
+            )
         blocks.append(
             {
                 "type": "actions",
@@ -711,6 +804,8 @@ def edit_modal_view(
     due_date, due_time = local_due_fields(item.get("due_at"), zone_name)
     status = item.get("status") if item.get("status") in STATUS_LABELS else "todo"
     notes = item.get("body") if isinstance(item.get("body"), str) else ""
+    alert = item.get("slack_due_alert")
+    alert_enabled = isinstance(alert, dict) and alert.get("enabled") is True
 
     title_element = {
         "type": "plain_text_input",
@@ -791,7 +886,9 @@ def edit_modal_view(
                 "label": {"type": "plain_text", "text": "Due date"},
                 "hint": {
                     "type": "plain_text",
-                    "text": f"Local time in {zone_name}. Set both date and time.",
+                    "text": (
+                        f"Local time in {zone_name}. Private DM alerts go only to you."
+                    ),
                 },
                 "element": date_element,
             },
@@ -811,6 +908,47 @@ def edit_modal_view(
                     "action_id": STATUS_ACTION_ID,
                     "options": status_options,
                     "initial_option": initial_status,
+                },
+            },
+            {
+                "type": "input",
+                "block_id": DUE_ALERT_BLOCK_ID,
+                "optional": True,
+                "label": {
+                    "type": "plain_text",
+                    "text": "Private due alert",
+                },
+                "hint": {
+                    "type": "plain_text",
+                    "text": "Requires a future due date and time. Delivery is a DM to you.",
+                },
+                "element": {
+                    "type": "checkboxes",
+                    "action_id": DUE_ALERT_ACTION_ID,
+                    "options": [
+                        {
+                            "text": {
+                                "type": "plain_text",
+                                "text": DUE_ALERT_LABEL,
+                            },
+                            "value": DUE_ALERT_VALUE,
+                        }
+                    ],
+                    **(
+                        {
+                            "initial_options": [
+                                {
+                                    "text": {
+                                        "type": "plain_text",
+                                        "text": DUE_ALERT_LABEL,
+                                    },
+                                    "value": DUE_ALERT_VALUE,
+                                }
+                            ]
+                        }
+                        if alert_enabled
+                        else {}
+                    ),
                 },
             },
         ],
@@ -889,11 +1027,38 @@ def submitted_edit_fields(view: object) -> dict[str, str | None]:
     }
 
 
+def submitted_due_fields(view: object) -> tuple[str, str]:
+    date_value = _submitted_element(
+        view, DUE_DATE_BLOCK_ID, DUE_DATE_ACTION_ID
+    )
+    time_value = _submitted_element(view, DUE_TIME_BLOCK_ID, DUE_TIME_ACTION_ID)
+    raw_date = date_value.get("selected_date", date_value.get("value"))
+    raw_time = time_value.get("selected_time", time_value.get("value"))
+    return (
+        raw_date.strip() if isinstance(raw_date, str) else "",
+        raw_time.strip() if isinstance(raw_time, str) else "",
+    )
+
+
+def submitted_due_alert_enabled(view: object) -> bool:
+    element = _submitted_element(
+        view, DUE_ALERT_BLOCK_ID, DUE_ALERT_ACTION_ID
+    )
+    selected = element.get("selected_options")
+    if not isinstance(selected, list):
+        return False
+    return any(
+        isinstance(option, dict) and option.get("value") == DUE_ALERT_VALUE
+        for option in selected
+    )
+
+
 def add_modal_view(
     team: str,
     user: str,
     request_id: str,
     title: str = "",
+    timezone: str | None = None,
 ) -> dict:
     preview = " ".join((title or "").splitlines()).strip()
     preview = preview[:MAX_TITLE_LENGTH]
@@ -906,6 +1071,22 @@ def add_modal_view(
     }
     if preview:
         element["initial_value"] = preview
+    zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
+    picker_zone = zone or "UTC"
+    due_date_input = {
+        "type": "datepicker",
+        "action_id": DUE_DATE_ACTION_ID,
+        "placeholder": {"type": "plain_text", "text": "Optional due date"},
+    }
+    due_time_input = {
+        "type": "timepicker",
+        "action_id": DUE_TIME_ACTION_ID,
+        "timezone": picker_zone,
+        "placeholder": {"type": "plain_text", "text": "Optional due time"},
+    }
+    timezone_text = (
+        f"Saved timezone: *{zone}*." if zone else "Set your timezone with `/pbot settings` before adding a due alert."
+    )
     return {
         "type": "modal",
         "callback_id": MODAL_ADD_TODO,
@@ -926,7 +1107,58 @@ def add_modal_view(
                     "text": "1 to 100 characters, on one line.",
                 },
                 "element": element,
-            }
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"{timezone_text} Optional due alerts arrive only in "
+                        "your private Slack direct messages."
+                    ),
+                },
+            },
+            {
+                "type": "input",
+                "block_id": DUE_DATE_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Due date (optional)"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": f"Local date in {picker_zone}.",
+                },
+                "element": due_date_input,
+            },
+            {
+                "type": "input",
+                "block_id": DUE_TIME_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Due time (optional)"},
+                "element": due_time_input,
+            },
+            {
+                "type": "input",
+                "block_id": DUE_ALERT_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Private due alert"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": "Off by default. Requires a future due date and time.",
+                },
+                "element": {
+                    "type": "checkboxes",
+                    "action_id": DUE_ALERT_ACTION_ID,
+                    "options": [
+                        {
+                            "text": {
+                                "type": "plain_text",
+                                "text": DUE_ALERT_LABEL,
+                            },
+                            "value": DUE_ALERT_VALUE,
+                        }
+                    ],
+                },
+            },
         ],
     }
 

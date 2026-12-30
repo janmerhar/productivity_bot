@@ -5,6 +5,15 @@ from bson import ObjectId
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class TodoSlackAlert(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Literal[True] = True
+    team: str = Field(min_length=1, max_length=64)
+    recipient: str = Field(min_length=1, max_length=64)
+    due_at: datetime
+
+
 class TodoCreate(BaseModel):
     """Shape of a newly created todo document (create_in_list and add_item_to_list)."""
 
@@ -26,6 +35,7 @@ class TodoCreate(BaseModel):
     revision: int = 0
     request_id: str | None = None
     account_id: ObjectId | None = None
+    slack_due_alert: TodoSlackAlert | None = None
 
 
 class TodoDiscordReminder(BaseModel):
