@@ -1685,8 +1685,23 @@ async def _transition_timer_and_respond(
     )
 
 
-def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
-    app = AsyncApp(token=settings.slack_bot_token.get_secret_value())
+def create_app(
+    settings: SlackSettings,
+    db: Database | None = None,
+    *,
+    client: AsyncWebClient | None = None,
+    process_before_response: bool = False,
+) -> AsyncApp:
+    options = {}
+    if process_before_response:
+        options["process_before_response"] = True
+    if client is None:
+        app = AsyncApp(
+            token=settings.slack_bot_token.get_secret_value(),
+            **options,
+        )
+    else:
+        app = AsyncApp(client=client, **options)
 
     # Socket Mode delivers /pbot over the websocket; the manifest URL is a required placeholder.
     @app.command("/pbot")
