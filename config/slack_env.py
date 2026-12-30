@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import SettingsConfigDict
 
 from config.mongo_env import MongoSettings, NonEmptyStr
 
@@ -10,6 +13,10 @@ class SlackConfigError(RuntimeError):
 
 
 class SlackSettings(MongoSettings):
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[1] / ".env.slack",
+    )
+
     mongo_uri: NonEmptyStr = Field(repr=False, exclude=True)
     slack_bot_token: SecretStr
     slack_app_token: SecretStr

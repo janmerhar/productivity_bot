@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -154,6 +155,33 @@ class SlackSettingsTests(unittest.TestCase):
         FakeSocketModeHandler.instances = []
         FakeSocketModeHandler.start_error = None
         FakeMongoClient.instances = []
+
+    def test_slack_env_file_is_separate_from_discord(self) -> None:
+        from config.mongo_env import MongoSettings
+        from config.slack_env import SlackSettings, load_settings
+
+        self.assertEqual(SlackSettings.model_config["env_file"], ROOT / ".env.slack")
+        self.assertEqual(MongoSettings.model_config["env_file"], ROOT / ".env")
+        with tempfile.TemporaryDirectory() as directory:
+            slack_env = Path(directory) / ".env.slack"
+            discord_env = Path(directory) / ".env"
+            slack_env.write_text(
+                "\n".join(f"{key}={value}" for key, value in VALID_ENV.items()),
+                encoding="utf-8",
+            )
+            discord_uri = "mongodb://localhost:27017/discord_test"
+            discord_env.write_text(f"MONGO_URI={discord_uri}\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True), patch.dict(
+                SlackSettings.model_config, {"env_file": slack_env}
+            ):
+                settings = load_settings()
+                self.assertEqual(settings.mongo_uri, MONGO_URI)
+                self.assertEqual(settings.slack_bot_token.get_secret_value(), BOT_TOKEN)
+                self.assertEqual(settings.slack_app_token.get_secret_value(), APP_TOKEN)
+                self.assertEqual(MongoSettings(_env_file=discord_env).mongo_uri, discord_uri)
+                slack_env.unlink()
+                with self.assertRaises(RuntimeError):
+                    load_settings()
 
     def test_missing_tokens_are_reported_without_secrets(self) -> None:
         from config.slack_env import load_settings

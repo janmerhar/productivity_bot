@@ -145,6 +145,18 @@ pip install -r packages.pip
 python main.py
 ```
 
+### Slack setup
+
+Copy `.env.slack.example` to `.env.slack` in the repository root and fill in
+`MONGO_URI`, `SLACK_BOT_TOKEN`, and `SLACK_APP_TOKEN`. The Slack runtime reads
+`.env.slack`; Discord continues to read `.env`. Environment variables override
+values in either file.
+
+```powershell
+pip install -r packages-slack.pip
+python -m slack_bot.app
+```
+
 ## Development
 
 When `DEV_MODE=true` and `DEV_GUILD_ID` is set, the bot uses dev-mode command sync. In development mode commands are synced on each startup by default.
