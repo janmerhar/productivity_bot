@@ -1059,6 +1059,202 @@ def repair_habit_jobs(db: Database, *, now: datetime | None = None) -> None:
             )
 
 
+def cancel_pomodoro_jobs(
+    db: Database,
+    *,
+    team: str,
+    account: ObjectId,
+    occurrence_key: str | None = None,
+    now: datetime | None = None,
+) -> None:
+    stamp = stored_utc(now) or current_utc()
+    query: dict[str, Any] = {
+        "kind": POMODORO_KIND,
+        "team": team,
+        "account_id": account,
+        "status": {"$in": ["active", "paused", "leased"]},
+    }
+    if occurrence_key is not None:
+        query["occurrence_key"] = occurrence_key
+    db.slack_jobs.update_many(
+        query,
+        {
+            "$set": {
+                "status": "cancelled",
+                "next_attempt_at": None,
+                "claim_token": None,
+                "lease_until": None,
+                "dispatch_state": None,
+                "updated_at": stamp,
+            }
+        },
+    )
+
+
+def sync_pomodoro_job(
+    db: Database,
+    timer: dict,
+    *,
+    now: datetime | None = None,
+) -> dict | None:
+    if not isinstance(timer, dict) or timer.get("state") != "running":
+        return None
+    end = stored_utc(timer.get("end_at"))
+    team = timer.get("team")
+    account = timer.get("account_id")
+    recipient = timer.get("recipient")
+    session_id = timer.get("session_id")
+    phase_id = timer.get("phase_id")
+    if (
+        end is None
+        or not isinstance(team, str)
+        or not team
+        or not isinstance(account, ObjectId)
+        or not isinstance(recipient, str)
+        or not recipient
+        or not isinstance(session_id, str)
+        or not session_id
+        or not isinstance(phase_id, str)
+        or not phase_id
+    ):
+        return None
+    stamp = stored_utc(now) or current_utc()
+    occurrence = f"{session_id}:{phase_id}"
+    identity = {
+        "team": team,
+        "kind": POMODORO_KIND,
+        "source_id": session_id,
+        "occurrence_key": occurrence,
+        "recipient": recipient,
+    }
+    fields = {
+        **identity,
+        "account_id": account,
+        "session_id": session_id,
+        "phase_id": phase_id,
+        "scheduled_at": end,
+        "next_attempt_at": end,
+        "revision": int(timer.get("revision") or 0),
+        "updated_at": stamp,
+    }
+    existing = db.slack_jobs.find_one(identity)
+    if existing is None:
+        document = {
+            "_id": ObjectId(),
+            **fields,
+            "status": "active",
+            "attempts": 0,
+            "claim_token": None,
+            "lease_until": None,
+            "dispatch_state": None,
+            "last_error": None,
+            "channel_id": None,
+            "message_ts": None,
+            "created_at": stamp,
+        }
+        try:
+            db.slack_jobs.insert_one(document)
+            return document
+        except DuplicateKeyError:
+            return db.slack_jobs.find_one(identity)
+    if (
+        existing.get("status") == "active"
+        and stored_utc(existing.get("scheduled_at")) == end
+        and existing.get("revision") == fields["revision"]
+    ):
+        return existing
+    return db.slack_jobs.find_one_and_update(
+        {"_id": existing["_id"]},
+        {
+            "$set": {
+                **fields,
+                "status": "active",
+                "attempts": 0,
+                "claim_token": None,
+                "lease_until": None,
+                "dispatch_state": None,
+                "last_error": None,
+                "channel_id": None,
+                "message_ts": None,
+            }
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+def repair_pomodoro_jobs(db: Database, *, now: datetime | None = None) -> None:
+    stamp = stored_utc(now) or current_utc()
+    for timer in db.slack_pomodoros.find({"state": "running"}):
+        session_id = timer.get("session_id")
+        phase_id = timer.get("phase_id")
+        end = stored_utc(timer.get("end_at"))
+        if not isinstance(session_id, str) or not isinstance(phase_id, str) or end is None:
+            continue
+        occurrence = f"{session_id}:{phase_id}"
+        current = db.slack_jobs.find_one(
+            {
+                "kind": POMODORO_KIND,
+                "team": timer.get("team"),
+                "account_id": timer.get("account_id"),
+                "occurrence_key": occurrence,
+                "status": "active",
+            }
+        )
+        if (
+            current is None
+            or stored_utc(current.get("scheduled_at")) != end
+            or current.get("revision") != timer.get("revision")
+        ):
+            sync_pomodoro_job(db, timer, now=stamp)
+    for job in db.slack_jobs.find(
+        {
+            "kind": POMODORO_KIND,
+            "status": {"$in": ["active", "paused", "leased"]},
+        }
+    ):
+        timer = db.slack_pomodoros.find_one(
+            {
+                "team": job.get("team"),
+                "account_id": job.get("account_id"),
+            }
+        )
+        completed_match = (
+            isinstance(timer, dict)
+            and _completed_phase(
+                timer,
+                job.get("session_id"),
+                job.get("phase_id"),
+            )
+            is not None
+        )
+        current_match = (
+            isinstance(timer, dict)
+            and timer.get("state") == "running"
+            and timer.get("session_id") == job.get("session_id")
+            and timer.get("phase_id") == job.get("phase_id")
+            and stored_utc(timer.get("end_at"))
+            == stored_utc(job.get("scheduled_at"))
+        )
+        if timer is None or not (completed_match or current_match):
+            db.slack_jobs.update_one(
+                {
+                    "_id": job["_id"],
+                    "status": job.get("status"),
+                    "claim_token": job.get("claim_token"),
+                },
+                {
+                    "$set": {
+                        "status": "cancelled",
+                        "next_attempt_at": None,
+                        "claim_token": None,
+                        "lease_until": None,
+                        "dispatch_state": None,
+                        "updated_at": stamp,
+                    }
+                },
+            )
+
+
 def _identity_matches(
     db: Database,
     team: str,
@@ -1271,8 +1467,88 @@ def _habit_payload(db: Database, job: dict, stamp: datetime) -> dict:
     }
 
 
+def _completed_phase(
+    timer: dict,
+    session_id: object,
+    phase_id: object,
+) -> dict | None:
+    candidates: list[dict] = []
+    last = timer.get("last_completed")
+    if isinstance(last, dict):
+        candidates.append(last)
+    history = timer.get("completed_phases")
+    if isinstance(history, list):
+        candidates.extend(
+            entry for entry in history if isinstance(entry, dict)
+        )
+    for entry in reversed(candidates):
+        if (
+            entry.get("session_id") == session_id
+            and entry.get("phase_id") == phase_id
+        ):
+            return entry
+    return None
+
+
 def _pomodoro_payload(db: Database, job: dict, stamp: datetime) -> dict:
-    return {"action": "cancel"}
+    account = job.get("account_id")
+    team = str(job.get("team") or "")
+    recipient = str(job.get("recipient") or "")
+    if not isinstance(account, ObjectId) or not _identity_matches(
+        db, team, recipient, account
+    ):
+        return {"action": "cancel"}
+    timer = db.slack_pomodoros.find_one(
+        {"team": team, "account_id": account}
+    )
+    if timer is None:
+        return {"action": "cancel"}
+    scheduled = stored_utc(job.get("scheduled_at"))
+    if scheduled is None:
+        return {"action": "cancel"}
+    session_id = job.get("session_id")
+    phase_id = job.get("phase_id")
+    completed = _completed_phase(timer, session_id, phase_id)
+    if completed is None:
+        if (
+            timer.get("state") != "running"
+            or timer.get("session_id") != session_id
+            or timer.get("phase_id") != phase_id
+            or stored_utc(timer.get("end_at")) != scheduled
+            or timer.get("revision") != job.get("revision")
+        ):
+            return {"action": "cancel"}
+        if scheduled > stamp:
+            return {"action": "wait", "scheduled_at": scheduled}
+        from slack_bot import pomodoro
+
+        updated = pomodoro.reconcile_due(db, team, account, stamp)
+        if updated is None:
+            return {"action": "cancel"}
+        timer = updated
+        completed = _completed_phase(timer, session_id, phase_id)
+        if completed is None:
+            return {"action": "cancel"}
+    if scheduled > stamp:
+        return {"action": "wait", "scheduled_at": scheduled}
+    mode = str(completed.get("mode") or timer.get("mode") or "focus")
+    if mode == "focus":
+        text = (
+            "Focus complete. "
+            f"Current streak: {int(timer.get('streak') or 0)}. "
+            f"Best: {int(timer.get('best_streak') or 0)}."
+        )
+    else:
+        text = "Break complete. Ready for your next focus session."
+    return {
+        "action": "send",
+        "payload": {
+            "channel": recipient,
+            "text": text,
+            "unfurl_links": False,
+            "unfurl_media": False,
+        },
+    }
 
 
 def _source_action(db: Database, job: dict, stamp: datetime) -> dict:
@@ -1749,6 +2025,7 @@ async def deliver_due(
         raise ValueError("deliver_due requires an aware or UTC datetime.")
     await asyncio.to_thread(repair_todo_jobs, db, now=stamp)
     await asyncio.to_thread(repair_habit_jobs, db, now=stamp)
+    await asyncio.to_thread(repair_pomodoro_jobs, db, now=stamp)
     await asyncio.to_thread(_recover_due, db, stamp)
     confirmed = 0
     auth_checked = False
