@@ -35,6 +35,7 @@ from mcp_tools.common import (
     Title,
     UPDATE,
 )
+from mcp_tools.event_catalog import TODO_MONITOR_REQUEST
 from mcp_tools.events import active_reminder_subscription, reminder_due_event
 from mcp_tools.reminder_delivery import (
     RETRY_DELAYS,
@@ -61,9 +62,8 @@ from schemas.reminders import (
     StandaloneReminderDocument,
     StandaloneReminderRequest,
 )
-from schemas.settings import Settings
+from mcp_tools.settings import saved_timezone
 from services.todo_service import _check_text
-from services.timezone_settings import normalize_timezone
 
 
 logger = logging.getLogger(__name__)
@@ -147,7 +147,7 @@ LINKED_DISCORD_NOTE = (
     "This notification will arrive on the user's Discord as a direct message (DM), not in ChatGPT. Tell the user "
     "it will arrive on Discord. Standalone reminders for Discord-linked accounts are delivered through Discord only. "
     'To configure ChatGPT to report reminders here instead, the user can enable todo.due monitoring by saying '
-    '"Monitor my todo reminders in this chat", then use a todo reminder with reminder_delivery="chatgpt".'
+    f'"{TODO_MONITOR_REQUEST}" Then use a todo reminder with reminder_delivery="chatgpt".'
 )
 
 
@@ -326,24 +326,6 @@ def deliver_standalone(
     return attempted
 
 
-def _saved_timezone(
-    settings_db: Database,
-    owner_key: int | ObjectId | None,
-    account: ObjectId | None,
-) -> str | None:
-    if owner_key is None:
-        return None
-    query = (
-        {"user_id": owner_key}
-        if isinstance(owner_key, int)
-        else {"account_id": account}
-    )
-    record = settings_db.user_settings.find_one(query, {"timezone": 1})
-    raw = record.get("timezone") if record else None
-    settings = Settings(timezone=raw if isinstance(raw, str) else None)
-    return normalize_timezone(settings.timezone) if settings.timezone else None
-
-
 def _merged_reminder_schedule(
     current: dict,
     remind_at: str | None,
@@ -462,7 +444,9 @@ def register_reminder_tools(
         cron: OptionalCron = None, timezone: OptionalTimezone = None,
         expires_at: OptionalExpiresAt = None,
     ) -> Reminder:
-        """Create a personal reminder using remind_at (offset-aware ISO) or five-field cron
+        """For standalone requests like "remind me to call Ana", ask when if missing.
+        Use create_todo for a new task with a reminder and update_todo for an existing task.
+        Use remind_at (offset-aware ISO) or five-field cron
         with an IANA timezone. Clarify ambiguous times before calling. Return the interpreted
         schedule for the user to check. expires_at excludes occurrences at or after that time.
         Linked Discord accounts schedule a Discord DM reminder; otherwise an active reminder.due
@@ -478,7 +462,7 @@ def register_reminder_tools(
             _check_text(title, description)
             default_timezone = None
             if remind_at is None and cron is not None and timezone is None:
-                default_timezone = _saved_timezone(storage_db, owner_key, account_id)
+                default_timezone = saved_timezone(storage_db, owner_key, account_id)
             schedule = schedule_values(
                 remind_at,
                 cron,
@@ -622,7 +606,7 @@ def register_reminder_tools(
         )
         with account(write=True) as (storage_db, owner_key, account_id):
             default_timezone = (
-                _saved_timezone(storage_db, owner_key, account_id)
+                saved_timezone(storage_db, owner_key, account_id)
                 if schedule_input
                 else None
             )

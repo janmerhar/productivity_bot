@@ -61,6 +61,7 @@ class Todo(BaseModel):
     list_id: str
     list_name: str
     due_at: str | None
+    completed_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
     remind_at: str | None
     remind_before_minutes: int | None
     reminder_delivery: str | None = Field(
@@ -78,6 +79,7 @@ class TodoPage(BaseModel):
 
     items: list[Todo]
     has_more: bool
+    total: int
 
 
 class ClearedTodoList(BaseModel):

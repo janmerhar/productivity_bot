@@ -1,0 +1,966 @@
+from __future__ import annotations
+
+import html
+import json
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
+
+from bson import ObjectId
+from pymongo.database import Database
+
+from services.timezone_settings import normalize_timezone
+from services.todo_service import (
+    TodoValidationError,
+    completion_window,
+    create_in_list,
+    delete_personal,
+    default_personal_list,
+    due_window,
+    get_personal,
+    list_items_page,
+    personal_lists,
+    update_personal,
+)
+
+PAGE_SIZE = 10
+MAX_TITLE_LENGTH = 100
+MAX_NOTES_LENGTH = 800
+MAX_PAGE = 10_000
+TITLE_BLOCK_ID = "title_block"
+TITLE_ACTION_ID = "title"
+TITLE_ERROR = "Use a single-line title of 1 to 100 characters."
+NOTES_BLOCK_ID = "task_notes_block"
+NOTES_ACTION_ID = "task_notes"
+DUE_DATE_BLOCK_ID = "task_due_date_block"
+DUE_DATE_ACTION_ID = "task_due_date"
+DUE_TIME_BLOCK_ID = "task_due_time_block"
+DUE_TIME_ACTION_ID = "task_due_time"
+STATUS_BLOCK_ID = "task_status_block"
+STATUS_ACTION_ID = "task_status"
+EDIT_TITLE_BLOCK_ID = "task_title_block"
+EDIT_TITLE_ACTION_ID = "task_title"
+NOTES_ERROR = "Title and notes together must be at most 800 characters."
+STATUS_ERROR = "Choose To do, In progress, or Done."
+DUE_ERROR = "Set both a due date and time, or clear both."
+DUE_FORMAT_ERROR = "Choose a valid due date and time."
+STALE_TASK_ERROR = "This task changed or is unavailable. Close the form and refresh."
+TIMEZONE_REQUIRED_MESSAGE = (
+    "Set your timezone with `/pbot settings` before using local dates."
+)
+
+SHORTCUT_ADD_TODO = "add_personal_todo"
+MODAL_ADD_TODO = "add_personal_todo_modal"
+MODAL_EDIT_TODO = "edit_personal_todo_modal"
+MODAL_DELETE_TODO = "confirm_delete_personal_todo_modal"
+ACTION_COMPLETE_TODO = "complete_personal_todo"
+ACTION_REOPEN_TODO = "reopen_personal_todo"
+ACTION_EDIT_TODO = "edit_personal_todo"
+ACTION_MOVE_TODO = "move_personal_todo"
+ACTION_DELETE_TODO = "delete_personal_todo"
+ACTION_PREV_PAGE = "previous_personal_todo_page"
+ACTION_NEXT_PAGE = "next_personal_todo_page"
+ACTION_FILTER_ALL = "filter_all_personal_todos"
+ACTION_FILTER_TODAY = "filter_today_personal_todos"
+ACTION_FILTER_OVERDUE = "filter_overdue_personal_todos"
+ACTION_FILTER_COMPLETED = "filter_completed_personal_todos"
+SOURCE_HOME = "home"
+SOURCE_LIST = "list"
+VIEW_ALL = "all"
+VIEW_TODAY = "today"
+VIEW_OVERDUE = "overdue"
+VIEW_COMPLETED = "completed"
+VIEW_FILTERS = (VIEW_ALL, VIEW_TODAY, VIEW_OVERDUE, VIEW_COMPLETED)
+STATUS_LABELS = {
+    "todo": "To do",
+    "in_progress": "In progress",
+    "done": "Done",
+}
+
+
+class TimezoneRequiredError(TodoValidationError):
+    """A local-date view needs the owner's saved timezone."""
+
+
+def current_utc() -> datetime:
+    return datetime.now(UTC)
+
+
+def normalize_view_filter(value: object) -> str:
+    return value if value in VIEW_FILTERS else VIEW_ALL
+
+
+def is_valid_title(title: object) -> bool:
+    return (
+        isinstance(title, str)
+        and 1 <= len(title) <= MAX_TITLE_LENGTH
+        and bool(title.strip())
+        and "\n" not in title
+        and "\r" not in title
+    )
+
+
+def capture(db: Database, owner: ObjectId, request_id: str, title: str) -> dict:
+    if not is_valid_title(title):
+        raise TodoValidationError(TITLE_ERROR)
+    parent = default_personal_list(db, owner, create=True)
+    if parent is None:
+        raise TodoValidationError("Personal list is unavailable.")
+    item, _ = create_in_list(db, parent, request_id, title, None, None)
+    return item
+
+
+def normalize_page(page: object) -> int:
+    if type(page) is not int or page < 0:
+        return 0
+    return min(page, MAX_PAGE)
+
+
+def view_page(
+    db: Database,
+    owner: ObjectId,
+    view_filter: str = VIEW_ALL,
+    page: int = 0,
+    *,
+    timezone: str | None = None,
+    now: datetime | None = None,
+) -> tuple[list[tuple[dict, dict]], int, bool]:
+    selected = normalize_view_filter(view_filter)
+    current = normalize_page(page)
+    when = now or current_utc()
+    window_kwargs: dict = {}
+    if selected == VIEW_TODAY:
+        zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
+        if zone is None:
+            raise TimezoneRequiredError(TIMEZONE_REQUIRED_MESSAGE)
+        status = "open"
+        window_kwargs["due_range"] = due_window("today", zone, when)
+    elif selected == VIEW_OVERDUE:
+        zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
+        status = "open"
+        window_kwargs["due_range"] = due_window("overdue", zone, when)
+    elif selected == VIEW_COMPLETED:
+        zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
+        if zone is None:
+            raise TimezoneRequiredError(TIMEZONE_REQUIRED_MESSAGE)
+        status = "done"
+        window_kwargs["completed_range"] = completion_window("today", zone, when)
+    else:
+        status = "open"
+
+    parents = personal_lists(db, owner)
+
+    def fetch(offset: int) -> list[tuple[dict, dict]]:
+        rows, _ = list_items_page(
+            db,
+            parents,
+            sort="ascending",
+            status=status,
+            limit=PAGE_SIZE + 1,
+            offset=offset,
+            **window_kwargs,
+        )
+        return rows
+
+    rows = fetch(current * PAGE_SIZE)
+    if not rows and current > 0:
+        current = 0
+        rows = fetch(0)
+    return rows[:PAGE_SIZE], current, len(rows) > PAGE_SIZE
+
+
+def open_tasks_page(
+    db: Database,
+    owner: ObjectId,
+    page: int = 0,
+) -> tuple[list[tuple[dict, dict]], int, bool]:
+    return view_page(db, owner, VIEW_ALL, page)
+
+
+def owned_task(
+    db: Database,
+    owner: ObjectId,
+    todo_id: str,
+    revision: int | None = None,
+) -> tuple[dict, dict] | None:
+    row = get_personal(db, owner, todo_id)
+    if row is None:
+        return None
+    if revision is not None and row[0].get("revision", 0) != revision:
+        return None
+    return row
+
+
+def complete_personal(
+    db: Database,
+    owner: ObjectId,
+    todo_id: str,
+    revision: int,
+) -> bool:
+    row = update_personal(db, owner, todo_id, {"status": "done"}, expected_revision=revision)
+    return row is not None
+
+
+def reopen_personal(
+    db: Database,
+    owner: ObjectId,
+    todo_id: str,
+    revision: int,
+) -> bool:
+    row = update_personal(db, owner, todo_id, {"status": "todo"}, expected_revision=revision)
+    return row is not None
+
+
+def edit_personal_task(
+    db: Database,
+    owner: ObjectId,
+    todo_id: str,
+    revision: int,
+    *,
+    title: str,
+    body: str | None,
+    due_at: datetime | None,
+    status: str,
+) -> bool:
+    errors = validate_edit_fields(title, body, status)
+    if errors:
+        raise TodoValidationError(next(iter(errors.values())))
+    if due_at is not None:
+        if not isinstance(due_at, datetime) or due_at.tzinfo is None:
+            raise TodoValidationError(DUE_FORMAT_ERROR)
+        due_at = due_at.astimezone(UTC)
+    row = update_personal(
+        db,
+        owner,
+        todo_id,
+        {
+            "title": title,
+            "body": body,
+            "due_at": due_at,
+            "status": status,
+        },
+        expected_revision=revision,
+    )
+    return row is not None
+
+
+def delete_personal_task(
+    db: Database,
+    owner: ObjectId,
+    todo_id: str,
+    revision: int,
+) -> bool:
+    return delete_personal(db, owner, todo_id, revision)
+
+
+def validate_edit_fields(
+    title: str,
+    body: str | None,
+    status: str,
+) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    if not is_valid_title(title):
+        errors[EDIT_TITLE_BLOCK_ID] = TITLE_ERROR
+    body_text = body if isinstance(body, str) else ""
+    if isinstance(title, str) and len(title) + len(body_text) > MAX_NOTES_LENGTH:
+        errors[NOTES_BLOCK_ID] = NOTES_ERROR
+    if status not in STATUS_LABELS:
+        errors[STATUS_BLOCK_ID] = STATUS_ERROR
+    return errors
+
+
+def validate_due_fields(due_date: str, due_time: str) -> str | None:
+    if not due_date and not due_time:
+        return None
+    if not due_date or not due_time:
+        return DUE_ERROR
+    if len(due_date) != 10 or len(due_time) != 5:
+        return DUE_FORMAT_ERROR
+    try:
+        parsed_date = date.fromisoformat(due_date)
+        datetime.strptime(due_time, "%H:%M")
+    except (TypeError, ValueError):
+        return DUE_FORMAT_ERROR
+    if parsed_date.isoformat() != due_date:
+        return DUE_FORMAT_ERROR
+    return None
+
+
+def parse_local_due(
+    due_date: str,
+    due_time: str,
+    timezone: str | None,
+) -> tuple[datetime | None, str | None]:
+    format_error = validate_due_fields(due_date, due_time)
+    if format_error is not None:
+        return None, format_error
+    if not due_date and not due_time:
+        return None, None
+    zone_name = normalize_timezone(timezone) if isinstance(timezone, str) else None
+    if zone_name is None:
+        return None, TIMEZONE_REQUIRED_MESSAGE
+    parsed_date = date.fromisoformat(due_date)
+    parsed_time = datetime.strptime(due_time, "%H:%M").time()
+    zone = ZoneInfo(zone_name)
+    local_due = datetime.combine(parsed_date, parsed_time, tzinfo=zone)
+    utc_due = local_due.astimezone(UTC)
+    roundtrip = utc_due.astimezone(zone)
+    if (
+        roundtrip.date() != parsed_date
+        or roundtrip.hour != parsed_time.hour
+        or roundtrip.minute != parsed_time.minute
+    ):
+        return None, "That local time does not exist in your timezone."
+    return utc_due, None
+
+
+def local_due_fields(
+    due_at: object,
+    timezone: str,
+) -> tuple[str | None, str | None]:
+    if not isinstance(due_at, datetime):
+        return None, None
+    zone_name = normalize_timezone(timezone)
+    if zone_name is None:
+        return None, None
+    utc_value = due_at.replace(tzinfo=UTC) if due_at.tzinfo is None else due_at.astimezone(UTC)
+    local_due = utc_value.astimezone(ZoneInfo(zone_name))
+    return local_due.strftime("%Y-%m-%d"), local_due.strftime("%H:%M")
+
+
+def escape_slack_text(value: object) -> str:
+    return html.escape(str(value or ""), quote=False)
+
+
+def _action_value(payload: dict) -> str:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def complete_action_value(
+    todo_id: str,
+    revision: int,
+    page: int,
+    source: str,
+    view_filter: str = VIEW_ALL,
+) -> str:
+    return _action_value(
+        {
+            "task": todo_id,
+            "revision": revision,
+            "page": normalize_page(page),
+            "source": source,
+            "filter": normalize_view_filter(view_filter),
+        }
+    )
+
+
+def page_action_value(
+    page: int,
+    source: str,
+    view_filter: str = VIEW_ALL,
+) -> str:
+    return _action_value(
+        {
+            "page": normalize_page(page),
+            "source": source,
+            "filter": normalize_view_filter(view_filter),
+        }
+    )
+
+
+def filter_action_value(
+    view_filter: str,
+    source: str,
+    page: int,
+) -> str:
+    return _action_value(
+        {
+            "filter": normalize_view_filter(view_filter),
+            "page": normalize_page(page),
+            "source": source,
+        }
+    )
+
+
+def _parse_action_value(raw: object) -> dict | None:
+    if not isinstance(raw, str) or not raw or len(raw) > 2000:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def parse_task_action_value(
+    raw: object,
+) -> tuple[str, int, int, str, str] | None:
+    payload = _parse_action_value(raw)
+    if payload is None:
+        return None
+    task = payload.get("task")
+    revision = payload.get("revision")
+    source = payload.get("source")
+    if (
+        not isinstance(task, str)
+        or not ObjectId.is_valid(task)
+        or type(revision) is not int
+        or revision < 0
+        or source not in (SOURCE_HOME, SOURCE_LIST)
+    ):
+        return None
+    return (
+        task,
+        revision,
+        normalize_page(payload.get("page")),
+        source,
+        normalize_view_filter(payload.get("filter")),
+    )
+
+
+def parse_complete_action(raw: object) -> tuple[str, int, int, str] | None:
+    parsed = parse_task_action_value(raw)
+    return parsed[:4] if parsed is not None else None
+
+
+def parse_page_navigation(raw: object) -> tuple[int, str, str] | None:
+    payload = _parse_action_value(raw)
+    if payload is None:
+        return None
+    page = payload.get("page")
+    source = payload.get("source")
+    if type(page) is not int or page < 0 or source not in (SOURCE_HOME, SOURCE_LIST):
+        return None
+    return (
+        normalize_page(page),
+        source,
+        normalize_view_filter(payload.get("filter")),
+    )
+
+
+def parse_page_action(raw: object) -> tuple[int, str] | None:
+    parsed = parse_page_navigation(raw)
+    return parsed[:2] if parsed is not None else None
+
+
+def parse_filter_action(raw: object) -> tuple[str, int, str] | None:
+    payload = _parse_action_value(raw)
+    if payload is None:
+        return None
+    page = payload.get("page")
+    source = payload.get("source")
+    selected = payload.get("filter")
+    if (
+        selected not in VIEW_FILTERS
+        or type(page) is not int
+        or page < 0
+        or source not in (SOURCE_HOME, SOURCE_LIST)
+    ):
+        return None
+    return selected, normalize_page(page), source
+
+
+def _button(text: str, action_id: str, value: str, *, style: str | None = None) -> dict:
+    button = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": text},
+        "action_id": action_id,
+        "value": value,
+    }
+    if style is not None:
+        button["style"] = style
+    return button
+
+
+def todo_blocks(
+    rows: list[tuple[dict, dict]],
+    *,
+    source: str,
+    page: int,
+    has_more: bool,
+    view_filter: str = VIEW_ALL,
+    timezone_missing: bool = False,
+) -> list[dict]:
+    selected = normalize_view_filter(view_filter)
+    filter_labels = {
+        VIEW_ALL: "All open",
+        VIEW_TODAY: "Due today",
+        VIEW_OVERDUE: "Overdue",
+        VIEW_COMPLETED: "Completed today",
+    }
+    if source == SOURCE_HOME:
+        heading = f"*Your private home*\n{filter_labels[selected]} personal tasks."
+    else:
+        heading = f"*Your personal tasks · {filter_labels[selected]}*"
+    blocks: list[dict] = [
+        {
+            "type": "header",
+            "text": {"type": "plain_text", "text": "Productivity Bot"},
+        },
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": heading},
+        },
+        {
+            "type": "actions",
+            "elements": [
+                _button(
+                    "All",
+                    ACTION_FILTER_ALL,
+                    filter_action_value(VIEW_ALL, source, page),
+                ),
+                _button(
+                    "Today",
+                    ACTION_FILTER_TODAY,
+                    filter_action_value(VIEW_TODAY, source, page),
+                ),
+                _button(
+                    "Overdue",
+                    ACTION_FILTER_OVERDUE,
+                    filter_action_value(VIEW_OVERDUE, source, page),
+                ),
+                _button(
+                    "Completed",
+                    ACTION_FILTER_COMPLETED,
+                    filter_action_value(VIEW_COMPLETED, source, page),
+                ),
+            ],
+        },
+    ]
+    if timezone_missing:
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": TIMEZONE_REQUIRED_MESSAGE,
+                },
+            }
+        )
+    elif not rows:
+        empty_messages = {
+            VIEW_ALL: "No open personal tasks yet.",
+            VIEW_TODAY: "No open personal tasks due today.",
+            VIEW_OVERDUE: "No open overdue personal tasks.",
+            VIEW_COMPLETED: "No personal tasks completed today.",
+        }
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": empty_messages[selected],
+                },
+            }
+        )
+    for item, _parent in rows:
+        title = escape_slack_text(item.get("title"))
+        task_value = complete_action_value(
+            str(item["_id"]),
+            item.get("revision", 0),
+            page,
+            source,
+            selected,
+        )
+        if item.get("status") == "done":
+            primary = _button(
+                "Reopen",
+                ACTION_REOPEN_TODO,
+                task_value,
+                style="primary",
+            )
+        else:
+            primary = _button(
+                "Complete",
+                ACTION_COMPLETE_TODO,
+                task_value,
+                style="primary",
+            )
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": title},
+            }
+        )
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    primary,
+                    _button("Details/Edit", ACTION_EDIT_TODO, task_value),
+                    _button("Move", ACTION_MOVE_TODO, task_value),
+                    _button(
+                        "Delete",
+                        ACTION_DELETE_TODO,
+                        task_value,
+                        style="danger",
+                    ),
+                ],
+            }
+        )
+
+    page_buttons = []
+    if page > 0:
+        page_buttons.append(
+            _button(
+                "Previous",
+                ACTION_PREV_PAGE,
+                page_action_value(page - 1, source, selected),
+            )
+        )
+    if has_more:
+        page_buttons.append(
+            _button(
+                "Next",
+                ACTION_NEXT_PAGE,
+                page_action_value(page + 1, source, selected),
+            )
+        )
+    if page_buttons:
+        blocks.append({"type": "actions", "elements": page_buttons})
+    blocks.append(
+        {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": (
+                        "Use `/pbot lists`, `/pbot today`, `/pbot settings`, "
+                        "`/pbot add [title]`, the **Add to Personal Todo** "
+                        "message shortcut, or `/pbot help`."
+                    ),
+                }
+            ],
+        }
+    )
+    return blocks
+
+
+def _task_modal_metadata(
+    team: str,
+    user: str,
+    todo_id: str,
+    revision: int,
+    page: int,
+    source: str,
+    view_filter: str,
+) -> str:
+    return _action_value(
+        {
+            "team": team,
+            "user": user,
+            "task": todo_id,
+            "revision": revision,
+            "page": normalize_page(page),
+            "source": source,
+            "filter": normalize_view_filter(view_filter),
+        }
+    )
+
+
+def parse_task_modal_metadata(raw: object) -> dict | None:
+    payload = _parse_action_value(raw)
+    if payload is None:
+        return None
+    team = payload.get("team")
+    user = payload.get("user")
+    task = payload.get("task")
+    revision = payload.get("revision")
+    page = payload.get("page")
+    source = payload.get("source")
+    selected = payload.get("filter", VIEW_ALL)
+    if (
+        not isinstance(team, str)
+        or not team
+        or not isinstance(user, str)
+        or not user
+        or not isinstance(task, str)
+        or not ObjectId.is_valid(task)
+        or type(revision) is not int
+        or revision < 0
+        or type(page) is not int
+        or page < 0
+        or source not in (SOURCE_HOME, SOURCE_LIST)
+        or selected not in VIEW_FILTERS
+    ):
+        return None
+    return {
+        "team": team,
+        "user": user,
+        "task": task,
+        "revision": revision,
+        "page": normalize_page(page),
+        "source": source,
+        "filter": selected,
+    }
+
+
+def edit_modal_view(
+    team: str,
+    user: str,
+    item: dict,
+    *,
+    revision: int,
+    page: int,
+    source: str,
+    view_filter: str,
+    timezone: str,
+) -> dict:
+    zone_name = normalize_timezone(timezone)
+    if zone_name is None:
+        raise TodoValidationError(TIMEZONE_REQUIRED_MESSAGE)
+    due_date, due_time = local_due_fields(item.get("due_at"), zone_name)
+    status = item.get("status") if item.get("status") in STATUS_LABELS else "todo"
+    notes = item.get("body") if isinstance(item.get("body"), str) else ""
+
+    title_element = {
+        "type": "plain_text_input",
+        "action_id": EDIT_TITLE_ACTION_ID,
+        "min_length": 1,
+        "max_length": MAX_TITLE_LENGTH,
+        "placeholder": {"type": "plain_text", "text": "What needs doing?"},
+    }
+    if item.get("title"):
+        title_element["initial_value"] = str(item["title"])
+    notes_element = {
+        "type": "plain_text_input",
+        "action_id": NOTES_ACTION_ID,
+        "multiline": True,
+        "max_length": MAX_NOTES_LENGTH,
+        "placeholder": {"type": "plain_text", "text": "Optional notes"},
+    }
+    if notes:
+        notes_element["initial_value"] = notes
+    date_element = {
+        "type": "datepicker",
+        "action_id": DUE_DATE_ACTION_ID,
+        "placeholder": {"type": "plain_text", "text": "Select a due date"},
+    }
+    if due_date:
+        date_element["initial_date"] = due_date
+    time_element = {
+        "type": "timepicker",
+        "action_id": DUE_TIME_ACTION_ID,
+        "timezone": zone_name,
+        "placeholder": {"type": "plain_text", "text": "Select a due time"},
+    }
+    if due_time:
+        time_element["initial_time"] = due_time
+    status_options = [
+        {
+            "text": {"type": "plain_text", "text": label},
+            "value": value,
+        }
+        for value, label in STATUS_LABELS.items()
+    ]
+    initial_status = next(
+        option for option in status_options if option["value"] == status
+    )
+    return {
+        "type": "modal",
+        "callback_id": MODAL_EDIT_TODO,
+        "private_metadata": _task_modal_metadata(
+            team,
+            user,
+            str(item["_id"]),
+            revision,
+            page,
+            source,
+            view_filter,
+        ),
+        "title": {"type": "plain_text", "text": "Task details"},
+        "submit": {"type": "plain_text", "text": "Save changes"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": EDIT_TITLE_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Task title"},
+                "element": title_element,
+            },
+            {
+                "type": "input",
+                "block_id": NOTES_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Notes"},
+                "element": notes_element,
+            },
+            {
+                "type": "input",
+                "block_id": DUE_DATE_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Due date"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": f"Local time in {zone_name}. Set both date and time.",
+                },
+                "element": date_element,
+            },
+            {
+                "type": "input",
+                "block_id": DUE_TIME_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Due time"},
+                "element": time_element,
+            },
+            {
+                "type": "input",
+                "block_id": STATUS_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Status"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": STATUS_ACTION_ID,
+                    "options": status_options,
+                    "initial_option": initial_status,
+                },
+            },
+        ],
+    }
+
+
+def delete_modal_view(
+    team: str,
+    user: str,
+    item: dict,
+    *,
+    revision: int,
+    page: int,
+    source: str,
+    view_filter: str,
+) -> dict:
+    title = escape_slack_text(item.get("title"))
+    return {
+        "type": "modal",
+        "callback_id": MODAL_DELETE_TODO,
+        "private_metadata": _task_modal_metadata(
+            team,
+            user,
+            str(item["_id"]),
+            revision,
+            page,
+            source,
+            view_filter,
+        ),
+        "title": {"type": "plain_text", "text": "Delete task"},
+        "submit": {"type": "plain_text", "text": "Delete"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"Delete *{title}* permanently?\n\n"
+                        "1 task will be deleted. This cannot be undone."
+                    ),
+                },
+            }
+        ],
+    }
+
+
+def _submitted_element(view: object, block_id: str, action_id: str) -> dict:
+    if not isinstance(view, dict):
+        return {}
+    try:
+        element = view["state"]["values"][block_id][action_id]
+    except (KeyError, TypeError):
+        return {}
+    return element if isinstance(element, dict) else {}
+
+
+def submitted_edit_fields(view: object) -> dict[str, str | None]:
+    title = _submitted_element(view, EDIT_TITLE_BLOCK_ID, EDIT_TITLE_ACTION_ID).get("value")
+    notes = _submitted_element(view, NOTES_BLOCK_ID, NOTES_ACTION_ID).get("value")
+    date_value = _submitted_element(view, DUE_DATE_BLOCK_ID, DUE_DATE_ACTION_ID)
+    time_value = _submitted_element(view, DUE_TIME_BLOCK_ID, DUE_TIME_ACTION_ID)
+    status_value = _submitted_element(view, STATUS_BLOCK_ID, STATUS_ACTION_ID)
+    raw_title = title.strip() if isinstance(title, str) else ""
+    raw_notes = notes.strip() if isinstance(notes, str) else ""
+    raw_date = date_value.get("selected_date", date_value.get("value"))
+    raw_time = time_value.get("selected_time", time_value.get("value"))
+    option = status_value.get("selected_option")
+    status = option.get("value") if isinstance(option, dict) else None
+    return {
+        "title": raw_title,
+        "body": raw_notes or None,
+        "due_date": raw_date.strip() if isinstance(raw_date, str) else "",
+        "due_time": raw_time.strip() if isinstance(raw_time, str) else "",
+        "status": status.strip() if isinstance(status, str) else "",
+    }
+
+
+def add_modal_view(
+    team: str,
+    user: str,
+    request_id: str,
+    title: str = "",
+) -> dict:
+    preview = " ".join((title or "").splitlines()).strip()
+    preview = preview[:MAX_TITLE_LENGTH]
+    element = {
+        "type": "plain_text_input",
+        "action_id": TITLE_ACTION_ID,
+        "min_length": 1,
+        "max_length": MAX_TITLE_LENGTH,
+        "placeholder": {"type": "plain_text", "text": "What needs doing?"},
+    }
+    if preview:
+        element["initial_value"] = preview
+    return {
+        "type": "modal",
+        "callback_id": MODAL_ADD_TODO,
+        "private_metadata": json.dumps(
+            {"team": team, "user": user, "request_id": request_id},
+            separators=(",", ":"),
+        ),
+        "title": {"type": "plain_text", "text": "Add to Personal Todo"},
+        "submit": {"type": "plain_text", "text": "Add task"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": TITLE_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Task title"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": "1 to 100 characters, on one line.",
+                },
+                "element": element,
+            }
+        ],
+    }
+
+
+def parse_modal_metadata(raw: object) -> dict | None:
+    if not isinstance(raw, str) or not raw or len(raw) > 2000:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    team = payload.get("team")
+    user = payload.get("user")
+    request_id = payload.get("request_id")
+    if (
+        not isinstance(team, str)
+        or not team
+        or not isinstance(user, str)
+        or not user
+        or not isinstance(request_id, str)
+        or not request_id.startswith("slack:")
+        or len(request_id) > 200
+    ):
+        return None
+    return {"team": team, "user": user, "request_id": request_id}
+
+
+def submitted_modal_title(view: object) -> str:
+    if not isinstance(view, dict):
+        return ""
+    try:
+        value = view["state"]["values"][TITLE_BLOCK_ID][TITLE_ACTION_ID]["value"]
+    except (KeyError, TypeError):
+        return ""
+    return value if isinstance(value, str) else ""

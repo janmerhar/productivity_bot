@@ -1,12 +1,14 @@
 import re
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.database import Database
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from schemas.todo_lists import TodoListCreate
 from schemas.todos import TodoCreate
@@ -111,6 +113,50 @@ def resolve_todo_account(db: Database, identity, discord_db: Database | None, *,
     yield db, owner, owner
 
 
+DueFilter = Literal["today", "overdue", "today_or_overdue"]
+CompletionFilter = Literal["today", "yesterday", "this_week", "last_week", "this_month", "last_month"]
+
+
+def _local_midnight(timezone: str | None, now: datetime) -> datetime:
+    if not timezone:
+        raise TodoValidationError("Ask for the user's timezone and save it with set_timezone first.")
+    return now.astimezone(ZoneInfo(timezone)).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+
+
+def due_window(due: DueFilter, timezone: str | None, now: datetime) -> tuple[datetime | None, datetime]:
+    if due == "overdue":
+        return None, now
+    midnight = _local_midnight(timezone, now)
+    tomorrow = (midnight + timedelta(days=1)).astimezone(UTC)
+    return (midnight.astimezone(UTC) if due == "today" else None), tomorrow
+
+
+def completion_window(period: CompletionFilter, timezone: str | None, now: datetime) -> tuple[datetime, datetime]:
+    today = _local_midnight(timezone, now)
+    if period in ("today", "yesterday"):
+        start = today if period == "today" else today - timedelta(days=1)
+        end = start + timedelta(days=1)
+    elif period in ("this_week", "last_week"):
+        start = today - timedelta(days=today.weekday())
+        if period == "last_week":
+            start -= timedelta(weeks=1)
+        end = start + timedelta(weeks=1)
+    else:
+        start = today.replace(day=1)
+        if period == "last_month":
+            start = (start - timedelta(days=1)).replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1)
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
+def personal_lists(db: Database, user_id: int | ObjectId) -> dict[ObjectId, dict]:
+    lists = db.todo_lists.find(
+        personal_query(user_id),
+        {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
+    )
+    return {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
+
+
 def list_personal(
     db: Database,
     user_id: int | ObjectId,
@@ -118,31 +164,31 @@ def list_personal(
     sort: str = "ascending",
     status: str = "all",
     query: str | None = None,
+    due_range: tuple[datetime | None, datetime] | None = None,
     limit: int | None = None,
     offset: int = 0,
 ) -> list[tuple[dict, dict]]:
-    lists = db.todo_lists.find(
-        personal_query(user_id),
-        {"name": 1, "scope": 1, "list_type": 1, "user_id": 1},
+    rows, _ = list_items_page(
+        db, personal_lists(db, user_id), sort=sort, status=status, query=query,
+        due_range=due_range, limit=limit, offset=offset,
     )
-    parents = {doc["_id"]: doc for doc in lists if isinstance(doc["_id"], ObjectId)}
-    return list_items(
-        db, parents, sort=sort, status=status, query=query, limit=limit, offset=offset,
-    )
+    return rows
 
 
-def list_items(
+def list_items_page(
     db: Database,
     parents: dict[ObjectId, dict],
     *,
     sort: str,
     status: str,
     query: str | None = None,
+    due_range: tuple[datetime | None, datetime] | None = None,
+    completed_range: tuple[datetime, datetime] | None = None,
     limit: int | None,
     offset: int,
-) -> list[tuple[dict, dict]]:
+) -> tuple[list[tuple[dict, dict]], int]:
     if not parents:
-        return []
+        return [], 0
 
     # MongoDB's $in also matches arrays containing an owned ID.
     filters: list[dict] = [{"list_id": {"$in": list(parents), "$not": {"$type": "array"}}}]
@@ -162,6 +208,16 @@ def list_items(
     elif status != "all":
         raise ValueError("Invalid Todo status filter.")
 
+    window = completed_range or due_range
+    sort_field = "created_at"
+    if window:
+        sort_field = "completed_at" if completed_range else "due_at"
+        start, end = window
+        bounds = {"$lt": end, "$not": {"$type": "array"}}
+        if start is not None:
+            bounds["$gte"] = start
+        filters.append({sort_field: bounds})
+
     search_text = (query or "").strip()
     if search_text:
         pattern = {"$regex": re.escape(search_text), "$options": "i"}
@@ -176,15 +232,18 @@ def list_items(
 
     item_query = filters[0] if len(filters) == 1 else {"$and": filters}
     direction = 1 if sort == "ascending" else -1
-    ordering = [("created_at", direction)]
-    if limit is not None:
+    ordering = [(sort_field, direction)]
+    if limit is not None or window:
         ordering.append(("_id", direction))  # Break ties between pages.
     cursor = db.todos.find(item_query).sort(ordering)
     if offset:
         cursor = cursor.skip(offset)
     if limit is not None:
-        cursor = cursor.limit(limit)
-    return [(item, parents[item["list_id"]]) for item in cursor]
+        cursor = cursor.limit(limit + 1)
+    rows = [(item, parents[item["list_id"]]) for item in cursor]
+    if (limit is not None and len(rows) > limit) or (offset and not rows):
+        return rows[:limit], db.todos.count_documents(item_query)
+    return rows, offset + len(rows)
 
 
 def get_personal(db: Database, user_id: int | ObjectId, todo_id: str) -> tuple[dict, dict] | None:
@@ -273,6 +332,7 @@ def create_in_list(
     reminder: dict | None = None,
     status: str = "todo",
     assignee_id: int | None = None,
+    creator_id: int | ObjectId | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     if status not in {"todo", "in_progress", "done"}:
@@ -292,7 +352,7 @@ def create_in_list(
         created_at=now,
         updated_at=now,
         title_key=title.lower(),
-        created_by_user_id=parent["user_id"],
+        created_by_user_id=creator_id if creator_id is not None else parent["user_id"],
         account_id=account_id,
         reminder=reminder,
     )
@@ -320,7 +380,10 @@ def create_in_list(
         if "reminder_delivery" in reminder:
             request["reminder.reminder_delivery"] = reminder["reminder_delivery"]
         initial["reminder"] = reminder
-    with guarded_lists(db, parent["_id"]):
+    with guarded_lists(db, parent["_id"]) as parents:
+        current = parents[parent["_id"]]
+        if current.get("scope") != parent.get("scope") or current.get("user_id") != parent.get("user_id"):
+            raise TodoValidationError("List changed. Refresh and retry.")
         try:
             item = db.todos.find_one_and_update(
                 request,
@@ -335,7 +398,47 @@ def create_in_list(
                 raise TodoValidationError(
                     "This request_id is already used for a different task."
                 ) from None
+        if parent.get("list_type") == "custom":
+            result = db.todo_lists.update_one(
+                {"_id": parent["_id"], "user_id": parent.get("user_id"), "scope": parent["scope"]},
+                {"$inc": {"task_generation": 1}},
+            )
+            if not result.matched_count:
+                db.todos.delete_one(_unchanged_item(item, parent))
+                raise TodoValidationError("List no longer exists.")
     return item, parent
+
+
+MAX_CAPTURE = 20
+
+
+def capture_titles(
+    db: Database, parent: dict, creator_id: int | ObjectId, entries: list[tuple[str, str]],
+) -> tuple[dict[int, dict], dict[int, str]]:
+    """Save (request ID, title) pairs independently, keyed by one-based input position."""
+    if not 1 <= len(entries) <= MAX_CAPTURE:
+        raise TodoValidationError(f"Provide 1 to {MAX_CAPTURE} task titles.")
+    if parent.get("scope") == "personal" and parent.get("user_id") != creator_id:
+        raise TodoValidationError("List not found.")
+    saved, failed = {}, {}
+    seen = set()
+    for position, (key, title) in enumerate(entries, start=1):
+        if key in seen:
+            failed[position] = "Use a separate request_id for each task."
+            continue
+        seen.add(key)
+        try:
+            saved[position], _ = create_in_list(
+                db, parent, key, title.strip(), None, None, creator_id=creator_id,
+            )
+        except TodoValidationError as exc:
+            failed[position] = str(exc)
+        except PyMongoError:
+            failed[position] = "Save unconfirmed. Check the list before resubmitting."
+            for remaining in range(position + 1, len(entries) + 1):
+                failed[remaining] = "Skipped because storage is unavailable."
+            break
+    return saved, failed
 
 
 def duplicate_personal(
@@ -349,7 +452,7 @@ def duplicate_personal(
         return None
     item, parent = row
     status = item.get("status") if item.get("status") in {"todo", "in_progress", "done"} else "todo"
-    duplicate, parent = create_in_list(
+    return create_in_list(
         db,
         parent,
         request_id,
@@ -359,15 +462,6 @@ def duplicate_personal(
         status=status,
         assignee_id=item.get("assignee_id"),
     )
-    if parent.get("list_type") == "custom":
-        result = db.todo_lists.update_one(
-            {"_id": parent["_id"], "user_id": user_id, "scope": "personal"},
-            {"$inc": {"task_generation": 1}},
-        )
-        if not result.matched_count:
-            db.todos.delete_one(_unchanged_item(duplicate, parent))
-            raise TodoValidationError("List no longer exists.")
-    return duplicate, parent
 
 
 def _unchanged_item(item: dict, parent: dict) -> dict:
@@ -505,6 +599,11 @@ def guarded_item_update(
             raise TodoValidationError("Destination must belong to the same personal owner.")
         if "title" in changes:
             changes["title_key"] = changes["title"].strip().lower()
+        if "status" in changes:
+            if changes["status"] != "done":
+                changes["completed_at"] = None
+            elif item.get("status") != "done":
+                changes["completed_at"] = changes.get("updated_at") or datetime.now(UTC)
         if bot_write and item.get("reminder") and (changes.get("status") == "done" or (
             "due_at" in changes and changes["due_at"] != item.get("due_at") and "reminder" not in changes
         )):

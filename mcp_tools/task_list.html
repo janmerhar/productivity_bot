@@ -1,0 +1,224 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Personal tasks</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.45 system-ui,sans-serif; --line: #8884; }
+  [hidden] { display: none; }
+  body { margin: 16px; }
+  h2 { font-size: 1.1rem; margin: 0; }
+  #summary { margin: 2px 0 12px; }
+  label,footer { display: flex; gap: 12px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
+  input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: #16846d; }
+  span { overflow-wrap: anywhere; }
+  small { display: block; opacity: .76; }
+  input:checked + span b { text-decoration: line-through; opacity: .65; }
+  b { font-weight: 500; }
+  strong { margin-left: auto; font-size: .79rem; color: light-dark(#ae3821,#ffad97); }
+  button { font: inherit; background: transparent; color: inherit; padding: 5px 12px; border: 1px solid var(--line); border-radius: 9px; }
+  button:enabled,input:enabled { cursor: pointer; }
+  button:disabled { opacity: .5; }
+  #refresh { margin-right: auto; }
+  #note,aside { font-size: .9rem; }
+  aside { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
+  #undo { margin-left: auto; }
+  footer { flex-wrap: wrap; }
+</style>
+<h2>Personal tasks</h2>
+<small id="summary"></small>
+<aside hidden><span role="status"></span><button id="undo">Undo</button></aside>
+<main></main>
+<footer>
+  <button id="refresh">Refresh</button>
+  <button id="prev">Previous</button>
+  <button id="next">Next</button>
+</footer>
+<div id="note" role="status">Loading tasks…</div>
+<script>
+  const select = selector => document.querySelector(selector);
+  const note = select("#note");
+  const pending = new Map();
+  let sequence = 0, filters, last, busy = false;
+
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject();
+      }, 30000);
+      pending.set(id, response => {
+        clearTimeout(timer);
+        if (response.error || response.result?.isError) reject();
+        else resolve(response.result);
+      });
+      parent.postMessage({jsonrpc: "2.0", id, method, params}, "*");
+    });
+  }
+
+  window.addEventListener("message", event => {
+    const msg = event.data;
+    if (event.source !== parent || msg?.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/notifications/tool-result" && !busy) {
+      last = null;
+      render(msg.params);
+    } else if (!msg.method && pending.has(msg.id)) {
+      pending.get(msg.id)(msg);
+      pending.delete(msg.id);
+    }
+  });
+
+  function dateLabeler(timeZone) {
+    const date = new Intl.DateTimeFormat("en", {timeZone, dateStyle: "medium"});
+    const time = new Intl.DateTimeFormat(undefined, {timeZone, timeStyle: "short"});
+    // Compare local calendar days even when the clock changes overnight.
+    const calendar = new Intl.DateTimeFormat("en", {timeZone, year: "numeric", month: "numeric", day: "numeric"});
+    function day(value) {
+      const parts = Object.fromEntries(calendar.formatToParts(value).map(p => [p.type, p.value]));
+      return Date.UTC(parts.year, parts.month - 1, parts.day) / 86400000;
+    }
+    const today = day(Date.now());
+    return value => {
+      const instant = new Date(value);
+      const label = ["Yesterday", "Today", "Tomorrow"][day(instant) - today + 1];
+      return (label || date.format(instant)) + " " + time.format(instant);
+    };
+  }
+
+  function render(result) {
+    const page = result?.structuredContent;
+    if (!Array.isArray(page?.items)) {
+      note.textContent = "Could not load tasks. Ask to list them again.";
+      return;
+    }
+    filters = result._meta?.filters;
+    const writable = filters && result._meta.canWrite === true;
+    const headings = {today: "Due today", overdue: "Overdue", today_or_overdue: "Today and overdue"};
+    select("h2").textContent = filters?.completed
+      ? "Completed " + filters.completed.replaceAll("_", " ")
+      : headings[filters?.due] || "Personal tasks";
+    let zone = result._meta?.timezone || "UTC", format;
+    try { format = dateLabeler(zone); }
+    catch { zone = "UTC"; format = dateLabeler(zone); }
+    const total = page.total ?? page.items.length;
+    const range = filters && total > page.items.length && page.items.length
+      ? (filters.offset + 1) + "–" + (filters.offset + page.items.length) + " of " : "";
+    select("#summary").textContent = range + total + (total === 1 ? " task" : " tasks") + " · " + zone;
+    if (!writable || page.items.some(task => task.id === last?.task.id && task.revision !== last.revision)) {
+      last = null;
+    }
+    const destinations = {dm_me: "Discord DM", auto: "Discord DM", chatgpt: "ChatGPT",
+                          channel: "Discord channel", dm_assignee: "Discord DM to assignee"};
+    const list = select("main");
+    list.textContent = page.items.length ? "" : "No matching tasks.";
+    for (const task of page.items) {
+      const row = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = task.status === "done";
+      box.disabled = box.checked || !writable;
+      const reminder = result._meta?.reminders?.[task.id];
+      box.onchange = () => update(filters.offset, {task, reminder, box});
+      const text = document.createElement("span");
+      const title = document.createElement("b");
+      title.textContent = task.title;
+      const detail = document.createElement("small");
+      const details = [task.list_name];
+      if (task.completed_at) details.push("Completed " + format(task.completed_at));
+      else if (task.due_at) details.push("Due " + format(task.due_at));
+      detail.textContent = details.join(" · ");
+      text.append(title, detail);
+      if (reminder && !box.checked) {
+        const alert = document.createElement("small");
+        alert.textContent = (destinations[reminder.delivery] || "Reminder") + " · " + format(reminder.at);
+        text.append(alert);
+      }
+      row.append(box, text);
+      if (!box.checked && Date.parse(task.due_at) < Date.now()) {
+        const late = document.createElement("strong");
+        late.textContent = "Overdue";
+        row.append(late);
+      }
+      list.append(row);
+    }
+    select("aside").hidden = !last;
+    select("footer").hidden = !filters;
+    select("#prev").hidden = !filters?.offset;
+    select("#next").hidden = !page.has_more;
+    note.textContent = writable ? "" : "Read-only";
+  }
+
+  const call = (name, args) => request("tools/call", {name, arguments: args});
+
+  async function undoCompletion() {
+    const {task, reminder, revision} = last;
+    const saved = await call("set_todo_status", {todo_id: task.id, status: task.status, revision});
+    if (saved?.structuredContent?.status !== task.status) throw Error();
+    last = null;
+    select("aside").hidden = true;
+    if (!reminder) return "Task reopened.";
+    if (Date.parse(reminder.at) <= Date.now()) return "Task reopened. The reminder time has passed.";
+    if (!["chatgpt", "auto", "dm_me"].includes(reminder.delivery))
+      return "Task reopened. Set the reminder again in Discord.";
+    try {
+      const timing = task.remind_before_minutes == null
+        ? {remind_at: reminder.at} : {remind_before_minutes: task.remind_before_minutes};
+      const restored = await call("update_todo", {todo_id: task.id, revision: saved.structuredContent.revision,
+        reminder_delivery: reminder.delivery, ...timing});
+      if (!restored?.structuredContent?.remind_at) throw Error();
+      return "Task and reminder restored.";
+    } catch {
+      return "Task reopened. Check the reminder before relying on it.";
+    }
+  }
+
+  async function update(offset, change) {
+    if (busy || !filters) return;
+    busy = true;
+    let message = "";
+    const box = change?.box;
+    const controls = document.querySelectorAll("button:enabled,input:enabled");
+    controls.forEach(control => control.disabled = true);
+    note.textContent = "Updating…";
+    try {
+      if (box) {
+        const {task, reminder} = change;
+        const saved = await call("complete_todo", {todo_id: task.id, revision: task.revision});
+        if (saved?.structuredContent?.status !== "done") throw Error();
+        last = {task, reminder, revision: saved.structuredContent.revision};
+        select("aside span").textContent = "Completed “" + task.title + "”";
+        select("aside").hidden = false;
+        message = "Task completed.";
+      } else if (change === "undo") {
+        message = await undoCompletion();
+      }
+      const load = offset => call("list_todos", {...filters, offset});
+      let result = await load(offset);
+      if (offset && !result.structuredContent.items.length) {
+        const finalPage = Math.ceil(result.structuredContent.total / filters.limit) - 1;
+        result = await load(Math.max(0, finalPage * filters.limit));
+      }
+      render(result);
+      if (message && !box) note.textContent = message;
+    } catch {
+      if (box && !message) box.checked = false;
+      note.textContent = (message || "Update not confirmed.") + " Refresh to check.";
+    } finally {
+      controls.forEach(control => control.disabled = !!message && control === box);
+      busy = false;
+    }
+  }
+
+  select("footer").hidden = true;
+  select("#undo").onclick = () => update(filters.offset, "undo");
+  select("#refresh").onclick = () => update(filters.offset);
+  select("#prev").onclick = () => update(Math.max(0, filters.offset - filters.limit));
+  select("#next").onclick = () => update(filters.offset + filters.limit);
+  request("ui/initialize", {
+    appInfo: {name: "productivity-tasks", version: "1.0.0"},
+    appCapabilities: {}, protocolVersion: "2026-01-26"
+  }).then(() => parent.postMessage({jsonrpc: "2.0", method: "ui/notifications/initialized", params: {}}, "*"))
+    .catch(() => note.textContent = "Could not connect to the task list.");
+</script>
+</html>
