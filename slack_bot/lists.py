@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from bson import ObjectId
 from pymongo.database import Database
@@ -15,6 +16,7 @@ from services.todo_lists import (
     save_list,
 )
 from services.todo_service import TodoValidationError, update_personal
+from slack_bot import delivery as slack_delivery
 from slack_bot.todos import (
     SOURCE_HOME,
     SOURCE_LIST,
@@ -24,6 +26,7 @@ from slack_bot.todos import (
     owned_task,
 )
 
+logger = logging.getLogger(__name__)
 PAGE_SIZE = 10
 MAX_LIST_OPTIONS = 100
 MAX_OPTION_LABEL = 75
@@ -285,7 +288,17 @@ def confirm_list_removal(
     *,
     delete: bool,
 ) -> int:
-    return remove_list_items(db, owner, list_id, revision, True, delete=delete)
+    todo_ids = slack_delivery.todo_ids_in_list(db, list_id)
+    removed = remove_list_items(db, owner, list_id, revision, True, delete=delete)
+    if todo_ids:
+        try:
+            slack_delivery.cancel_todo_jobs(db, todo_ids=todo_ids)
+        except Exception as exc:
+            logger.warning(
+                "Slack task alert cancellation deferred category=%s",
+                type(exc).__name__,
+            )
+    return removed
 
 
 def move_task_and_destinations(
@@ -328,6 +341,13 @@ def move_personal_task(
         ) from None
     if updated is None:
         raise TodoValidationError("Task changed. Refresh and retry.")
+    try:
+        slack_delivery.sync_todo_job_from_db(db, owner, todo_id)
+    except Exception as exc:
+        logger.warning(
+            "Slack task alert sync deferred category=%s",
+            type(exc).__name__,
+        )
     return updated
 
 

@@ -333,6 +333,7 @@ def create_in_list(
     status: str = "todo",
     assignee_id: int | None = None,
     creator_id: int | ObjectId | None = None,
+    slack_due_alert: dict | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     if status not in {"todo", "in_progress", "done"}:
@@ -355,6 +356,7 @@ def create_in_list(
         created_by_user_id=creator_id if creator_id is not None else parent["user_id"],
         account_id=account_id,
         reminder=reminder,
+        slack_due_alert=slack_due_alert,
     )
     request = {
         "list_id": {"$eq": parent["_id"], "$not": {"$type": "array"}},
@@ -370,7 +372,7 @@ def create_in_list(
     initial = new_todo.model_dump(
         exclude={
             "list_id", "request_id", "title", "body", "status", "assignee_id",
-            "due_at", "remind_at", "account_id", "reminder",
+            "due_at", "remind_at", "account_id", "reminder", "slack_due_alert",
         }
     )
     if account_id is not None:
@@ -380,6 +382,10 @@ def create_in_list(
         if "reminder_delivery" in reminder:
             request["reminder.reminder_delivery"] = reminder["reminder_delivery"]
         initial["reminder"] = reminder
+    if slack_due_alert is not None:
+        request["slack_due_alert.enabled"] = True
+        request["slack_due_alert.due_at"] = slack_due_alert["due_at"]
+        initial["slack_due_alert"] = slack_due_alert
     with guarded_lists(db, parent["_id"]) as parents:
         current = parents[parent["_id"]]
         if current.get("scope") != parent.get("scope") or current.get("user_id") != parent.get("user_id"):
@@ -473,6 +479,14 @@ def _unchanged_item(item: dict, parent: dict) -> dict:
     }
 
 
+def _same_utc_datetime(first: object, second: object) -> bool:
+    if not isinstance(first, datetime) or not isinstance(second, datetime):
+        return first == second
+    first = first.replace(tzinfo=UTC) if first.tzinfo is None else first.astimezone(UTC)
+    second = second.replace(tzinfo=UTC) if second.tzinfo is None else second.astimezone(UTC)
+    return first == second
+
+
 def update_personal(
     db: Database,
     user_id: ObjectId,
@@ -483,7 +497,15 @@ def update_personal(
     expected_revision: int | None = None,
     expected_reminder_state: str | None = None,
 ) -> tuple[dict, dict] | None:
-    editable = {"title", "body", "due_at", "status", "remind_at", "reminder"}
+    editable = {
+        "title",
+        "body",
+        "due_at",
+        "status",
+        "remind_at",
+        "reminder",
+        "slack_due_alert",
+    }
     if (not changes and destination is None) or changes.keys() - editable:
         raise TodoValidationError("Supply at least one editable task field.")
     row = get_personal(db, user_id, todo_id)
@@ -498,6 +520,14 @@ def update_personal(
         changes = {**changes, "list_id": destination["_id"], "updated_at": datetime.now(UTC)}
     if not changes or (changes == {"status": "done"} and item.get("status") == "done"):
         return row
+    if changes.get("status") == "done":
+        changes.setdefault("slack_due_alert", None)
+    if (
+        "due_at" in changes
+        and not _same_utc_datetime(changes.get("due_at"), item.get("due_at"))
+        and "slack_due_alert" not in changes
+    ):
+        changes["slack_due_alert"] = None
     query = _unchanged_item(item, parent)
     if expected_reminder_state is not None:
         # Delivery changes reminder state without incrementing the task revision.
@@ -583,6 +613,7 @@ def guarded_item_update(
     if isinstance(item.get("_id"), ObjectId):
         query = {**query, "_id": item["_id"]}
     changes = dict(update.get("$set", {}))
+    unset: dict[str, str] = {}
     with guarded_lists(
         db,
         item.get("list_id"),
@@ -605,12 +636,31 @@ def guarded_item_update(
             elif item.get("status") != "done":
                 changes["completed_at"] = changes.get("updated_at") or datetime.now(UTC)
         if bot_write and item.get("reminder") and (changes.get("status") == "done" or (
-            "due_at" in changes and changes["due_at"] != item.get("due_at") and "reminder" not in changes
+            "due_at" in changes and not _same_utc_datetime(changes["due_at"], item.get("due_at")) and "reminder" not in changes
         )):
             changes.update(reminder=None, remind_at=None)
+        if bot_write and item.get("slack_due_alert") and (
+            changes.get("status") == "done"
+            or (
+                "due_at" in changes
+                and not _same_utc_datetime(changes["due_at"], item.get("due_at"))
+                and "slack_due_alert" not in changes
+            )
+        ):
+            changes["slack_due_alert"] = None
+        if "slack_due_alert" in changes and changes["slack_due_alert"] is None:
+            changes.pop("slack_due_alert")
+            unset["slack_due_alert"] = ""
+        update_document = {
+            **update,
+            "$set": changes,
+            "$inc": {**update.get("$inc", {}), "revision": 1},
+        }
+        if unset:
+            update_document["$unset"] = {**update.get("$unset", {}), **unset}
         updated = db.todos.find_one_and_update(
             {**query, "list_id": item.get("list_id"), "revision": item.get("revision")},
-            {**update, "$set": changes, "$inc": {**update.get("$inc", {}), "revision": 1}},
+            update_document,
             return_document=ReturnDocument.AFTER,
         )
     if updated is None and provided_item is not None:
