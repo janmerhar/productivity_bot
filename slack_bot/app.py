@@ -8,6 +8,7 @@ from datetime import date
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from bson import ObjectId
 from pymongo import MongoClient
 from pymongo.database import Database
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -256,6 +257,7 @@ from slack_bot.shared import (
     set_shared_task_status,
     shared_list_blocks_for_user,
     shared_list_summary,
+    shared_task_card_blocks,
     submitted_assignee,
     submitted_capture_assignee,
     submitted_capture_fields,
@@ -1992,6 +1994,7 @@ def _notification_unavailable_view(kind: str) -> dict:
         "reminder": "Reminder",
         "habit": "Habit",
         "timer": "Timer",
+        "shared": "Shared task",
     }.get(kind, "Item")
     return {
         "type": "modal",
@@ -2075,9 +2078,15 @@ async def _notification_open_view(
     team: str,
     user: str,
     parsed: dict,
+    *,
+    client=None,
 ) -> dict:
     kind = parsed["kind"]
     source_id = parsed["source_id"]
+    if kind == "shared":
+        return await _shared_notification_open_view(
+            db, client, team, user, source_id
+        )
     account_owner = (
         await owner(db, team, user, create=False)
         if db is not None
@@ -2167,6 +2176,37 @@ async def _notification_open_view(
                 )
             )
     return _notification_unavailable_view(kind)
+
+
+async def _shared_notification_open_view(
+    db: Database | None,
+    client,
+    team: str,
+    user: str,
+    source_id: str,
+) -> dict:
+    if db is None or client is None or not ObjectId.is_valid(source_id):
+        return _notification_unavailable_view("shared")
+    task = await asyncio.to_thread(
+        db.slack_shared_tasks.find_one,
+        {"_id": ObjectId(source_id), "team": team},
+    )
+    channel = task.get("channel") if isinstance(task, dict) else None
+    if not isinstance(channel, str) or not channel:
+        return _notification_unavailable_view("shared")
+    try:
+        await authorize_shared(client, db, team, channel, user)
+    except SharedError:
+        return _notification_unavailable_view("shared")
+    row = await asyncio.to_thread(
+        get_shared_task, db, team, channel, source_id
+    )
+    if row is None:
+        return _notification_unavailable_view("shared")
+    task, parent = row
+    return _notification_modal(
+        "Shared task", shared_task_card_blocks(task, parent)
+    )
 
 
 async def _open_task_modal(
@@ -3578,6 +3618,14 @@ def create_app(
             try:
                 await asyncio.to_thread(
                     slack_delivery.repair_habit_jobs,
+                    db,
+                    now=slack_delivery.current_utc(),
+                )
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(
+                    slack_delivery.repair_shared_due_jobs,
                     db,
                     now=slack_delivery.current_utc(),
                 )
@@ -5817,7 +5865,9 @@ def create_app(
                 text="Couldn't open this item. Refresh and try again.",
             )
             return
-        view = await _notification_open_view(db, team, user, parsed)
+        view = await _notification_open_view(
+            db, team, user, parsed, client=client
+        )
         await client.views_open(trigger_id=trigger, view=view)
 
     @app.action(ACTION_HABIT_DM_COMPLETE)
@@ -8765,6 +8815,14 @@ def create_app(
             )
             return
         await ack()
+        try:
+            await asyncio.to_thread(
+                slack_delivery.repair_shared_due_jobs,
+                db,
+                now=slack_delivery.current_utc(),
+            )
+        except Exception:
+            pass
         if client is not None:
             await publish_home(client, db, team, user)
 

@@ -585,7 +585,11 @@ def remove_shared_list(
                     "$set": {"updated_at": current_utc()},
                 },
             )
-        return len(tasks)
+    from slack_bot.delivery import sync_shared_due_job
+
+    for task in tasks:
+        sync_shared_due_job(db, str(task["_id"]))
+    return len(tasks)
 
 
 def _create_task_record(
@@ -934,6 +938,10 @@ async def capture_shared_task(
         due_timezone=due_timezone,
         due_alert_enabled=due_alert_enabled,
     )
+    if created:
+        from slack_bot.delivery import sync_shared_due_job
+
+        await asyncio.to_thread(sync_shared_due_job, db, str(task["_id"]))
     if not created:
         return {
             "task": task,
@@ -1063,7 +1071,10 @@ def _update_task(
             {"_id": parent_id},
             {"$inc": {"task_generation": 1}, "$set": {"updated_at": now}},
         )
-        return task, updated, parent
+    from slack_bot.delivery import sync_shared_due_job
+
+    sync_shared_due_job(db, str(updated["_id"]))
+    return task, updated, parent
 
 
 async def edit_shared_task(
@@ -1223,7 +1234,10 @@ async def delete_shared_task(
                 {"_id": parent_id},
                 {"$inc": {"task_generation": 1}, "$set": {"updated_at": now}},
             )
-            return current
+        from slack_bot.delivery import sync_shared_due_job
+
+        sync_shared_due_job(db, str(object_id))
+        return current
 
     deleted_task = await asyncio.to_thread(remove)
     refreshed = await _refresh_task_card(
