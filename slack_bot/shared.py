@@ -50,6 +50,7 @@ UNASSIGN_VALUE = "__unassign__"
 
 ACTION_SHARED_PREV = "previous_shared_list_page"
 ACTION_SHARED_NEXT = "next_shared_list_page"
+ACTION_SHARED_NEW_TASK = "new_shared_task"
 ACTION_SHARED_CREATE = "create_shared_list"
 ACTION_SHARED_RENAME = "rename_shared_list"
 ACTION_SHARED_CLEAR = "clear_shared_list"
@@ -79,6 +80,8 @@ CAPTURE_TITLE_BLOCK_ID = "shared_task_title_block"
 CAPTURE_TITLE_ACTION_ID = "shared_task_title"
 CAPTURE_NOTES_BLOCK_ID = "shared_task_notes_block"
 CAPTURE_NOTES_ACTION_ID = "shared_task_notes"
+CAPTURE_ASSIGNEE_BLOCK_ID = "shared_task_assignee_block"
+CAPTURE_ASSIGNEE_ACTION_ID = "shared_task_assignee"
 SEARCH_BLOCK_ID = "shared_search_block"
 SEARCH_ACTION_ID = "shared_search"
 ASSIGN_BLOCK_ID = "shared_assign_block"
@@ -1331,13 +1334,22 @@ def shared_list_blocks(
         blocks.append({"type": "actions", "elements": pagination})
     create_value = json.dumps({"page": page, "channel": channel})
     search_value = json.dumps({"page": page, "channel": channel})
+    new_task_value = json.dumps(
+        {"page": page, "channel": channel},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     blocks.append(
         {
             "type": "actions",
             "elements": [
                 _button(
-                    "Create list", ACTION_SHARED_CREATE, create_value, style="primary"
+                    "New shared task",
+                    ACTION_SHARED_NEW_TASK,
+                    new_task_value,
+                    style="primary",
                 ),
+                _button("Create list", ACTION_SHARED_CREATE, create_value),
                 _button("Search tasks", ACTION_SHARED_SEARCH, search_value),
             ],
         }
@@ -1346,7 +1358,50 @@ def shared_list_blocks(
 
 
 def _modal_metadata(payload: dict) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    encoded = json.dumps(
+        payload,
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    if len(encoded) > 3000:
+        raise SharedError(
+            "This form is too large to continue. Reopen it and shorten the draft."
+        )
+    return encoded
+
+
+def _parse_capture_draft(payload: object) -> dict | None:
+    if not isinstance(payload, dict):
+        return None
+    if payload.keys() - {"request_id", "title", "body"}:
+        return None
+    request_id = payload.get("request_id")
+    if (
+        not isinstance(request_id, str)
+        or not request_id.startswith("slack:")
+        or len(request_id) > 200
+    ):
+        return None
+    draft: dict = {"request_id": request_id}
+    if "title" in payload:
+        title = payload["title"]
+        if (
+            not isinstance(title, str)
+            or len(title) > MAX_TITLE_LENGTH
+            or "\n" in title
+            or "\r" in title
+        ):
+            return None
+        draft["title"] = title
+    if "body" in payload:
+        body = payload["body"]
+        if not isinstance(body, str) or len(body) > MAX_NOTES_LENGTH:
+            return None
+        draft["body"] = body
+    if len(draft.get("title", "")) + len(draft.get("body", "")) > MAX_NOTES_LENGTH:
+        return None
+    return draft
 
 
 def _identity_page_metadata(raw: object) -> dict | None:
@@ -1382,7 +1437,16 @@ def _identity_page_metadata(raw: object) -> dict | None:
 
 
 def parse_shared_list_modal_metadata(raw: object) -> dict | None:
-    return _identity_page_metadata(raw)
+    parsed = _identity_page_metadata(raw)
+    if parsed is None:
+        return None
+    payload = json.loads(raw)
+    if "capture_draft" in payload:
+        draft = _parse_capture_draft(payload["capture_draft"])
+        if draft is None:
+            return None
+        parsed["capture_draft"] = draft
+    return parsed
 
 
 def parse_shared_action(raw: object) -> dict | None:
@@ -1539,8 +1603,10 @@ def parse_shared_capture_metadata(raw: object) -> dict | None:
         or not channel
         or not isinstance(request_id, str)
         or not request_id.startswith("slack:")
-        or not isinstance(source_ts, str)
-        or not source_ts
+        or (
+            source_ts is not None
+            and (not isinstance(source_ts, str) or not source_ts)
+        )
     ):
         return None
     return {
@@ -1598,6 +1664,18 @@ def submitted_capture_fields(view: object) -> tuple[str, str | None, str]:
     return raw_title, raw_body or None, list_id
 
 
+def submitted_capture_assignee(view: object) -> str | None:
+    option = _submitted_element(
+        view, CAPTURE_ASSIGNEE_BLOCK_ID, CAPTURE_ASSIGNEE_ACTION_ID
+    ).get("selected_option")
+    value = option.get("value") if isinstance(option, dict) else None
+    if value == UNASSIGN_VALUE:
+        return None
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
 def submitted_task_fields(view: object) -> tuple[str, str | None, str]:
     title = _submitted_element(
         view, EDIT_TITLE_BLOCK_ID, TITLE_ACTION_ID
@@ -1640,37 +1718,63 @@ def create_shared_list_modal_view(
     user: str,
     channel: str,
     page: int,
+    *,
+    capture_draft: dict | None = None,
 ) -> dict:
+    metadata: dict = {
+        "team": team,
+        "user": user,
+        "channel": channel,
+        "page": page,
+    }
+    if capture_draft is not None:
+        draft = _parse_capture_draft(capture_draft)
+        if draft is None:
+            raise SharedError("Couldn't continue with this shared task draft.")
+        metadata["capture_draft"] = draft
+    blocks: list[dict] = []
+    if capture_draft is not None:
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        "No shared lists in this channel yet. "
+                        "Create one to continue your task."
+                    ),
+                },
+            }
+        )
+    blocks.append(
+        {
+            "type": "input",
+            "block_id": LIST_NAME_BLOCK_ID,
+            "label": {"type": "plain_text", "text": "List name"},
+            "hint": {
+                "type": "plain_text",
+                "text": (
+                    "1 to 80 characters, unique in this channel. "
+                    "Only eligible channel members can see it."
+                ),
+            },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": LIST_NAME_ACTION_ID,
+                "min_length": 1,
+                "max_length": 80,
+                "placeholder": {"type": "plain_text", "text": "List name"},
+            },
+        }
+    )
     return {
         "type": "modal",
         "callback_id": MODAL_SHARED_CREATE,
-        "private_metadata": _modal_metadata(
-            {"team": team, "user": user, "channel": channel, "page": page}
-        ),
+        "private_metadata": _modal_metadata(metadata),
         "title": {"type": "plain_text", "text": "Create shared list"},
         "submit": {"type": "plain_text", "text": "Create"},
         "close": {"type": "plain_text", "text": "Cancel"},
-        "blocks": [
-            {
-                "type": "input",
-                "block_id": LIST_NAME_BLOCK_ID,
-                "label": {"type": "plain_text", "text": "List name"},
-                "hint": {
-                    "type": "plain_text",
-                    "text": (
-                        "1 to 80 characters, unique in this channel. "
-                        "Only eligible channel members can see it."
-                    ),
-                },
-                "element": {
-                    "type": "plain_text_input",
-                    "action_id": LIST_NAME_ACTION_ID,
-                    "min_length": 1,
-                    "max_length": 80,
-                    "placeholder": {"type": "plain_text", "text": "List name"},
-                },
-            }
-        ],
+        "blocks": blocks,
     }
 
 
@@ -1791,10 +1895,13 @@ def capture_task_modal_view(
     user: str,
     channel: str,
     request_id: str,
-    source_ts: str,
-    title: str,
+    source_ts: str | None,
+    title: str | None,
     body: str | None,
     lists: list[dict],
+    *,
+    selected_list_id: str | None = None,
+    assignees: list[str] | None = None,
 ) -> dict:
     options = _list_options(lists)
     title_element: dict = {
@@ -1815,6 +1922,21 @@ def capture_task_modal_view(
     }
     if body:
         body_element["initial_value"] = body[:MAX_NOTES_LENGTH]
+    destination_element: dict = {
+        "type": "static_select",
+        "action_id": DESTINATION_ACTION_ID,
+        "options": options,
+    }
+    initial_destination = None
+    if selected_list_id:
+        initial_destination = next(
+            (option for option in options if option["value"] == selected_list_id),
+            None,
+        )
+    if initial_destination is None and options:
+        initial_destination = options[0]
+    if initial_destination is not None:
+        destination_element["initial_option"] = initial_destination
     blocks: list[dict] = [
         {
             "type": "section",
@@ -1844,14 +1966,43 @@ def capture_task_modal_view(
             "type": "input",
             "block_id": DESTINATION_BLOCK_ID,
             "label": {"type": "plain_text", "text": "Shared list"},
-            "element": {
-                "type": "static_select",
-                "action_id": DESTINATION_ACTION_ID,
-                "options": options,
-                "initial_option": options[0],
-            },
+            "element": destination_element,
         },
     ]
+    if assignees:
+        assignee_options = [
+            {
+                "text": {"type": "plain_text", "text": "No assignee"},
+                "value": UNASSIGN_VALUE,
+            }
+        ]
+        for member in assignees[:99]:
+            if (
+                not isinstance(member, str)
+                or not member
+                or member == UNASSIGN_VALUE
+            ):
+                continue
+            assignee_options.append(
+                {
+                    "text": {"type": "plain_text", "text": _option_label(member)},
+                    "value": member,
+                }
+            )
+        blocks.append(
+            {
+                "type": "input",
+                "block_id": CAPTURE_ASSIGNEE_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Assignee"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": CAPTURE_ASSIGNEE_ACTION_ID,
+                    "options": assignee_options,
+                    "initial_option": assignee_options[0],
+                },
+            }
+        )
     return {
         "type": "modal",
         "callback_id": MODAL_SHARED_CAPTURE,
