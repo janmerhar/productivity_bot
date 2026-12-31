@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from datetime import date
+from difflib import get_close_matches
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -434,15 +435,20 @@ HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
     "/pbot lists, /pbot today, /pbot remind [text], /pbot reminders, "
     "/pbot habits, /pbot focus [minutes], /pbot break [minutes], "
-    "/pbot timer, /pbot shared, or /pbot settings. Use the Add to Personal "
-    "Todo, Add to Todo, Create Reminder, or Start Pomodoro message shortcut. "
+    "/pbot timer, /pbot shared, /pbot shared add [title], or /pbot settings. "
+    "Global shortcuts: New personal task and New reminder. "
+    "Message shortcuts: Add to Personal Todo, Add to Todo, Create Reminder, "
+    "and Start Pomodoro. "
+    "Set your timezone, assignment notifications, and shared deadline DMs "
+    "with /pbot settings. "
     "Personal tasks, lists, reminders, habits, timers, and due alerts stay "
     "private; shared tasks belong to the current channel's shared lists. "
     "Tasks can be due on a date without a time; date-only deadlines have "
     "no exact-time DM alert. "
     "Examples: /pbot add Email Sam about Friday, /pbot add, /pbot list "
-    "(then choose Completed history), /pbot today, /pbot shared, or "
-    "/pbot settings. Open App Home for your private dashboard."
+    "(then choose Completed history), /pbot today, /pbot shared, "
+    "/pbot shared add Review proposal (then choose an existing channel list), "
+    "or /pbot settings. Open App Home for your private dashboard."
 )
 
 
@@ -476,6 +482,64 @@ def split_command(text: str) -> tuple[str, str]:
     return route, title
 
 
+SUPPORTED_COMMANDS = (
+    "add",
+    "list",
+    "lists",
+    "today",
+    "remind",
+    "reminders",
+    "habits",
+    "focus",
+    "break",
+    "timer",
+    "shared",
+    "settings",
+    "help",
+)
+
+
+def _unknown_command_feedback(raw: object) -> tuple[str, str | None]:
+    bounded = str(raw or "").strip()[:200]
+    if bounded.lower().startswith("shared "):
+        suffix = bounded[7:].split(None, 1)[0][:100]
+        matches = get_close_matches(
+            suffix.lower(),
+            ["add"],
+            n=1,
+            cutoff=0.75,
+        )
+        return (
+            escape_slack_text("shared ..."),
+            "shared add" if matches else None,
+        )
+    token = (bounded.split(None, 1)[0] if bounded else "")[:100]
+    candidates = [
+        command for command in SUPPORTED_COMMANDS if command != token.lower()
+    ]
+    matches = get_close_matches(
+        token.lower(),
+        candidates,
+        n=1,
+        cutoff=0.75,
+    )
+    return (
+        escape_slack_text(token.replace("`", "'")),
+        matches[0] if matches else None,
+    )
+
+
+def _unknown_command_message(raw: object) -> str:
+    safe_route, suggestion = _unknown_command_feedback(raw)
+    message = (
+        f"Unknown command `/pbot {safe_route}` was not recognized. "
+        "Nothing was changed."
+    )
+    if suggestion:
+        message += f" Did you mean `/pbot {suggestion}`?"
+    return message
+
+
 def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
     blocks = [
         {
@@ -501,7 +565,9 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "- `/pbot break [minutes]` - Start a private break timer (default 5).\n"
                     "- `/pbot timer` - Show your private Pomodoro timer card.\n"
                     "- `/pbot shared` - Browse shared lists in the current channel when sharing is allowed.\n"
-                    "- `/pbot settings` - Set your timezone and assignment notifications.\n"
+                    "- `/pbot shared add [title]` - Open a shared task form with an optional title; choose an existing shared list in the current channel.\n"
+                    "- `/pbot settings` - Set your timezone, assignment notifications, and shared deadline DMs.\n"
+                    "Global shortcuts: **New personal task** and **New reminder**.\n"
                     "Message shortcuts: **Add to Personal Todo**, **Add to Todo**, **Create Reminder**, and **Start Pomodoro**.\n"
                     "Open the App Home tab for your private dashboard."
                 ),
@@ -509,17 +575,13 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
         },
     ]
     if unknown_route:
-        safe_route = escape_slack_text(unknown_route[:100].replace("`", "'"))
         blocks.insert(
             1,
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": (
-                        f"Unknown command `/pbot {safe_route}` was not recognized. "
-                        "Nothing was changed."
-                    ),
+                    "text": _unknown_command_message(unknown_route),
                 },
             },
         )
@@ -533,8 +595,10 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "- *Private:* personal tasks, personal lists, reminders, "
                     "habits, focus/break timers, and due alerts stay in your "
                     "private App Home or direct messages.\n"
-                    "- *Shared:* `/pbot shared` and *Add to Todo* use the "
-                    "current channel's shared lists when sharing is allowed.\n"
+                    "- *Shared:* `/pbot shared`, `/pbot shared add`, and "
+                    "*Add to Todo* use the current channel's shared lists "
+                    "when sharing is allowed; you choose an existing list in "
+                    "the form.\n"
                     "Due dates: tasks and shared deadlines can be date-only "
                     "(no exact-time DM alert) or include an optional due time."
                 ),
@@ -555,12 +619,24 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "- `/pbot list` - filter by list or choose *Completed history*.\n"
                     "- `/pbot today` - see private tasks due today; use "
                     "*Overdue* or open App Home's *Assigned to me* for more.\n"
-                    "- `/pbot shared` - browse shared lists in this channel."
+                    "- `/pbot shared` - browse shared lists in this channel.\n"
+                    "- `/pbot shared add Review proposal` - open the shared "
+                    "task form, then choose an existing shared list in this "
+                    "channel."
                 ),
             },
         }
     )
     return blocks
+
+
+def _unknown_command_payload(raw: object) -> dict:
+    message = _unknown_command_message(raw)
+    return {
+        "response_type": "ephemeral",
+        "text": f"{message}\n\n{HELP_TEXT}",
+        "blocks": _help_blocks(unknown_route=str(raw or "")),
+    }
 
 
 def _slack_request_id(team: str, user: str, trigger_id: object) -> str | None:
@@ -3156,14 +3232,9 @@ def create_app(
             )
             return
         if route == "shared" and title:
-            unknown_route = "shared ..."
+            suffix_token = title.split(None, 1)[0][:100]
             await ack(
-                response_type="ephemeral",
-                text=(
-                    f"Unknown command `/pbot {unknown_route}` was not "
-                    f"recognized. Nothing was changed.\n\n{HELP_TEXT}"
-                ),
-                blocks=_help_blocks(unknown_route=unknown_route),
+                **_unknown_command_payload(f"shared {suffix_token}")
             )
             return
         if route in ("shared", "shared add"):
@@ -3270,15 +3341,7 @@ def create_app(
             await client.views_open(trigger_id=trigger, view=view)
             return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
-        safe_route = route[:100].replace("`", "'")
-        await ack(
-            response_type="ephemeral",
-            text=(
-                f"Unknown command `/pbot {safe_route}` was not recognized. "
-                f"Nothing was changed.\n\n{HELP_TEXT}"
-            ),
-            blocks=_help_blocks(unknown_route=route),
-        )
+        await ack(**_unknown_command_payload(route))
 
     @app.shortcut(SHORTCUT_NEW_PERSONAL_TASK)
     @app.shortcut(SHORTCUT_ADD_TODO)
