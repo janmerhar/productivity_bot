@@ -20,3 +20,4 @@ class MongoSettings(BaseSettings):
     )
 
     mongo_uri: NonEmptyStr = Field(repr=False)
+    slack_discord_linking: bool = False
