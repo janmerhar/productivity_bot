@@ -1453,6 +1453,23 @@ def reminder_details_blocks(
     ]
 
 
+def reminder_detail_modal_view(
+    item: dict,
+    team: str,
+    user: str,
+) -> dict:
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": "Reminder details"},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            block
+            for block in reminder_details_blocks(item, team, user)
+            if block.get("type") != "actions"
+        ],
+    }
+
+
 def _list_row_buttons(
     item: dict,
     team: str,
