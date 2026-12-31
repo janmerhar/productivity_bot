@@ -1411,12 +1411,14 @@ def timer_blocks(
     remaining = _format_duration(int(timer.get("remaining_seconds") or 0))
     lines = [
         f"*{mode}* is *{state}*.",
-        f"Remaining: {remaining} ({int(timer.get('duration_minutes') or 0)} min phase).",
+        f"Remaining (snapshot): {remaining} ({int(timer.get('duration_minutes') or 0)} min phase).",
     ]
     if timer.get("local_end_at"):
-        lines.append(f"Local end: {timer['local_end_at']} ({timer.get('timezone')})")
+        lines.append(
+            f"Scheduled end: {timer['local_end_at']} ({timer.get('timezone')})"
+        )
     elif timer.get("end_at"):
-        lines.append(f"UTC end: {timer['end_at']}")
+        lines.append(f"Scheduled end (UTC): {timer['end_at']}")
     lines.append(
         f"Streak: {timer.get('streak', 0)} · Best: {timer.get('best_streak', 0)}"
     )
