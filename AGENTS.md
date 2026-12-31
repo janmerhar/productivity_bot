@@ -15,6 +15,7 @@ This repository contains a self-hosted Discord productivity bot. The main runtim
 - Install dependencies with:
   - `pip install -r packages.pip`
 - The app reads configuration from the root `.env` via `config/env.py`.
+- The Slack runtime reads root `.env.slack` via `config/slack_env.py`; use `.env.slack.example` as its template.
 - Do not commit or print secrets from `.env`, `credentials.json`, `token.json`, or similar auth files.
 
 ## Important Run Commands

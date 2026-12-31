@@ -5,6 +5,7 @@ __pycache__/
 .env*
 !.env.example
 !.env.mcp.example
+!.env.slack.example
 !tests/e2e/.env.example
 .token-oauth
 

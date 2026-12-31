@@ -19,6 +19,10 @@ from slack_bot.habits import (
     normalize_page as normalize_habit_page,
 )
 from slack_bot.identity import owner
+from slack_bot.policy import (
+    ACTION_WORKSPACE_SETTINGS,
+    is_workspace_admin,
+)
 from slack_bot.pomodoro import peek_timer, timer_blocks
 from slack_bot.todos import (
     SOURCE_HOME,
@@ -35,11 +39,15 @@ MAX_HOME_BLOCKS = 100
 VIEW_TODOS = "todos"
 VIEW_HABITS = "habits"
 VIEW_TIMER = "timer"
+VIEW_ASSIGNED = "assigned"
 ACTION_HOME_TODOS = "show_home_todos"
 ACTION_HOME_TIMER = "show_home_timer"
+ACTION_HOME_ASSIGNED = "show_home_assigned"
 MODAL_SETTINGS = "settings_modal"
 SETTINGS_TIMEZONE_BLOCK_ID = "timezone_block"
 SETTINGS_TIMEZONE_ACTION_ID = "timezone"
+SETTINGS_ASSIGNMENT_DM_BLOCK_ID = "assignment_dm_block"
+SETTINGS_ASSIGNMENT_DM_ACTION_ID = "assignment_dm"
 SETTINGS_TIMEZONE_ERROR = (
     "Use a valid IANA timezone, such as Europe/Ljubljana."
 )
@@ -51,6 +59,15 @@ def saved_timezone(db: Database, account: ObjectId | None) -> str | None:
     record = db.user_settings.find_one({"account_id": account}, {"timezone": 1})
     raw = record.get("timezone") if record else None
     return normalize_timezone(raw) if isinstance(raw, str) else None
+
+
+def saved_assignment_dm(db: Database, account: ObjectId | None) -> bool:
+    if db is None or not isinstance(account, ObjectId):
+        return True
+    record = db.user_settings.find_one(
+        {"account_id": account}, {"assignment_dm_enabled": 1}
+    )
+    return not record or record.get("assignment_dm_enabled") is not False
 
 
 def save_timezone(
@@ -76,10 +93,36 @@ def save_timezone(
     return resolved
 
 
+def save_personal_settings(
+    db: Database,
+    account: ObjectId,
+    raw_timezone: str,
+    assignment_dm_enabled: bool,
+) -> str:
+    resolved = resolve_timezone(raw_timezone if isinstance(raw_timezone, str) else "")
+    if resolved is None:
+        raise ValueError(SETTINGS_TIMEZONE_ERROR)
+    now = datetime.now(UTC).isoformat()
+    fields = SettingsUpdate(
+        account_id=account,
+        timezone=resolved,
+        updated_at=now,
+    ).model_dump(exclude_none=True)
+    fields["assignment_dm_enabled"] = bool(assignment_dm_enabled)
+    db.user_settings.find_one_and_update(
+        {"account_id": account},
+        {"$set": fields, "$setOnInsert": {"created_at": now}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return resolved
+
+
 def settings_modal_view(
     team: str,
     user: str,
     timezone: str | None = None,
+    assignment_dm_enabled: bool = True,
 ) -> dict:
     element = {
         "type": "plain_text_input",
@@ -110,7 +153,53 @@ def settings_modal_view(
                     "text": "IANA timezone or common alias, such as Europe/Ljubljana.",
                 },
                 "element": element,
-            }
+            },
+            {
+                "type": "input",
+                "block_id": SETTINGS_ASSIGNMENT_DM_BLOCK_ID,
+                "label": {
+                    "type": "plain_text",
+                    "text": "Assignment notifications",
+                },
+                "hint": {
+                    "type": "plain_text",
+                    "text": (
+                        "This controls only shared-task assignment DMs. "
+                        "Reminders, habits and timers keep their own settings."
+                    ),
+                },
+                "element": {
+                    "type": "static_select",
+                    "action_id": SETTINGS_ASSIGNMENT_DM_ACTION_ID,
+                    "options": [
+                        {
+                            "text": {
+                                "type": "plain_text",
+                                "text": "One private DM when assigned",
+                            },
+                            "value": "enabled",
+                        },
+                        {
+                            "text": {
+                                "type": "plain_text",
+                                "text": "App Home only",
+                            },
+                            "value": "muted",
+                        },
+                    ],
+                    "initial_option": {
+                        "text": {
+                            "type": "plain_text",
+                            "text": (
+                                "One private DM when assigned"
+                                if assignment_dm_enabled
+                                else "App Home only"
+                            ),
+                        },
+                        "value": "enabled" if assignment_dm_enabled else "muted",
+                    },
+                },
+            },
         ],
     }
 
@@ -148,7 +237,21 @@ def submitted_timezone(view: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-def home_navigation_blocks(active: str) -> list[dict]:
+def submitted_assignment_dm(view: object) -> bool:
+    if not isinstance(view, dict):
+        return True
+    try:
+        element = view["state"]["values"][SETTINGS_ASSIGNMENT_DM_BLOCK_ID][
+            SETTINGS_ASSIGNMENT_DM_ACTION_ID
+        ]
+    except (KeyError, TypeError):
+        return True
+    option = element.get("selected_option") if isinstance(element, dict) else None
+    value = option.get("value") if isinstance(option, dict) else None
+    return value != "muted"
+
+
+def home_navigation_blocks(active: str, *, is_admin: bool = False) -> list[dict]:
     elements = []
     if active != VIEW_TODOS:
         elements.append(
@@ -178,6 +281,24 @@ def home_navigation_blocks(active: str) -> list[dict]:
                 "style": "primary",
             }
         )
+    if active != VIEW_ASSIGNED:
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Assigned to me"},
+                "action_id": ACTION_HOME_ASSIGNED,
+                "style": "primary",
+            }
+        )
+    if is_admin:
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Workspace settings"},
+                "action_id": ACTION_WORKSPACE_SETTINGS,
+                "value": "{}",
+            }
+        )
     return [
         {"type": "divider"},
         {"type": "actions", "elements": elements},
@@ -195,6 +316,7 @@ async def publish_home(
     section: str = VIEW_TODOS,
     habit_page: int = 0,
     habit_id: str | None = None,
+    assigned_page: int = 0,
 ) -> None:
     if section == VIEW_HABITS:
         await _publish_habits_home(
@@ -208,6 +330,11 @@ async def publish_home(
         return
     if section == VIEW_TIMER:
         await _publish_timer_home(client, db, team, user)
+        return
+    if section == VIEW_ASSIGNED:
+        await _publish_assigned_home(
+            client, db, team, user, page=assigned_page
+        )
         return
     selected = normalize_view_filter(view_filter)
     owner_id = await owner(db, team, user, create=False)
@@ -268,7 +395,8 @@ async def publish_home(
                 "text": {"type": "mrkdwn", "text": timer_text},
             }
         )
-    blocks.extend(home_navigation_blocks(VIEW_TODOS))
+    is_admin = await is_workspace_admin(client, team, user)
+    blocks.extend(home_navigation_blocks(VIEW_TODOS, is_admin=is_admin))
     blocks = blocks[:MAX_HOME_BLOCKS]
     await client.views_publish(
         user_id=user,
@@ -320,7 +448,8 @@ async def _publish_habits_home(
             has_more=has_more,
             home=True,
         )
-    blocks.extend(home_navigation_blocks(VIEW_HABITS))
+    is_admin = await is_workspace_admin(client, team, user)
+    blocks.extend(home_navigation_blocks(VIEW_HABITS, is_admin=is_admin))
     await client.views_publish(
         user_id=user,
         view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},
@@ -351,7 +480,27 @@ async def _publish_timer_home(
         else {"state": "empty"}
     )
     blocks = timer_blocks(timer, team=team, user=user, home=True)
-    blocks.extend(home_navigation_blocks(VIEW_TIMER))
+    is_admin = await is_workspace_admin(client, team, user)
+    blocks.extend(home_navigation_blocks(VIEW_TIMER, is_admin=is_admin))
+    await client.views_publish(
+        user_id=user,
+        view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},
+    )
+
+
+async def _publish_assigned_home(
+    client,
+    db: Database,
+    team: str,
+    user: str,
+    *,
+    page: int = 0,
+) -> None:
+    from slack_bot.shared import assigned_home_blocks
+
+    blocks = await assigned_home_blocks(client, db, team, user, page=page)
+    is_admin = await is_workspace_admin(client, team, user)
+    blocks.extend(home_navigation_blocks(VIEW_ASSIGNED, is_admin=is_admin))
     await client.views_publish(
         user_id=user,
         view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},

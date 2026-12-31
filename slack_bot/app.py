@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from zoneinfo import ZoneInfo
 
@@ -23,6 +24,7 @@ from slack_bot.delivery import (
     ensure_delivery_indexes,
 )
 from slack_bot.home import (
+    ACTION_HOME_ASSIGNED,
     ACTION_HOME_TODOS,
     ACTION_HOME_TIMER,
     MODAL_SETTINGS,
@@ -30,10 +32,13 @@ from slack_bot.home import (
     SETTINGS_TIMEZONE_ERROR,
     parse_settings_modal_metadata,
     publish_home,
-    save_timezone,
+    save_personal_settings,
+    saved_assignment_dm,
     saved_timezone,
     settings_modal_view,
+    submitted_assignment_dm,
     submitted_timezone,
+    VIEW_ASSIGNED,
     VIEW_HABITS,
     VIEW_TIMER,
     VIEW_TODOS,
@@ -87,6 +92,27 @@ from slack_bot.habits import (
     update_habit,
 )
 from slack_bot.identity import owner, verified_slack_identity
+from slack_bot.policy import (
+    ACTION_WORKSPACE_SETTINGS,
+    ASSIGNMENT_MODES,
+    CHANNEL_CHOICE_ERROR,
+    CHANNELS_BLOCK_ID,
+    DELIVERY_MODES,
+    MODAL_WORKSPACE_SETTINGS,
+    SHARING_MODES,
+    SHARING_BLOCK_ID,
+    PolicyError,
+    PolicyRevisionError,
+    WORKSPACE_ERROR,
+    can_share,
+    is_workspace_admin,
+    load_policy,
+    parse_workspace_modal_metadata,
+    save_policy,
+    submitted_workspace_settings,
+    visible_channels,
+    workspace_settings_modal_view,
+)
 from slack_bot.reminders import (
     ACTION_BACK_TO_REMINDERS,
     ACTION_DELETE_REMINDER,
@@ -123,6 +149,82 @@ from slack_bot.reminders import (
     submitted_reminder_fields,
     validate_pause_fields,
     validate_reminder_fields,
+)
+from slack_bot.shared import (
+    ACTION_SHARED_ASSIGN,
+    ACTION_SHARED_CLEAR,
+    ACTION_SHARED_COMPLETE,
+    ACTION_SHARED_CREATE,
+    ACTION_SHARED_DELETE,
+    ACTION_SHARED_DELETE_TASK,
+    ACTION_SHARED_EDIT,
+    ACTION_SHARED_NEXT,
+    ACTION_SHARED_OPEN,
+    ACTION_SHARED_PREV,
+    ACTION_SHARED_RENAME,
+    ACTION_SHARED_REOPEN,
+    ACTION_SHARED_SEARCH,
+    ACTION_SHARED_START,
+    ACTION_SHARED_TODO,
+    ASSIGN_BLOCK_ID,
+    CAPTURE_NOTES_BLOCK_ID,
+    CAPTURE_TITLE_BLOCK_ID,
+    CARD_MISSING_MESSAGE,
+    DENIED_MESSAGE as SHARED_DENIED_MESSAGE,
+    MODAL_SHARED_ASSIGN,
+    MODAL_SHARED_CAPTURE,
+    MODAL_SHARED_CONFIRM,
+    MODAL_SHARED_CREATE,
+    MODAL_SHARED_DELETE_TASK,
+    MODAL_SHARED_EDIT,
+    MODAL_SHARED_RENAME,
+    MODAL_SHARED_SEARCH,
+    SEARCH_BLOCK_ID,
+    SHORTCUT_ADD_SHARED_TODO,
+    STALE_MESSAGE as SHARED_STALE_MESSAGE,
+    SharedDenied,
+    SharedError,
+    SharedNotFound,
+    SharedStale,
+    all_shared_lists,
+    assign,
+    assignment_modal_view,
+    authorize_shared,
+    capture_shared_task,
+    capture_task_modal_view,
+    confirm_shared_list_modal_view,
+    create_shared_list,
+    create_shared_list_modal_view,
+    delete_shared_task,
+    delete_shared_task_modal_view,
+    edit_shared_task,
+    edit_shared_task_modal_view,
+    ensure_shared_indexes,
+    load_shared_task,
+    parse_shared_action,
+    parse_shared_assign_metadata,
+    parse_shared_capture_metadata,
+    parse_shared_confirm_metadata,
+    parse_shared_list_modal_metadata,
+    parse_shared_rename_metadata,
+    parse_shared_search_metadata,
+    parse_shared_task_action,
+    parse_shared_task_metadata,
+    refresh_shared_task_card,
+    remove_shared_list,
+    rename_shared_list,
+    rename_shared_list_modal_view,
+    search_modal_view,
+    search_results_modal_view,
+    search_shared_tasks,
+    set_shared_task_status,
+    shared_list_blocks_for_user,
+    shared_list_summary,
+    submitted_assignee,
+    submitted_capture_fields,
+    submitted_list_name as submitted_shared_list_name,
+    submitted_search_text,
+    submitted_task_fields,
 )
 from slack_bot.pomodoro import (
     ACTION_AUTO_CYCLE_TIMER,
@@ -253,9 +355,9 @@ HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
     "/pbot lists, /pbot today, /pbot remind [text], /pbot reminders, "
     "/pbot habits, /pbot focus [minutes], /pbot break [minutes], "
-    "/pbot timer, or /pbot settings. Use the Add to Personal Todo, "
-    "Create Reminder, or Start Pomodoro message shortcut. Open App Home "
-    "for your private dashboard."
+    "/pbot timer, /pbot shared, or /pbot settings. Use the Add to Personal "
+    "Todo, Add to Todo, Create Reminder, or Start Pomodoro message shortcut. "
+    "Open App Home for your private dashboard."
 )
 
 
@@ -306,8 +408,9 @@ def _help_blocks() -> list[dict]:
                     "- `/pbot focus [minutes]` - Start a private focus timer (default 30).\n"
                     "- `/pbot break [minutes]` - Start a private break timer (default 5).\n"
                     "- `/pbot timer` - Show your private Pomodoro timer card.\n"
-                    "- `/pbot settings` - Set your personal timezone.\n"
-                    "Message shortcuts: **Add to Personal Todo**, **Create Reminder**, and **Start Pomodoro**.\n"
+                    "- `/pbot shared` - Browse shared lists in the current channel when sharing is allowed.\n"
+                    "- `/pbot settings` - Set your timezone and assignment notifications.\n"
+                    "Message shortcuts: **Add to Personal Todo**, **Add to Todo**, **Create Reminder**, and **Start Pomodoro**.\n"
                     "Open the App Home tab for your private dashboard."
                 ),
             },
@@ -340,6 +443,312 @@ async def _respond_private(respond, **payload) -> None:
     except ValueError:
         # A view-originated action may have no response_url; Home is refreshed separately.
         pass
+
+
+async def _notify_private(client, user: str, text: str) -> None:
+    if client is None:
+        return
+    try:
+        await client.chat_postMessage(
+            channel=user,
+            text=text,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+    except Exception:
+        pass
+
+
+async def _send_shared_lists(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    channel: str,
+    page: int,
+    respond,
+    *,
+    replace: bool = False,
+) -> None:
+    if db is None or client is None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text="Shared lists are unavailable right now.",
+        )
+        return
+    try:
+        blocks, _ = await shared_list_blocks_for_user(
+            client, db, team, channel, user, page
+        )
+    except SharedDenied:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=SHARED_DENIED_MESSAGE,
+        )
+        return
+    except SharedError:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text="Shared lists changed. Try `/pbot shared` again.",
+        )
+        return
+    payload = {
+        "response_type": "ephemeral",
+        "text": "Shared lists in this channel.",
+        "blocks": blocks[:MAX_MESSAGE_BLOCKS],
+    }
+    if replace:
+        payload["replace_original"] = True
+    await _respond_private(respond, **payload)
+
+
+def _shared_page_value(raw: object) -> dict | None:
+    if not isinstance(raw, str) or not raw or len(raw) > 2000:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    page = payload.get("page", 0)
+    if type(page) is not int or page < 0:
+        return None
+    source = payload.get("source")
+    if source == "home":
+        return {"page": page, "source": "home"}
+    channel = payload.get("channel")
+    if not isinstance(channel, str) or not channel:
+        return None
+    return {"page": page, "channel": channel, "source": "list"}
+
+
+def _body_channel(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    channel = body.get("channel")
+    if isinstance(channel, dict) and isinstance(channel.get("id"), str):
+        return channel["id"]
+    return None
+
+
+def _response_view_id(response: object) -> str | None:
+    data = getattr(response, "data", response)
+    if not isinstance(data, dict):
+        return None
+    view = data.get("view")
+    if isinstance(view, dict) and isinstance(view.get("id"), str):
+        return view["id"]
+    return None
+
+
+def _action_channel(payload: dict, body: object, *, card: bool) -> str | None:
+    payload_channel = payload.get("channel")
+    if not isinstance(payload_channel, str) or not payload_channel:
+        return None
+    body_channel = _body_channel(body)
+    if card:
+        return body_channel if body_channel == payload_channel else None
+    if body_channel is not None and body_channel != payload_channel:
+        return None
+    return payload_channel
+
+
+def _shared_recovery_blocks(channel: str) -> list[dict]:
+    return [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": CARD_MISSING_MESSAGE},
+        },
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "Open shared lists",
+                    },
+                    "action_id": ACTION_SHARED_OPEN,
+                    "value": json.dumps(
+                        {"channel": channel, "page": 0},
+                        separators=(",", ":"),
+                    ),
+                }
+            ],
+        },
+    ]
+
+
+async def _send_shared_recovery(
+    respond,
+    channel: str | None,
+) -> None:
+    if not channel:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=CARD_MISSING_MESSAGE,
+        )
+        return
+    await _respond_private(
+        respond,
+        response_type="ephemeral",
+        text=CARD_MISSING_MESSAGE,
+        blocks=_shared_recovery_blocks(channel),
+    )
+
+
+async def _finish_shared_modal_result(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    source: str,
+    result: dict | None,
+) -> None:
+    if result and result.get("card_missing"):
+        await _notify_private(client, user, CARD_MISSING_MESSAGE)
+    if source == "home" and client is not None and db is not None:
+        await publish_home(
+            client, db, team, user, section=VIEW_ASSIGNED
+        )
+
+
+async def _refresh_after_shared_stale(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    channel: str,
+    task_id: str,
+    source: str,
+    respond=None,
+) -> None:
+    if db is None or client is None:
+        return
+    try:
+        result = await refresh_shared_task_card(
+            client, db, team, channel, user, task_id
+        )
+    except SharedDenied:
+        if source == "home":
+            await publish_home(
+                client, db, team, user, section=VIEW_ASSIGNED
+            )
+        elif respond is not None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+        return
+    except SharedError:
+        result = {"card_missing": True, "recovery_channel": channel}
+    if source == "home":
+        await publish_home(
+            client, db, team, user, section=VIEW_ASSIGNED
+        )
+    if result.get("card_missing"):
+        if respond is not None:
+            await _send_shared_recovery(
+                respond, result.get("recovery_channel") or channel
+            )
+        else:
+            await _notify_private(client, user, CARD_MISSING_MESSAGE)
+
+
+async def _deny_shared_action(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    source: str,
+    respond,
+    text: str = SHARED_DENIED_MESSAGE,
+) -> None:
+    if source == "home" and client is not None and db is not None:
+        await publish_home(
+            client, db, team, user, section=VIEW_ASSIGNED
+        )
+    elif respond is not None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=text,
+        )
+
+
+async def _shared_action_target(
+    client,
+    db: Database | None,
+    team: str,
+    user: str,
+    raw_value: object,
+    body: object,
+    respond,
+) -> tuple[dict, str, tuple[dict, dict]] | None:
+    parsed = parse_shared_task_action(raw_value)
+    if parsed is None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=SHARED_STALE_MESSAGE,
+        )
+        return None
+    channel = _action_channel(
+        parsed, body, card=parsed["source"] == "card"
+    )
+    if channel is None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=SHARED_DENIED_MESSAGE,
+        )
+        return None
+    if client is None or db is None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text="Shared tasks are unavailable right now.",
+        )
+        return None
+    try:
+        row = await load_shared_task(
+            client,
+            db,
+            team,
+            channel,
+            user,
+            parsed["task"],
+            parsed["revision"],
+        )
+    except SharedDenied:
+        await _deny_shared_action(
+            client,
+            db,
+            team,
+            user,
+            parsed["source"],
+            respond,
+        )
+        return None
+    if row is None:
+        await _refresh_after_shared_stale(
+            client,
+            db,
+            team,
+            user,
+            channel,
+            parsed["task"],
+            parsed["source"],
+            respond,
+        )
+        return None
+    return parsed, channel, row
 
 
 async def _open_add_modal(
@@ -1276,8 +1685,23 @@ async def _transition_timer_and_respond(
     )
 
 
-def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
-    app = AsyncApp(token=settings.slack_bot_token.get_secret_value())
+def create_app(
+    settings: SlackSettings,
+    db: Database | None = None,
+    *,
+    client: AsyncWebClient | None = None,
+    process_before_response: bool = False,
+) -> AsyncApp:
+    options = {}
+    if process_before_response:
+        options["process_before_response"] = True
+    if client is None:
+        app = AsyncApp(
+            token=settings.slack_bot_token.get_secret_value(),
+            **options,
+        )
+    else:
+        app = AsyncApp(client=client, **options)
 
     # Socket Mode delivers /pbot over the websocket; the manifest URL is a required placeholder.
     @app.command("/pbot")
@@ -1368,9 +1792,14 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 return
             account_owner = await owner(db, team, user, create=False)
             zone = await _timezone_for(db, account_owner)
+            assignment_dm = await asyncio.to_thread(
+                saved_assignment_dm, db, account_owner
+            )
             await client.views_open(
                 trigger_id=trigger,
-                view=settings_modal_view(team, user, zone),
+                view=settings_modal_view(
+                    team, user, zone, assignment_dm_enabled=assignment_dm
+                ),
             )
             return
         if route == "today":
@@ -1536,6 +1965,37 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 respond,
             )
             return
+        if route == "shared":
+            await ack()
+            raw_channel = (
+                command.get("channel_id") if isinstance(command, dict) else None
+            )
+            raw_team = (
+                command.get("team_id") if isinstance(command, dict) else None
+            )
+            if (
+                db is None
+                or client is None
+                or not isinstance(raw_channel, str)
+                or not raw_channel
+                or (raw_team is not None and raw_team != team)
+            ):
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Shared lists are unavailable here.",
+                )
+                return
+            await _send_shared_lists(
+                client,
+                db,
+                team,
+                user,
+                raw_channel,
+                0,
+                respond,
+            )
+            return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
         await ack(
             response_type="ephemeral",
@@ -1664,6 +2124,122 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             respond,
         )
 
+    @app.shortcut(SHORTCUT_ADD_SHARED_TODO)
+    async def handle_add_shared_todo(
+        ack,
+        shortcut,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None or client is None or not isinstance(shortcut, dict):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Shared tasks are unavailable right now.",
+            )
+            return
+        team_obj = shortcut.get("team")
+        user_obj = shortcut.get("user")
+        channel_obj = shortcut.get("channel")
+        message = shortcut.get("message")
+        payload_team = (
+            team_obj.get("id")
+            if isinstance(team_obj, dict)
+            else shortcut.get("team_id")
+        )
+        payload_user = (
+            user_obj.get("id")
+            if isinstance(user_obj, dict)
+            else shortcut.get("user_id")
+        )
+        channel = (
+            channel_obj.get("id")
+            if isinstance(channel_obj, dict)
+            else None
+        )
+        source_ts = (
+            message.get("ts") if isinstance(message, dict) else None
+        )
+        raw_text = (
+            message.get("text") if isinstance(message, dict) else ""
+        )
+        if (
+            payload_team != team
+            or payload_user != user
+            or not isinstance(channel, str)
+            or not channel
+            or not isinstance(source_ts, str)
+            or not source_ts
+        ):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        link_trigger = shortcut.get("trigger_id")
+        trigger = _trigger_id({"trigger_id": link_trigger})
+        request_id = _slack_request_id(team, user, link_trigger)
+        if trigger is None or request_id is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Couldn't open the shared task form. Try again.",
+            )
+            return
+        try:
+            await authorize_shared(client, db, team, channel, user)
+            lists = await asyncio.to_thread(
+                all_shared_lists, db, team, channel
+            )
+        except SharedDenied:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        except SharedError:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Shared tasks are unavailable right now.",
+            )
+            return
+        if not lists:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=(
+                    "Create a shared list first with `/pbot shared` "
+                    "in this channel."
+                ),
+            )
+            return
+        normalized = " ".join(str(raw_text or "").split()).strip()
+        title = (normalized or "Shared task")[:100]
+        body = None
+        if len(normalized) > len(title):
+            room = 800 - len(title)
+            if room > 0:
+                body = normalized[:room]
+        await client.views_open(
+            trigger_id=trigger,
+            view=capture_task_modal_view(
+                team,
+                user,
+                channel,
+                request_id,
+                source_ts,
+                title,
+                body,
+                lists,
+            ),
+        )
+
     @app.view(MODAL_ADD_TODO)
     async def handle_add_modal_submit(ack, view, context, client=None) -> None:
         team, user = verified_slack_identity(context)
@@ -1752,6 +2328,7 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             await ack()
             return
         raw_timezone = submitted_timezone(view).strip()
+        assignment_dm = submitted_assignment_dm(view)
         resolved = resolve_timezone(raw_timezone)
         if resolved is None:
             await ack(
@@ -1765,10 +2342,11 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         account_owner = await owner(db, team, user, create=True)
         try:
             await asyncio.to_thread(
-                save_timezone,
+                save_personal_settings,
                 db,
                 account_owner,
                 resolved,
+                assignment_dm,
             )
         except (TodoValidationError, ValueError):
             return
@@ -4069,6 +4647,959 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
                 client=client,
             )
 
+    @app.view(MODAL_SHARED_CREATE)
+    async def handle_shared_create_list_submit(
+        ack,
+        view,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_list_modal_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        name = submitted_shared_list_name(view)
+        if not is_valid_list_name(name):
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: LIST_NAME_ERROR},
+            )
+            return
+        if db is None or client is None:
+            await ack()
+            return
+        try:
+            await authorize_shared(
+                client, db, team, metadata["channel"], user
+            )
+            await asyncio.to_thread(
+                create_shared_list,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                name,
+            )
+        except SharedDenied:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: SHARED_DENIED_MESSAGE},
+            )
+            return
+        except SharedError as exc:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: str(exc)},
+            )
+            return
+        await ack()
+        if respond is not None:
+            await _send_shared_lists(
+                client,
+                db,
+                team,
+                user,
+                metadata["channel"],
+                metadata["page"],
+                respond,
+                replace=True,
+            )
+
+    @app.view(MODAL_SHARED_RENAME)
+    async def handle_shared_rename_list_submit(
+        ack,
+        view,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_rename_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        name = submitted_shared_list_name(view)
+        if not is_valid_list_name(name):
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: LIST_NAME_ERROR},
+            )
+            return
+        if db is None or client is None:
+            await ack()
+            return
+        try:
+            await authorize_shared(
+                client, db, team, metadata["channel"], user
+            )
+            await asyncio.to_thread(
+                rename_shared_list,
+                db,
+                team,
+                metadata["channel"],
+                metadata["list"],
+                metadata["revision"],
+                name,
+            )
+        except SharedDenied:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: SHARED_DENIED_MESSAGE},
+            )
+            return
+        except SharedError as exc:
+            await ack(
+                response_action="errors",
+                errors={LIST_NAME_BLOCK_ID: str(exc)},
+            )
+            return
+        await ack()
+        if respond is not None:
+            await _send_shared_lists(
+                client,
+                db,
+                team,
+                user,
+                metadata["channel"],
+                metadata["page"],
+                respond,
+                replace=True,
+            )
+
+    @app.view(MODAL_SHARED_CONFIRM)
+    async def handle_shared_confirm_list_submit(
+        ack,
+        view,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_confirm_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        await ack()
+        if db is None or client is None:
+            return
+        try:
+            await authorize_shared(
+                client, db, team, metadata["channel"], user
+            )
+            _summary, parent = await asyncio.to_thread(
+                shared_list_summary,
+                db,
+                team,
+                metadata["channel"],
+                metadata["list"],
+            )
+            if parent.get("creator") != user and not await is_workspace_admin(
+                client, team, user
+            ):
+                raise SharedDenied(SHARED_DENIED_MESSAGE)
+            await asyncio.to_thread(
+                remove_shared_list,
+                db,
+                team,
+                metadata["channel"],
+                metadata["list"],
+                metadata["revision"],
+                delete=metadata["delete"],
+            )
+        except SharedDenied:
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except SharedStale:
+            await _notify_private(client, user, SHARED_STALE_MESSAGE)
+            if respond is not None:
+                await _send_shared_lists(
+                    client,
+                    db,
+                    team,
+                    user,
+                    metadata["channel"],
+                    metadata["page"],
+                    respond,
+                    replace=True,
+                )
+            return
+        except SharedError:
+            await _notify_private(
+                client,
+                user,
+                "Shared list changed. Try `/pbot shared` again.",
+            )
+            return
+        if respond is not None:
+            await _send_shared_lists(
+                client,
+                db,
+                team,
+                user,
+                metadata["channel"],
+                metadata["page"],
+                respond,
+                replace=True,
+            )
+
+    @app.view(MODAL_SHARED_CAPTURE)
+    async def handle_shared_capture_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_capture_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        title, body, list_id = submitted_capture_fields(view)
+        if not is_valid_title(title):
+            await ack(
+                response_action="errors",
+                errors={CAPTURE_TITLE_BLOCK_ID: TITLE_ERROR},
+            )
+            return
+        if len(title) + len(body or "") > 800:
+            await ack(
+                response_action="errors",
+                errors={
+                    CAPTURE_NOTES_BLOCK_ID: (
+                        "Title and notes together must be at most 800 characters."
+                    )
+                },
+            )
+            return
+        if db is None or client is None:
+            await ack()
+            return
+        await ack()
+        try:
+            result = await capture_shared_task(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                list_id,
+                metadata["request_id"],
+                title,
+                body,
+            )
+        except SharedDenied:
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except SharedError as exc:
+            await _notify_private(client, user, str(exc))
+            return
+        if result.get("card_missing"):
+            await _notify_private(client, user, CARD_MISSING_MESSAGE)
+
+    @app.view(MODAL_SHARED_SEARCH)
+    async def handle_shared_search_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_search_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        query = submitted_search_text(view)
+        if not query:
+            await ack(
+                response_action="errors",
+                errors={SEARCH_BLOCK_ID: "Enter text to search shared tasks."},
+            )
+            return
+        if db is None or client is None:
+            await ack()
+            return
+        try:
+            results = await search_shared_tasks(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                query,
+            )
+        except SharedDenied:
+            await ack(
+                response_action="errors",
+                errors={SEARCH_BLOCK_ID: SHARED_DENIED_MESSAGE},
+            )
+            return
+        except SharedError as exc:
+            await ack(
+                response_action="errors",
+                errors={SEARCH_BLOCK_ID: str(exc)},
+            )
+            return
+        await ack(
+            response_action="update",
+            view=search_results_modal_view(results, query),
+        )
+
+    @app.view(MODAL_SHARED_EDIT)
+    async def handle_shared_edit_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_task_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        title, body, status = submitted_task_fields(view)
+        errors = validate_edit_fields(title, body, status)
+        if errors:
+            await ack(response_action="errors", errors=errors)
+            return
+        if db is None or client is None:
+            await ack()
+            return
+        await ack()
+        try:
+            result = await edit_shared_task(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                metadata["task"],
+                metadata["revision"],
+                title=title,
+                body=body,
+                status=status,
+            )
+        except SharedDenied:
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except SharedStale:
+            await _refresh_after_shared_stale(
+                client,
+                db,
+                team,
+                user,
+                metadata["channel"],
+                metadata["task"],
+                metadata["source"],
+            )
+            return
+        except SharedError as exc:
+            await _notify_private(client, user, str(exc))
+            return
+        await _finish_shared_modal_result(
+            client,
+            db,
+            team,
+            user,
+            metadata["source"],
+            result,
+        )
+
+    @app.view(MODAL_SHARED_DELETE_TASK)
+    async def handle_shared_delete_task_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_task_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        await ack()
+        if db is None or client is None:
+            return
+        try:
+            result = await delete_shared_task(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                metadata["task"],
+                metadata["revision"],
+            )
+        except SharedDenied:
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except (SharedStale, SharedNotFound):
+            await _refresh_after_shared_stale(
+                client,
+                db,
+                team,
+                user,
+                metadata["channel"],
+                metadata["task"],
+                metadata["source"],
+            )
+            return
+        except SharedError as exc:
+            await _notify_private(client, user, str(exc))
+            return
+        await _finish_shared_modal_result(
+            client,
+            db,
+            team,
+            user,
+            metadata["source"],
+            result,
+        )
+
+    @app.view(MODAL_SHARED_ASSIGN)
+    async def handle_shared_assign_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_shared_assign_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        assignee = submitted_assignee(view)
+        if assignee is not None and not isinstance(assignee, str):
+            await ack(
+                response_action="errors",
+                errors={ASSIGN_BLOCK_ID: "Choose a channel member."},
+            )
+            return
+        if db is None or client is None:
+            await ack()
+            return
+        await ack()
+        try:
+            await assign(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                metadata["task"],
+                assignee,
+                metadata["revision"],
+            )
+        except SharedDenied:
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except SharedStale:
+            await _refresh_after_shared_stale(
+                client,
+                db,
+                team,
+                user,
+                metadata["channel"],
+                metadata["task"],
+                metadata["source"],
+            )
+            return
+        except SharedError as exc:
+            await _notify_private(client, user, str(exc))
+            return
+        await _finish_shared_modal_result(
+            client,
+            db,
+            team,
+            user,
+            metadata["source"],
+            None,
+        )
+
+    @app.action(ACTION_SHARED_OPEN)
+    @app.action(ACTION_SHARED_PREV)
+    @app.action(ACTION_SHARED_NEXT)
+    async def handle_shared_navigation(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = _shared_page_value(raw_value)
+        await ack()
+        if parsed is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_STALE_MESSAGE,
+            )
+            return
+        if parsed["source"] == "home":
+            if db is not None and client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    section=VIEW_ASSIGNED,
+                    assigned_page=parsed["page"],
+                )
+            return
+        channel = _action_channel(parsed, body, card=False)
+        if channel is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        await _send_shared_lists(
+            client,
+            db,
+            team,
+            user,
+            channel,
+            parsed["page"],
+            respond,
+            replace=True,
+        )
+
+    @app.action(ACTION_SHARED_CREATE)
+    @app.action(ACTION_SHARED_SEARCH)
+    async def handle_shared_open_modal(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = _shared_page_value(raw_value)
+        await ack()
+        if parsed is None or parsed["source"] != "list":
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_STALE_MESSAGE,
+            )
+            return
+        channel = _action_channel(parsed, body, card=False)
+        trigger = _trigger_id(body)
+        if (
+            channel is None
+            or db is None
+            or client is None
+            or trigger is None
+        ):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        try:
+            await authorize_shared(client, db, team, channel, user)
+        except SharedDenied:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        except SharedError:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Shared lists are unavailable right now.",
+            )
+            return
+        action_id = action.get("action_id") if isinstance(action, dict) else ""
+        if action_id == ACTION_SHARED_CREATE:
+            view = create_shared_list_modal_view(
+                team, user, channel, parsed["page"]
+            )
+        else:
+            view = search_modal_view(
+                team, user, channel, parsed["page"]
+            )
+        await client.views_open(trigger_id=trigger, view=view)
+
+    @app.action(ACTION_SHARED_RENAME)
+    @app.action(ACTION_SHARED_CLEAR)
+    @app.action(ACTION_SHARED_DELETE)
+    async def handle_shared_list_modal(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_shared_action(raw_value)
+        await ack()
+        if (
+            parsed is None
+            or "list" not in parsed
+            or "revision" not in parsed
+        ):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_STALE_MESSAGE,
+            )
+            return
+        channel = _action_channel(parsed, body, card=False)
+        trigger = _trigger_id(body)
+        if (
+            channel is None
+            or db is None
+            or client is None
+            or trigger is None
+        ):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        try:
+            await authorize_shared(client, db, team, channel, user)
+            summary, parent = await asyncio.to_thread(
+                shared_list_summary,
+                db,
+                team,
+                channel,
+                parsed["list"],
+            )
+        except SharedDenied:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        except SharedError:
+            await _send_shared_lists(
+                client,
+                db,
+                team,
+                user,
+                channel,
+                parsed["page"],
+                respond,
+                replace=True,
+            )
+            return
+        if summary["revision"] != parsed["revision"]:
+            await _send_shared_lists(
+                client,
+                db,
+                team,
+                user,
+                channel,
+                parsed["page"],
+                respond,
+                replace=True,
+            )
+            return
+        action_id = action.get("action_id") if isinstance(action, dict) else ""
+        if action_id == ACTION_SHARED_RENAME:
+            view = rename_shared_list_modal_view(
+                team,
+                user,
+                channel,
+                parsed["list"],
+                summary["name"],
+                summary["revision"],
+                parsed["page"],
+            )
+        else:
+            if parent.get("creator") != user and not await is_workspace_admin(
+                client, team, user
+            ):
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Only the list creator or a workspace admin can do that.",
+                )
+                return
+            view = confirm_shared_list_modal_view(
+                team,
+                user,
+                channel,
+                summary,
+                summary["revision"],
+                parsed["page"],
+                delete=action_id == ACTION_SHARED_DELETE,
+            )
+        await client.views_open(trigger_id=trigger, view=view)
+
+    @app.action(ACTION_SHARED_EDIT)
+    async def handle_shared_edit_action(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        target = await _shared_action_target(
+            client, db, team, user, raw_value, body, respond
+        )
+        if target is None:
+            return
+        parsed, channel, (task, _parent) = target
+        trigger = _trigger_id(body)
+        if client is None or trigger is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=CARD_MISSING_MESSAGE,
+            )
+            return
+        await client.views_open(
+            trigger_id=trigger,
+            view=edit_shared_task_modal_view(
+                team,
+                user,
+                channel,
+                task,
+                parsed["revision"],
+                parsed["source"],
+            ),
+        )
+
+    @app.action(ACTION_SHARED_DELETE_TASK)
+    async def handle_shared_delete_action(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        target = await _shared_action_target(
+            client, db, team, user, raw_value, body, respond
+        )
+        if target is None:
+            return
+        parsed, channel, (task, _parent) = target
+        trigger = _trigger_id(body)
+        if client is None or trigger is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=CARD_MISSING_MESSAGE,
+            )
+            return
+        await client.views_open(
+            trigger_id=trigger,
+            view=delete_shared_task_modal_view(
+                team,
+                user,
+                channel,
+                task,
+                parsed["revision"],
+                parsed["source"],
+            ),
+        )
+
+    @app.action(ACTION_SHARED_ASSIGN)
+    async def handle_shared_assign_action(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        target = await _shared_action_target(
+            client, db, team, user, raw_value, body, respond
+        )
+        if target is None:
+            return
+        parsed, channel, (task, _parent) = target
+        trigger = _trigger_id(body)
+        if client is None or db is None or trigger is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=CARD_MISSING_MESSAGE,
+            )
+            return
+        policy = await asyncio.to_thread(load_policy, db, team)
+        members = await eligible_members(
+            client, team, channel, user, policy
+        )
+        await client.views_open(
+            trigger_id=trigger,
+            view=assignment_modal_view(
+                team,
+                user,
+                channel,
+                task,
+                parsed["revision"],
+                members,
+                policy,
+                parsed["source"],
+            ),
+        )
+
+    @app.action(ACTION_SHARED_COMPLETE)
+    @app.action(ACTION_SHARED_REOPEN)
+    @app.action(ACTION_SHARED_START)
+    @app.action(ACTION_SHARED_TODO)
+    async def handle_shared_status_action(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_shared_task_action(raw_value)
+        if parsed is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_STALE_MESSAGE,
+            )
+            return
+        channel = _action_channel(
+            parsed, body, card=parsed["source"] == "card"
+        )
+        if channel is None:
+            await _deny_shared_action(
+                client, db, team, user, parsed["source"], respond
+            )
+            return
+        if db is None or client is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Shared tasks are unavailable right now.",
+            )
+            return
+        action_id = action.get("action_id") if isinstance(action, dict) else ""
+        status = {
+            ACTION_SHARED_COMPLETE: "done",
+            ACTION_SHARED_REOPEN: "todo",
+            ACTION_SHARED_START: "in_progress",
+            ACTION_SHARED_TODO: "todo",
+        }.get(action_id, "todo")
+        try:
+            result = await set_shared_task_status(
+                client,
+                db,
+                team,
+                channel,
+                user,
+                parsed["task"],
+                parsed["revision"],
+                status,
+            )
+        except SharedDenied:
+            await _deny_shared_action(
+                client, db, team, user, parsed["source"], respond
+            )
+            return
+        except (SharedStale, SharedNotFound):
+            await _refresh_after_shared_stale(
+                client,
+                db,
+                team,
+                user,
+                channel,
+                parsed["task"],
+                parsed["source"],
+                respond,
+            )
+            return
+        except SharedError as exc:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=str(exc),
+            )
+            return
+        if result.get("card_missing") and parsed["source"] != "home":
+            await _send_shared_recovery(
+                respond, result.get("recovery_channel") or channel
+            )
+        if parsed["source"] == "home":
+            await publish_home(
+                client, db, team, user, section=VIEW_ASSIGNED
+            )
+
     @app.action(ACTION_HOME_TODOS)
     async def handle_home_todos(
         ack,
@@ -4079,6 +5610,19 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
         await ack()
         if db is not None and client is not None:
             await publish_home(client, db, team, user)
+
+    @app.action(ACTION_HOME_ASSIGNED)
+    async def handle_home_assigned(
+        ack,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is not None and client is not None:
+            await publish_home(
+                client, db, team, user, section=VIEW_ASSIGNED
+            )
 
     @app.action(ACTION_HOME_TIMER)
     async def handle_home_timer(
@@ -4092,6 +5636,169 @@ def create_app(settings: SlackSettings, db: Database | None = None) -> AsyncApp:
             await publish_home(
                 client, db, team, user, section=VIEW_TIMER
             )
+
+    @app.action(ACTION_WORKSPACE_SETTINGS)
+    async def handle_workspace_settings(
+        ack,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None or client is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Workspace settings are unavailable right now.",
+            )
+            return
+        trigger = _trigger_id(body)
+        if trigger is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Couldn't open workspace settings. Try again from Home.",
+            )
+            return
+        open_response = await client.views_open(
+            trigger_id=trigger,
+            view={
+                "type": "modal",
+                "title": {"type": "plain_text", "text": "Workspace settings"},
+                "close": {"type": "plain_text", "text": "Close"},
+                "blocks": [
+                    {
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": "Checking workspace permissions...",
+                        },
+                    }
+                ],
+            },
+        )
+        view_id = _response_view_id(open_response)
+        if not await is_workspace_admin(client, team, user):
+            denied_view = {
+                "type": "modal",
+                "title": {"type": "plain_text", "text": "Workspace settings"},
+                "close": {"type": "plain_text", "text": "Close"},
+                "blocks": [
+                    {
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": (
+                                "Only current workspace admins can open "
+                                "workspace settings."
+                            ),
+                        },
+                    }
+                ],
+            }
+            if view_id is not None:
+                await client.views_update(view_id=view_id, view=denied_view)
+            return
+        policy = await asyncio.to_thread(load_policy, db, team)
+        channels = await visible_channels(client, team, user)
+        actual_view = workspace_settings_modal_view(
+            team, user, policy, channels
+        )
+        if view_id is not None:
+            await client.views_update(view_id=view_id, view=actual_view)
+        else:
+            await client.views_open(trigger_id=trigger, view=actual_view)
+
+    @app.view(MODAL_WORKSPACE_SETTINGS)
+    async def handle_workspace_settings_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_metadata = (
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        metadata = parse_workspace_modal_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        if client is None or not await is_workspace_admin(
+            client, team, user
+        ):
+            await ack(
+                response_action="errors",
+                errors={
+                    SHARING_BLOCK_ID: (
+                        "Only current workspace admins can change these settings."
+                    )
+                },
+            )
+            return
+        fields = submitted_workspace_settings(view)
+        if (
+            fields["sharing_mode"] not in SHARING_MODES
+            or fields["assignment_mode"] not in ASSIGNMENT_MODES
+            or fields["assignment_delivery"] not in DELIVERY_MODES
+        ):
+            await ack(
+                response_action="errors",
+                errors={SHARING_BLOCK_ID: WORKSPACE_ERROR},
+            )
+            return
+        if db is None:
+            await ack()
+            return
+        visible = set(metadata["visible"])
+        requested = fields["selected_channels"]
+        if any(channel not in visible for channel in requested):
+            await ack(
+                response_action="errors",
+                errors={CHANNELS_BLOCK_ID: CHANNEL_CHOICE_ERROR},
+            )
+            return
+        verified_visible: list[str] = []
+        verified_selected: list[str] = []
+        invited_policy = {"sharing_mode": "invited"}
+        for channel in metadata["visible"]:
+            eligible = await can_share(
+                client, team, channel, user, invited_policy
+            )
+            if eligible:
+                verified_visible.append(channel)
+                if channel in requested:
+                    verified_selected.append(channel)
+        try:
+            await asyncio.to_thread(
+                save_policy,
+                db,
+                team,
+                user,
+                metadata["revision"],
+                {
+                    "sharing_mode": fields["sharing_mode"],
+                    "selected_channels": verified_selected,
+                    "visible_channels": verified_visible,
+                    "assignment_mode": fields["assignment_mode"],
+                    "assignment_delivery": fields["assignment_delivery"],
+                },
+            )
+        except (PolicyError, PolicyRevisionError) as exc:
+            await ack(
+                response_action="errors",
+                errors={SHARING_BLOCK_ID: str(exc) or WORKSPACE_ERROR},
+            )
+            return
+        await ack()
+        if client is not None:
+            await publish_home(client, db, team, user)
 
     @app.event("app_home_opened")
     async def handle_app_home_opened(context, client) -> None:
@@ -4114,6 +5821,7 @@ async def main() -> None:
         await asyncio.to_thread(ensure_delivery_indexes, db)
         await asyncio.to_thread(ensure_habit_indexes, db)
         await asyncio.to_thread(ensure_pomodoro_indexes, db)
+        await asyncio.to_thread(ensure_shared_indexes, db)
         app = create_app(settings, db)
         delivery_client = AsyncWebClient(
             token=settings.slack_bot_token.get_secret_value(),

@@ -24,6 +24,7 @@ from services.reminder_schedule import (
 )
 from services.timezone_settings import normalize_timezone
 from services.todo_service import get_personal
+from slack_bot.policy import can_share as _can_share_policy, load_policy
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ REMINDER_KIND = "standalone_reminder"
 TODO_KIND = "todo_due"
 HABIT_KIND = "habit_prompt"
 POMODORO_KIND = "pomodoro_completion"
+ASSIGNMENT_KIND = "assignment"
 PAGE_SIZE = 5
 LEASE_SECONDS = 30
 REQUEST_TIMEOUT_SECONDS = 10
@@ -1313,6 +1315,103 @@ def _escape(value: object) -> str:
     return html.escape(str(value or ""), quote=False)
 
 
+def _assignment_task(db: Database, job: dict) -> tuple[dict, dict] | None:
+    source_id = job.get("source_id")
+    if not isinstance(source_id, str) or not ObjectId.is_valid(source_id):
+        return None
+    team = job.get("team")
+    channel = job.get("channel")
+    recipient = job.get("recipient")
+    task = db.slack_shared_tasks.find_one(
+        {
+            "_id": ObjectId(source_id),
+            "team": team,
+            "channel": channel,
+        }
+    )
+    if task is None or task.get("assignee") != recipient:
+        return None
+    occurrence = (
+        f"assignment:{task.get('assignment_revision', 0)}:{recipient}"
+    )
+    if occurrence != job.get("occurrence_key"):
+        return None
+    parent = db.slack_shared_lists.find_one(
+        {
+            "_id": task.get("parent"),
+            "team": team,
+            "channel": channel,
+        }
+    )
+    if parent is None:
+        return None
+    return task, parent
+
+
+def _assignment_preference_allows(db: Database, team: str, recipient: str) -> bool:
+    identity = db.identities.find_one(
+        {
+            "_id": {
+                "issuer": "slack",
+                "subject": f"{team}:{recipient}",
+            }
+        },
+        {"account_id": 1},
+    )
+    if not identity or not isinstance(identity.get("account_id"), ObjectId):
+        return True
+    settings = db.user_settings.find_one(
+        {"account_id": identity["account_id"]},
+        {"assignment_dm_enabled": 1},
+    )
+    return not (settings and settings.get("assignment_dm_enabled") is False)
+
+
+def _assignment_policy_allows(policy: dict, channel: str) -> bool:
+    mode = policy.get("sharing_mode")
+    if mode == "off":
+        return False
+    if mode == "selected":
+        selected = policy.get("selected_channels")
+        if not isinstance(selected, list) or channel not in selected:
+            return False
+    elif mode != "invited":
+        return False
+    return policy.get("assignment_delivery") == "dm"
+
+
+def _assignment_payload(
+    db: Database,
+    job: dict,
+    stamp: datetime,
+) -> dict:
+    row = _assignment_task(db, job)
+    if row is None:
+        return {"action": "cancel"}
+    task, _parent = row
+    policy = load_policy(db, job.get("team", ""))
+    if job.get("policy_revision") != policy.get("revision"):
+        return {"action": "cancel"}
+    if not _assignment_policy_allows(policy, job.get("channel", "")):
+        return {"action": "cancel"}
+    if not _assignment_preference_allows(
+        db, job.get("team", ""), job.get("recipient", "")
+    ):
+        return {"action": "cancel"}
+    return {
+        "action": "send",
+        "payload": {
+            "channel": job["recipient"],
+            "text": (
+                "A shared task was assigned to you: "
+                f"{_escape(task.get('title'))}"
+            ),
+            "unfurl_links": False,
+            "unfurl_media": False,
+        },
+    }
+
+
 def _reminder_payload(
     db: Database,
     job: dict,
@@ -1566,6 +1665,8 @@ def _source_action(db: Database, job: dict, stamp: datetime) -> dict:
         return _habit_payload(db, current, stamp)
     if current["kind"] == POMODORO_KIND:
         return _pomodoro_payload(db, current, stamp)
+    if current["kind"] == ASSIGNMENT_KIND:
+        return _assignment_payload(db, current, stamp)
     return {"action": "cancel"}
 
 
@@ -1691,6 +1792,7 @@ def _claim_next(db: Database, stamp: datetime) -> dict | None:
                 {"kind": TODO_KIND},
                 {"kind": HABIT_KIND},
                 {"kind": POMODORO_KIND},
+                {"kind": ASSIGNMENT_KIND},
             ],
         },
         {
@@ -2112,6 +2214,61 @@ async def deliver_due(
                     stamp,
                 )
             continue
+        if job.get("kind") == ASSIGNMENT_KIND:
+            evidence = await asyncio.to_thread(
+                _assignment_task, db, job
+            )
+            policy = (
+                await asyncio.to_thread(load_policy, db, job.get("team", ""))
+                if evidence is not None
+                else None
+            )
+            allowed = (
+                evidence is not None
+                and policy is not None
+                and job.get("policy_revision") == policy.get("revision")
+                and _assignment_policy_allows(
+                    policy, job.get("channel", "")
+                )
+                and await _can_share_policy(
+                    client,
+                    job.get("team", ""),
+                    job.get("channel", ""),
+                    job.get("recipient", ""),
+                    policy,
+                )
+                and await asyncio.to_thread(
+                    _assignment_preference_allows,
+                    db,
+                    job.get("team", ""),
+                    job.get("recipient", ""),
+                )
+            )
+            if not allowed:
+                await asyncio.to_thread(
+                    _cancel_claim,
+                    db,
+                    job,
+                    stamp,
+                    status="cancelled",
+                    next_attempt_at=None,
+                    error="Assignment access or preference changed.",
+                )
+                continue
+            checked = await asyncio.to_thread(
+                _assignment_payload, db, job, stamp
+            )
+            if checked.get("action") != "send":
+                await asyncio.to_thread(
+                    _cancel_claim,
+                    db,
+                    job,
+                    stamp,
+                    status="cancelled",
+                    next_attempt_at=None,
+                    error="Assignment changed.",
+                )
+                continue
         sending = await asyncio.to_thread(_mark_sending, db, job, stamp)
         if sending is None:
             continue
