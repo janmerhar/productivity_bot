@@ -28,7 +28,11 @@ from slack_bot.policy import (
     ACTION_WORKSPACE_SETTINGS,
     is_workspace_admin,
 )
-from slack_bot.pomodoro import peek_timer, timer_blocks
+from slack_bot.pomodoro import (
+    peek_timer,
+    resolve_timer_context_label,
+    timer_blocks,
+)
 from slack_bot.todos import (
     MAX_NOTES_LENGTH,
     MAX_PAGE,
@@ -731,7 +735,23 @@ async def _publish_timer_home(
         if db is not None and owner_id is not None
         else {"state": "empty"}
     )
-    blocks = timer_blocks(timer, team=team, user=user, home=True)
+    context_label = (
+        await asyncio.to_thread(
+            resolve_timer_context_label,
+            db,
+            owner_id,
+            timer,
+        )
+        if db is not None and owner_id is not None
+        else None
+    )
+    blocks = timer_blocks(
+        timer,
+        team=team,
+        user=user,
+        home=True,
+        context_label=context_label,
+    )
     is_admin = await is_workspace_admin(client, team, user)
     blocks.extend(home_navigation_blocks(VIEW_TIMER, is_admin=is_admin))
     await client.views_publish(

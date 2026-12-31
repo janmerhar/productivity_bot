@@ -14,8 +14,10 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from services.reminder_schedule import stored_utc
+from services.todo_service import get_personal
 from services.timezone_settings import normalize_timezone
 from slack_bot.habits import saved_timezone
+from slack_bot.todos import escape_slack_text
 
 DEFAULT_MINUTES = {"focus": 30, "break": 5}
 MAX_REQUEST_LENGTH = 200
@@ -30,7 +32,9 @@ ACTION_EXTEND_TIMER = "extend_slack_pomodoro"
 ACTION_STOP_TIMER = "stop_slack_pomodoro"
 ACTION_RESTART_TIMER = "restart_slack_pomodoro"
 ACTION_AUTO_CYCLE_TIMER = "auto_cycle_slack_pomodoro"
+ACTION_RETURN_TO_TASK_TIMER = "return_to_task_slack_pomodoro"
 MODAL_CONFIGURE_CYCLE = "configure_slack_pomodoro_modal"
+MODAL_START_LABEL_TIMER = "start_label_pomodoro_modal"
 
 PAUSE_BLOCK_ID = "pomodoro_pause_block"
 RESUME_BLOCK_ID = "pomodoro_resume_block"
@@ -41,6 +45,13 @@ CYCLE_BLOCK_ID = "pomodoro_cycle_block"
 CYCLE_ENABLED_ACTION_ID = "pomodoro_cycle_enabled"
 FOCUS_MINUTES_ACTION_ID = "pomodoro_focus_minutes"
 BREAK_MINUTES_ACTION_ID = "pomodoro_break_minutes"
+LABEL_BLOCK_ID = "pomodoro_label_block"
+LABEL_ACTION_ID = "pomodoro_label"
+
+MAX_LABEL_LENGTH = 100
+MAX_PRIVATE_METADATA = 3000
+LABEL_ERROR = "Use a single-line label of 1 to 100 characters."
+TASK_CONTEXT_UNAVAILABLE = "Linked task is unavailable"
 
 TIMER_ERROR = "Use a positive whole number of minutes."
 STALE_TIMER_ERROR = "This timer changed. Refresh and try again."
@@ -155,6 +166,7 @@ def public_timer(
         "break_minutes": int(
             doc.get("break_minutes") or DEFAULT_MINUTES["break"]
         ),
+        "context": doc.get("context"),
     }
 
 
@@ -295,6 +307,79 @@ def _completed_phase_mode(
     return None
 
 
+def normalize_context_label(value: object) -> str:
+    if not isinstance(value, str) or "\n" in value or "\r" in value:
+        raise SlackPomodoroError(LABEL_ERROR)
+    label = value.strip()
+    if not label or len(label) > MAX_LABEL_LENGTH:
+        raise SlackPomodoroError(LABEL_ERROR)
+    return label
+
+
+def normalize_timer_context(
+    db: Database,
+    owner: ObjectId,
+    context: object,
+) -> dict | None:
+    if context is None:
+        return None
+    if not isinstance(context, dict):
+        raise SlackPomodoroError("Timer context must be an object.")
+    kind = context.get("kind")
+    if kind == "personal_task":
+        if set(context) != {"kind", "task_id"}:
+            raise SlackPomodoroError("Choose a valid timer context.")
+        task_id = context.get("task_id")
+        if not isinstance(task_id, str) or not ObjectId.is_valid(task_id):
+            raise SlackPomodoroError("Choose a valid personal task.")
+        row = get_personal(db, owner, task_id)
+        if (
+            row is None
+            or row[1].get("scope") != "personal"
+            or row[1].get("user_id") != owner
+        ):
+            raise SlackPomodoroError("That personal task is unavailable.")
+        return {"kind": "personal_task", "task_id": task_id}
+    if kind == "label":
+        if set(context) != {"kind", "label"}:
+            raise SlackPomodoroError("Choose a valid timer context.")
+        return {
+            "kind": "label",
+            "label": normalize_context_label(context.get("label")),
+        }
+    raise SlackPomodoroError("Choose a valid timer context.")
+
+
+def resolve_timer_context_label(
+    db: Database,
+    owner: ObjectId,
+    timer: dict,
+) -> str | None:
+    context = timer.get("context") if isinstance(timer, dict) else None
+    if not isinstance(context, dict):
+        return None
+    kind = context.get("kind")
+    if kind == "personal_task":
+        task_id = context.get("task_id")
+        if not isinstance(task_id, str) or not ObjectId.is_valid(task_id):
+            return TASK_CONTEXT_UNAVAILABLE
+        row = get_personal(db, owner, task_id)
+        if (
+            row is None
+            or row[1].get("scope") != "personal"
+            or row[1].get("user_id") != owner
+        ):
+            return TASK_CONTEXT_UNAVAILABLE
+        title = row[0].get("title")
+        if isinstance(title, str) and title:
+            return title
+        return TASK_CONTEXT_UNAVAILABLE
+    if kind == "label":
+        label = context.get("label")
+        return label if isinstance(label, str) and label else None
+    return None
+
+
 def start(
     db: Database,
     team: str,
@@ -304,6 +389,8 @@ def start(
     mode: str,
     minutes: int | None,
     now: datetime,
+    *,
+    context: dict | None = None,
 ) -> dict:
     if (
         not isinstance(team, str)
@@ -321,8 +408,11 @@ def start(
         raise SlackPomodoroError("The timer request could not be identified.")
     normalized_mode = normalize_mode(mode)
     normalized_minutes = normalize_minutes(minutes)
+    normalized_context = normalize_timer_context(db, owner, context)
     duration = normalized_minutes or DEFAULT_MINUTES[normalized_mode]
     args = {"mode": normalized_mode, "minutes": normalized_minutes}
+    if normalized_context is not None:
+        args["context"] = normalized_context
     stamp = _stamp(now)
     ensure_pomodoro_indexes(db)
     zone_name = saved_timezone(db, owner)
@@ -365,6 +455,7 @@ def start(
         "auto_cycle": False,
         "focus_minutes": focus_minutes,
         "break_minutes": break_minutes,
+        "context": normalized_context,
         "last_completed": None,
         "created_at": stamp,
         "updated_at": stamp,
@@ -986,6 +1077,91 @@ def parse_timer_metadata(raw: object) -> dict | None:
     return parse_timer_action(raw)
 
 
+def parse_label_timer_metadata(raw: object) -> dict | None:
+    if not isinstance(raw, str) or not raw or len(raw) > MAX_PRIVATE_METADATA:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {
+        "team",
+        "user",
+        "request_id",
+    }:
+        return None
+    team = payload.get("team")
+    user = payload.get("user")
+    request_id = payload.get("request_id")
+    if (
+        not isinstance(team, str)
+        or not team
+        or not isinstance(user, str)
+        or not user
+        or not isinstance(request_id, str)
+        or not request_id
+        or len(request_id) > MAX_REQUEST_LENGTH
+    ):
+        return None
+    return {"team": team, "user": user, "request_id": request_id}
+
+
+def start_label_modal_view(
+    team: str,
+    user: str,
+    request_id: str,
+    label: str,
+) -> dict:
+    metadata = json.dumps(
+        {
+            "team": team,
+            "user": user,
+            "request_id": request_id,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    if len(metadata) > MAX_PRIVATE_METADATA:
+        raise SlackPomodoroError(
+            "This form is too large. Start a new timer and try again."
+        )
+    initial = label[:MAX_LABEL_LENGTH]
+    return {
+        "type": "modal",
+        "callback_id": MODAL_START_LABEL_TIMER,
+        "private_metadata": metadata,
+        "title": {"type": "plain_text", "text": "Start focus"},
+        "submit": {"type": "plain_text", "text": "Start focus"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": LABEL_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Focus note"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": (
+                        "The selected message was longer than 100 characters, "
+                        "so this label was shortened. Edit it before starting."
+                    ),
+                },
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": LABEL_ACTION_ID,
+                    "max_length": MAX_LABEL_LENGTH,
+                    "initial_value": initial,
+                },
+            }
+        ],
+    }
+
+
+def submitted_label(view: object) -> str:
+    value = _submitted(view, LABEL_BLOCK_ID, LABEL_ACTION_ID).get("value")
+    return value if isinstance(value, str) else ""
+
+
 def _submitted(view: object, block_id: str, action_id: str) -> dict:
     if not isinstance(view, dict):
         return {}
@@ -1177,6 +1353,7 @@ def timer_blocks(
     team: str,
     user: str,
     home: bool = False,
+    context_label: str | None = None,
 ) -> list[dict]:
     state = timer.get("state")
     blocks: list[dict] = [
@@ -1248,6 +1425,17 @@ def timer_blocks(
         f"({timer.get('focus_minutes', 30)} focus / "
         f"{timer.get('break_minutes', 5)} break min)"
     )
+    context = timer.get("context")
+    if isinstance(context, dict) and context_label:
+        if context.get("kind") == "personal_task":
+            if context_label == TASK_CONTEXT_UNAVAILABLE:
+                lines.append(f"Focus task: {TASK_CONTEXT_UNAVAILABLE}")
+            else:
+                lines.append(
+                    f"Focus task: *{escape_slack_text(context_label)}*"
+                )
+        elif context.get("kind") == "label":
+            lines.append(f"Focus note: {escape_slack_text(context_label)}")
     blocks.append(
         {
             "type": "section",
@@ -1362,6 +1550,26 @@ def timer_blocks(
     )
     if elements:
         blocks.append({"type": "actions", "elements": elements[:5]})
+    if (
+        isinstance(context, dict)
+        and context.get("kind") == "personal_task"
+    ):
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "Return to task",
+                        },
+                        "action_id": ACTION_RETURN_TO_TASK_TIMER,
+                        "value": action_value,
+                    }
+                ],
+            }
+        )
     if home:
         blocks.append(
             {
