@@ -120,6 +120,7 @@ from slack_bot.policy import (
     PolicyRevisionError,
     WORKSPACE_ERROR,
     can_share,
+    eligible_members,
     is_workspace_admin,
     load_policy,
     parse_workspace_modal_metadata,
@@ -187,6 +188,7 @@ from slack_bot.shared import (
     ACTION_SHARED_DELETE_TASK,
     ACTION_SHARED_EDIT,
     ACTION_SHARED_NEXT,
+    ACTION_SHARED_NEW_TASK,
     ACTION_SHARED_OPEN,
     ACTION_SHARED_PREV,
     ACTION_SHARED_RENAME,
@@ -195,9 +197,11 @@ from slack_bot.shared import (
     ACTION_SHARED_START,
     ACTION_SHARED_TODO,
     ASSIGN_BLOCK_ID,
+    CAPTURE_ASSIGNEE_BLOCK_ID,
     CAPTURE_NOTES_BLOCK_ID,
     CAPTURE_TITLE_BLOCK_ID,
     CARD_MISSING_MESSAGE,
+    DESTINATION_BLOCK_ID,
     DENIED_MESSAGE as SHARED_DENIED_MESSAGE,
     MODAL_SHARED_ASSIGN,
     MODAL_SHARED_CAPTURE,
@@ -249,6 +253,7 @@ from slack_bot.shared import (
     shared_list_blocks_for_user,
     shared_list_summary,
     submitted_assignee,
+    submitted_capture_assignee,
     submitted_capture_fields,
     submitted_list_name as submitted_shared_list_name,
     submitted_search_text,
@@ -858,6 +863,20 @@ async def _notify_private(client, user: str, text: str) -> None:
         )
     except Exception:
         pass
+
+
+async def _shared_capture_assignees(
+    client,
+    team: str,
+    channel: str,
+    user: str,
+    policy: dict,
+) -> list[str]:
+    members = await eligible_members(client, team, channel, user, policy)
+    eligible = [member for member in members if isinstance(member, str) and member]
+    if policy.get("assignment_mode") == "self":
+        return [user] if user in eligible else []
+    return list(dict.fromkeys(eligible))
 
 
 async def _send_shared_lists(
@@ -7308,10 +7327,10 @@ def create_app(
             await ack()
             return
         try:
-            await authorize_shared(
+            policy = await authorize_shared(
                 client, db, team, metadata["channel"], user
             )
-            await asyncio.to_thread(
+            created_list = await asyncio.to_thread(
                 create_shared_list,
                 db,
                 team,
@@ -7330,6 +7349,33 @@ def create_app(
                 response_action="errors",
                 errors={LIST_NAME_BLOCK_ID: str(exc)},
             )
+            return
+        draft = metadata.get("capture_draft")
+        if draft is not None:
+            lists = await asyncio.to_thread(
+                all_shared_lists, db, team, metadata["channel"]
+            )
+            assignees = await _shared_capture_assignees(
+                client, team, metadata["channel"], user, policy
+            )
+            try:
+                resumed_view = capture_task_modal_view(
+                    team,
+                    user,
+                    metadata["channel"],
+                    draft["request_id"],
+                    None,
+                    draft.get("title") or "",
+                    draft.get("body") or None,
+                    lists,
+                    selected_list_id=created_list["id"],
+                    assignees=assignees,
+                )
+            except SharedError as exc:
+                await ack()
+                await _notify_private(client, user, str(exc))
+                return
+            await ack(response_action="update", view=resumed_view)
             return
         await ack()
         if respond is not None:
@@ -7531,6 +7577,48 @@ def create_app(
         if db is None or client is None:
             await ack()
             return
+        assignee = submitted_capture_assignee(view)
+        try:
+            policy = await authorize_shared(
+                client, db, team, metadata["channel"], user
+            )
+        except SharedDenied:
+            await ack()
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except SharedError as exc:
+            await ack()
+            await _notify_private(client, user, str(exc))
+            return
+        lists = await asyncio.to_thread(
+            all_shared_lists, db, team, metadata["channel"]
+        )
+        if not any(item.get("id") == list_id for item in lists):
+            await ack(
+                response_action="errors",
+                errors={
+                    DESTINATION_BLOCK_ID: (
+                        "Choose an available shared list in this channel."
+                    )
+                },
+            )
+            return
+        if assignee is not None and (
+            policy.get("assignment_mode") == "self"
+            and assignee != user
+            or not await can_share(
+                client, team, metadata["channel"], assignee, policy
+            )
+        ):
+            await ack(
+                response_action="errors",
+                errors={
+                    CAPTURE_ASSIGNEE_BLOCK_ID: (
+                        "That member cannot be assigned in this channel."
+                    )
+                },
+            )
+            return
         await ack()
         try:
             result = await capture_shared_task(
@@ -7552,6 +7640,43 @@ def create_app(
             return
         if result.get("card_missing"):
             await _notify_private(client, user, CARD_MISSING_MESSAGE)
+        if assignee is None:
+            return
+        task = result["task"]
+        if task.get("assignee") == assignee:
+            return
+        task_id = str(task["_id"])
+        try:
+            await assign(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                task_id,
+                assignee,
+                task.get("revision", 0),
+            )
+        except SharedError:
+            try:
+                await refresh_shared_task_card(
+                    client,
+                    db,
+                    team,
+                    metadata["channel"],
+                    user,
+                    task_id,
+                )
+            except SharedError:
+                pass
+            await _notify_private(
+                client,
+                user,
+                (
+                    "The shared task was created, but its assignment "
+                    "could not be completed. Assign it from the task card."
+                ),
+            )
 
     @app.view(MODAL_SHARED_SEARCH)
     async def handle_shared_search_submit(
@@ -7847,6 +7972,104 @@ def create_app(
             respond,
             replace=True,
         )
+
+    @app.action(ACTION_SHARED_NEW_TASK)
+    async def handle_shared_new_task(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_shared_action(raw_value)
+        await ack()
+        if parsed is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_STALE_MESSAGE,
+            )
+            return
+        channel = _action_channel(parsed, body, card=False)
+        trigger = _trigger_id(body)
+        if (
+            channel is None
+            or db is None
+            or client is None
+            or trigger is None
+        ):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        request_id = _slack_request_id(team, user, trigger) or (
+            f"slack:{uuid4().hex}"
+        )
+        try:
+            policy = await authorize_shared(client, db, team, channel, user)
+            lists = await asyncio.to_thread(
+                all_shared_lists, db, team, channel
+            )
+        except SharedDenied:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        except SharedError:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Shared tasks are unavailable right now.",
+            )
+            return
+        if not lists:
+            try:
+                view = create_shared_list_modal_view(
+                    team,
+                    user,
+                    channel,
+                    parsed["page"],
+                    capture_draft={"request_id": request_id},
+                )
+            except SharedError as exc:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=str(exc),
+                )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
+            return
+        assignees = await _shared_capture_assignees(
+            client, team, channel, user, policy
+        )
+        try:
+            view = capture_task_modal_view(
+                team,
+                user,
+                channel,
+                request_id,
+                None,
+                "",
+                None,
+                lists,
+                assignees=assignees,
+            )
+        except SharedError as exc:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=str(exc),
+            )
+            return
+        await client.views_open(trigger_id=trigger, view=view)
 
     @app.action(ACTION_SHARED_CREATE)
     @app.action(ACTION_SHARED_SEARCH)
