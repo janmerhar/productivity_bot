@@ -36,6 +36,18 @@
         "callback_id": "add_shared_todo",
         "description": "Create a task in this channel's shared list",
         "type": "message"
+      },
+      {
+        "name": "New personal task",
+        "callback_id": "new_personal_task",
+        "description": "Create a private task",
+        "type": "global"
+      },
+      {
+        "name": "New reminder",
+        "callback_id": "new_reminder",
+        "description": "Schedule a private reminder",
+        "type": "global"
       }
     ],
     "slash_commands": [
