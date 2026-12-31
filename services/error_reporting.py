@@ -279,17 +279,17 @@ async def handle_interaction_error(
         error,
         default_ephemeral=ephemeral,
     )
-    cause = error.cause if isinstance(error, UserVisibleError) else None
 
     log_context = _interaction_log_context(interaction, error_id=error_id)
 
     if is_expected:
+        log_context.update(error_type=type(error).__name__, reason=message)
         logger.warning(
             "Interaction error %(error_id)s | instance=%(instance)s pid=%(pid)s "
             "interaction=%(interaction)s age_ms=%(age_ms)s response_done=%(response_done)s "
-            "user=%(user)s guild=%(guild)s channel=%(channel)s",
+            "user=%(user)s guild=%(guild)s channel=%(channel)s "
+            "error_type=%(error_type)s reason=%(reason)r",
             log_context,
-            exc_info=cause,
         )
     else:
         logger.exception(

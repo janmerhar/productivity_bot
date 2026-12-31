@@ -412,19 +412,6 @@ class DailyTaskCog(commands.Cog):
                         )
                     )
                     next_data["auto_cycle"] = True
-                    if message_id_raw.isdigit():
-                        next_data["message_id"] = message_id_raw
-
-                    advanced = await asyncio.to_thread(
-                        PomodoroFunctions.advance_auto_cycle_job,
-                        job,
-                        next_data,
-                        next_schedule,
-                    )
-                    if not advanced:
-                        raise ScheduledJobDeliveryUnavailable(
-                            "Could not schedule the next pomodoro cycle."
-                        )
 
                     join_url: Optional[str] = None
                     voice_error: Optional[str] = None
@@ -487,15 +474,19 @@ class DailyTaskCog(commands.Cog):
                     else:
                         posted_message = await channel.send(**next_payload)
 
-                    if posted_message is not None and (
-                        not message_id_raw.isdigit()
-                        or posted_message.id != int(message_id_raw)
-                    ):
-                        await PomodoroFunctions.bind_timer_message(
-                            job_id=str(job.id),
-                            channel_id=job.channel_id,
-                            guild_id=job.guild_id,
-                            message_id=posted_message.id,
+                    if posted_message is not None:
+                        next_data["message_id"] = str(posted_message.id)
+
+                    # Keep failed deliveries marked as run instead of starting another cycle.
+                    advanced = await asyncio.to_thread(
+                        PomodoroFunctions.advance_auto_cycle_job,
+                        job,
+                        next_data,
+                        next_schedule,
+                    )
+                    if not advanced:
+                        raise ScheduledJobDeliveryUnavailable(
+                            "Could not schedule the next pomodoro cycle."
                         )
                     continue
 
