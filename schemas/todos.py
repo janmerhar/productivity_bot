@@ -27,6 +27,7 @@ class TodoCreate(BaseModel):
     assignee_id: int | None = None
     created_by_user_id: int | ObjectId
     due_at: datetime | None = None
+    due_date: str | None = None
     remind_at: datetime | None = None
     reminder: dict | None = None
     completed_at: datetime | None = None
