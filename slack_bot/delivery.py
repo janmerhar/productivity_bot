@@ -1727,18 +1727,51 @@ def _pomodoro_payload(db: Database, job: dict, stamp: datetime) -> dict:
         return {"action": "wait", "scheduled_at": scheduled}
     mode = str(completed.get("mode") or timer.get("mode") or "focus")
     if mode == "focus":
-        text = (
+        summary = (
             "Focus complete. "
             f"Current streak: {int(timer.get('streak') or 0)}. "
             f"Best: {int(timer.get('best_streak') or 0)}."
         )
     else:
-        text = "Break complete. Ready for your next focus session."
+        summary = "Break complete. Ready for your next focus session."
+    action_value = notification_action_value(
+        "timer",
+        team,
+        recipient,
+        str(timer.get("session_id") or session_id),
+        occurrence=str(phase_id),
+    )
     return {
         "action": "send",
         "payload": {
             "channel": recipient,
-            "text": text,
+            "text": (
+                f"{summary} "
+                "Open the timer to continue from its current state."
+            ),
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*{_escape(summary)}*",
+                    },
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Open timer",
+                            },
+                            "action_id": ACTION_OPEN_NOTIFICATION,
+                            "value": action_value,
+                        }
+                    ],
+                },
+            ],
             "unfurl_links": False,
             "unfurl_media": False,
         },

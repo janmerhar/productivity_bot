@@ -1951,11 +1951,21 @@ def _notification_modal(title: str, blocks: list[dict]) -> dict:
     }
 
 
+def _timer_modal_view(blocks: list[dict]) -> dict:
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": "Focus timer"},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": blocks,
+    }
+
+
 def _notification_unavailable_view(kind: str) -> dict:
     label = {
         "todo": "Task",
         "reminder": "Reminder",
         "habit": "Habit",
+        "timer": "Timer",
     }.get(kind, "Item")
     return {
         "type": "modal",
@@ -2107,6 +2117,29 @@ async def _notification_open_view(
                         today=_habit_today_for(zone),
                     ),
                 )
+        elif kind == "timer":
+            zone = await asyncio.to_thread(
+                habit_saved_timezone,
+                db,
+                account_owner,
+            )
+            timer = await asyncio.to_thread(
+                get_timer,
+                db,
+                team,
+                account_owner,
+                now=slack_delivery.current_utc(),
+                timezone=zone,
+            )
+            return _timer_modal_view(
+                await _timer_blocks_with_context(
+                    db,
+                    account_owner,
+                    timer,
+                    team=team,
+                    user=user,
+                )
+            )
     return _notification_unavailable_view(kind)
 
 
@@ -2459,6 +2492,31 @@ async def _send_timer_card(
         )
     container = body.get("container") if isinstance(body, dict) else None
     from_home = isinstance(container, dict) and container.get("type") == "view"
+    modal = body.get("view") if isinstance(body, dict) else None
+    view_id = container.get("view_id") if isinstance(container, dict) else None
+    if (
+        from_home
+        and isinstance(modal, dict)
+        and modal.get("type") == "modal"
+        and isinstance(view_id, str)
+        and view_id
+        and client is not None
+        and db is not None
+        and account_owner is not None
+    ):
+        await client.views_update(
+            view_id=view_id,
+            view=_timer_modal_view(
+                await _timer_blocks_with_context(
+                    db,
+                    account_owner,
+                    timer,
+                    team=team,
+                    user=user,
+                )
+            ),
+        )
+        return
     if from_home and client is not None and db is not None:
         await publish_home(client, db, team, user, section=VIEW_TIMER)
         return
