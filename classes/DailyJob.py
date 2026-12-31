@@ -335,20 +335,6 @@ class DailyJob:
         mongo_db["tasks"].update_one(filter_query, {"$set": {"last_run": now}})
         self.last_run = now
 
-    def reset_run(self) -> bool:
-        filter_query: Dict[str, Any] = {"_id": self.id}
-        if self.last_run is not None:
-            filter_query["last_run"] = self.last_run
-
-        result = mongo_db["tasks"].update_one(
-            filter_query,
-            {"$set": {"last_run": None}},
-        )
-        if result.matched_count > 0:
-            self.last_run = None
-            return True
-        return False
-
     @staticmethod
     def fetch_scheduled_jobs() -> List["DailyJob"]:
         collection = mongo_db["tasks"]
