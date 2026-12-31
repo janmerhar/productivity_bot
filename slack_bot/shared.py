@@ -13,6 +13,7 @@ from pymongo import DeleteOne, ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
+from services.todo_deadlines import parse_deadline, validate_due_date
 from services.timezone_settings import normalize_timezone
 from slack_bot.lists import (
     LIST_NAME_ACTION_ID,
@@ -27,6 +28,7 @@ from slack_bot.policy import (
     load_policy,
 )
 from slack_bot.todos import (
+    DATE_ONLY_ALERT_ERROR,
     EDIT_TITLE_BLOCK_ID,
     MAX_NOTES_LENGTH,
     MAX_TITLE_LENGTH,
@@ -40,7 +42,6 @@ from slack_bot.todos import (
     escape_slack_text,
     is_valid_title,
     local_due_fields,
-    parse_local_due,
     validate_edit_fields,
 )
 
@@ -107,7 +108,6 @@ CARD_MISSING_MESSAGE = (
 BUSY_MESSAGE = "This list is busy. Refresh and retry."
 CAPTURE_TITLE_ERROR = "Use a single-line title of 1 to 100 characters."
 CAPTURE_NOTES_ERROR = "Title and notes together must be at most 800 characters."
-SHARED_DUE_ERROR = "Set both a due date and time, or clear both."
 SHARED_DUE_FORMAT_ERROR = "Choose a valid due date and time."
 SHARED_DUE_TIMEZONE_ERROR = "Use a valid IANA timezone, such as Europe/Ljubljana."
 SHARED_DUE_TIMEZONE_REQUIRED = (
@@ -158,14 +158,28 @@ def _validate_deadline_record(
     due_at: object,
     due_timezone: object,
     due_alert_enabled: bool,
-) -> tuple[datetime | None, str | None, bool]:
+    *,
+    due_date: object = None,
+) -> tuple[datetime | None, str | None, str | None, bool]:
     zone = _normalized_timezone(due_timezone)
     if due_timezone is not None and zone is None:
         raise SharedError(SHARED_DUE_TIMEZONE_ERROR)
+    if due_at is not None and due_date is not None:
+        raise SharedError("Choose either a due date or a due time, not both.")
+    if due_date is not None:
+        try:
+            clean_date = validate_due_date(due_date)
+        except ValueError as exc:
+            raise SharedError(str(exc)) from None
+        if due_alert_enabled:
+            raise SharedError(DATE_ONLY_ALERT_ERROR)
+        if zone is None:
+            raise SharedError(SHARED_DUE_TIMEZONE_REQUIRED)
+        return None, clean_date, zone, False
     if due_at is None:
         if due_alert_enabled:
             raise SharedError(SHARED_DUE_ALERT_REQUIRED)
-        return None, zone, False
+        return None, None, zone, False
     if (
         not isinstance(due_at, datetime)
         or due_at.tzinfo is None
@@ -174,7 +188,7 @@ def _validate_deadline_record(
         raise SharedError(SHARED_DUE_FORMAT_ERROR)
     if zone is None:
         raise SharedError(SHARED_DUE_TIMEZONE_REQUIRED)
-    return due_at.astimezone(UTC), zone, bool(due_alert_enabled)
+    return due_at.astimezone(UTC), None, zone, bool(due_alert_enabled)
 
 
 def validate_shared_deadline_fields(
@@ -183,20 +197,21 @@ def validate_shared_deadline_fields(
     alert_enabled: bool,
     timezone: str | None,
     now: datetime,
-) -> tuple[datetime | None, dict[str, str]]:
-    due_date = date_value if isinstance(date_value, str) else ""
-    due_time = time_value if isinstance(time_value, str) else ""
-    due_date = due_date.strip()
-    due_time = due_time.strip()
-    if not due_date and not due_time:
+) -> tuple[datetime | None, str | None, dict[str, str]]:
+    date_text = date_value if isinstance(date_value, str) else ""
+    time_text = time_value if isinstance(time_value, str) else ""
+    date_text = date_text.strip()
+    time_text = time_text.strip()
+    if not date_text and not time_text:
         if alert_enabled:
-            return None, {
+            return None, None, {
                 SHARED_DUE_ALERT_BLOCK_ID: SHARED_DUE_ALERT_REQUIRED
             }
-        return None, {}
-    # shortcut: shared deadlines require date and time, remove after Block 5 date-only support
-    if not due_date or not due_time:
-        return None, {SHARED_DUE_DATE_BLOCK_ID: SHARED_DUE_ERROR}
+        return None, None, {}
+    if not date_text:
+        return None, None, {
+            SHARED_DUE_DATE_BLOCK_ID: "Choose a due date for the due time."
+        }
     zone = _normalized_timezone(timezone)
     if zone is None:
         error = (
@@ -204,22 +219,37 @@ def validate_shared_deadline_fields(
             if not isinstance(timezone, str) or not timezone.strip()
             else SHARED_DUE_TIMEZONE_ERROR
         )
-        return None, {SHARED_DUE_DATE_BLOCK_ID: error}
-    due_at, error = parse_local_due(due_date, due_time, zone)
-    if error is not None:
-        return None, {SHARED_DUE_DATE_BLOCK_ID: error}
+        return None, None, {SHARED_DUE_DATE_BLOCK_ID: error}
+    try:
+        parsed = parse_deadline(date_text, time_text, zone)
+    except ValueError as exc:
+        return None, None, {SHARED_DUE_DATE_BLOCK_ID: str(exc)}
+    due_at = parsed["due_at"]
+    due_date = parsed["due_date"]
+    if due_date is not None:
+        if alert_enabled:
+            return None, None, {
+                SHARED_DUE_ALERT_BLOCK_ID: DATE_ONLY_ALERT_ERROR
+            }
+        return None, due_date, {}
     if alert_enabled:
         now_utc = _utc_datetime(now) or current_utc()
         if due_at is None or due_at <= now_utc:
-            return due_at, {
+            return due_at, None, {
                 SHARED_DUE_ALERT_BLOCK_ID: SHARED_DUE_ALERT_FUTURE
             }
-    return due_at, {}
+    return due_at, None, {}
 
 
 def _deadline_text(task: dict) -> str | None:
     due_at = task.get("due_at")
     if not isinstance(due_at, datetime):
+        stored_date = task.get("due_date")
+        if isinstance(stored_date, str):
+            try:
+                return f"Due {validate_due_date(stored_date)} (date only)"
+            except ValueError:
+                pass
         return None
     zone = _normalized_timezone(task.get("due_timezone"))
     if zone is None:
@@ -603,6 +633,7 @@ def _create_task_record(
     body: str | None,
     *,
     due_at: datetime | None = None,
+    due_date: str | None = None,
     due_timezone: str | None = None,
     due_alert_enabled: bool = False,
 ) -> tuple[dict, dict, bool]:
@@ -619,9 +650,12 @@ def _create_task_record(
             if parent is None:
                 raise SharedNotFound(NOT_FOUND_MESSAGE)
             return existing, parent, False
-        clean_due_at, clean_due_timezone, clean_due_alert = (
+        clean_due_at, clean_due_date, clean_due_timezone, clean_due_alert = (
             _validate_deadline_record(
-                due_at, due_timezone, due_alert_enabled
+                due_at,
+                due_timezone,
+                due_alert_enabled,
+                due_date=due_date,
             )
         )
         now = current_utc()
@@ -636,6 +670,7 @@ def _create_task_record(
             "status": "todo",
             "assignee": None,
             "due_at": clean_due_at,
+            "due_date": clean_due_date,
             "due_timezone": clean_due_timezone,
             "due_alert_enabled": clean_due_alert,
             "due_generation": 0,
@@ -725,11 +760,12 @@ def shared_task_card_blocks(task: dict, parent: dict) -> list[dict]:
     )
     due_text = _deadline_text(task)
     if due_text is not None:
-        alert_state = "on" if task.get("due_alert_enabled") is True else "off"
-        details += (
-            f"\n*Due:* {escape_slack_text(due_text)}"
-            f" · Deadline DM alert {alert_state}"
-        )
+        details += f"\n*Due:* {escape_slack_text(due_text)}"
+        if isinstance(task.get("due_at"), datetime):
+            alert_state = (
+                "on" if task.get("due_alert_enabled") is True else "off"
+            )
+            details += f" · Deadline DM alert {alert_state}"
     blocks: list[dict] = [
         {
             "type": "header",
@@ -920,6 +956,7 @@ async def capture_shared_task(
     body: str | None,
     *,
     due_at: datetime | None = None,
+    due_date: str | None = None,
     due_timezone: str | None = None,
     due_alert_enabled: bool = False,
 ) -> dict:
@@ -935,6 +972,7 @@ async def capture_shared_task(
         title,
         body,
         due_at=due_at,
+        due_date=due_date,
         due_timezone=due_timezone,
         due_alert_enabled=due_alert_enabled,
     )
@@ -1053,6 +1091,10 @@ def _update_task(
             due_changed = _utc_datetime(task.get("due_at")) != _utc_datetime(
                 updates["due_at"]
             )
+        if "due_date" in updates:
+            due_changed = due_changed or (
+                task.get("due_date") != updates["due_date"]
+            )
         if "due_alert_enabled" in updates:
             due_changed = due_changed or (
                 (task.get("due_alert_enabled") is True)
@@ -1090,6 +1132,7 @@ async def edit_shared_task(
     body: str | None,
     status: str,
     due_at: datetime | None | object = _UNSET,
+    due_date: str | None | object = _UNSET,
     due_timezone: str | None = None,
     due_alert_enabled: bool | object = _UNSET,
 ) -> dict:
@@ -1100,6 +1143,7 @@ async def edit_shared_task(
     changes: dict = {"title": title, "body": body, "status": status}
     if (
         due_at is not _UNSET
+        or due_date is not _UNSET
         or due_timezone is not None
         or due_alert_enabled is not _UNSET
     ):
@@ -1110,12 +1154,20 @@ async def edit_shared_task(
             raise SharedNotFound(NOT_FOUND_MESSAGE)
         current_task, _parent = row
         existing_due_at = current_task.get("due_at")
+        existing_due_date = current_task.get("due_date")
         existing_zone = current_task.get("due_timezone")
         existing_alert = current_task.get("due_alert_enabled") is True
-        if due_at is _UNSET:
+        target_zone = (
+            due_timezone if due_timezone is not None else existing_zone
+        )
+        if due_at is _UNSET and due_date is _UNSET:
             if due_alert_enabled is not _UNSET:
                 if due_alert_enabled and existing_due_at is None:
-                    raise SharedError(SHARED_DUE_ALERT_REQUIRED)
+                    raise SharedError(
+                        DATE_ONLY_ALERT_ERROR
+                        if existing_due_date is not None
+                        else SHARED_DUE_ALERT_REQUIRED
+                    )
                 changes["due_alert_enabled"] = bool(due_alert_enabled)
             if due_timezone is not None:
                 zone = _normalized_timezone(due_timezone)
@@ -1123,33 +1175,54 @@ async def edit_shared_task(
                     raise SharedError(SHARED_DUE_TIMEZONE_ERROR)
                 changes["due_timezone"] = zone
         else:
-            target_zone = (
-                due_timezone if due_timezone is not None else existing_zone
-            )
-            if due_at is None:
-                if due_alert_enabled is True:
-                    raise SharedError(SHARED_DUE_ALERT_REQUIRED)
-                changes["due_at"] = None
-                changes["due_alert_enabled"] = False
-                if due_timezone is not None:
-                    zone = _normalized_timezone(due_timezone)
-                    if zone is None:
-                        raise SharedError(SHARED_DUE_TIMEZONE_ERROR)
-                    changes["due_timezone"] = zone
-            else:
+            if (
+                due_at is not _UNSET
+                and due_at is not None
+                and due_date is not _UNSET
+                and due_date is not None
+            ):
+                raise SharedError(
+                    "Choose either a due date or a due time, not both."
+                )
+            if due_date is not _UNSET and due_date is not None:
+                target_at = None
+                target_date = due_date
+                target_alert = (
+                    False
+                    if due_alert_enabled is _UNSET
+                    else bool(due_alert_enabled)
+                )
+            elif due_at is not _UNSET and due_at is not None:
+                target_at = due_at
+                target_date = None
                 target_alert = (
                     existing_alert
                     if due_alert_enabled is _UNSET
                     else bool(due_alert_enabled)
                 )
-                clean_due_at, clean_zone, clean_alert = (
-                    _validate_deadline_record(
-                        due_at, target_zone, target_alert
-                    )
+            else:
+                target_at = None if due_at is not _UNSET else existing_due_at
+                target_date = (
+                    None if due_date is not _UNSET else existing_due_date
                 )
-                changes["due_at"] = clean_due_at
-                changes["due_timezone"] = clean_zone
-                changes["due_alert_enabled"] = clean_alert
+                if due_alert_enabled is not _UNSET:
+                    target_alert = bool(due_alert_enabled)
+                elif target_at is None and target_date is None:
+                    target_alert = False
+                else:
+                    target_alert = existing_alert
+            clean_at, clean_date, clean_zone, clean_alert = (
+                _validate_deadline_record(
+                    target_at,
+                    target_zone,
+                    target_alert,
+                    due_date=target_date,
+                )
+            )
+            changes["due_at"] = clean_at
+            changes["due_date"] = clean_date
+            changes["due_timezone"] = clean_zone
+            changes["due_alert_enabled"] = clean_alert
     _, updated, parent = await asyncio.to_thread(
         _update_task,
         db,
@@ -2180,10 +2253,13 @@ def _shared_deadline_blocks(
     if zone_name is None:
         introduction = (
             "Set your timezone with `/pbot settings` before adding a "
-            "deadline. Set both date and time, or clear both. "
+            "deadline. Set a due date; a due time is optional. "
         )
     else:
-        introduction = f"Deadlines use *{zone_name}*. Set both date and time, or clear both. "
+        introduction = (
+            f"Deadlines use *{zone_name}*. Set a due date; a due time is "
+            "optional. Date-only deadlines have no exact-time DM alert. "
+        )
     explanation = (
         introduction
         + "A deadline DM is sent only to the current assignee and only "
@@ -2203,7 +2279,8 @@ def _shared_deadline_blocks(
             "hint": {
                 "type": "plain_text",
                 "text": (
-                    f"Local date in {zone_name}. Set both date and time."
+                    f"Local date in {zone_name}. Time is optional; "
+                    "date-only deadlines have no exact-time DM alert."
                     if zone_name
                     else "Set your timezone in /pbot settings first."
                 ),
@@ -2215,6 +2292,12 @@ def _shared_deadline_blocks(
             "block_id": SHARED_DUE_TIME_BLOCK_ID,
             "optional": True,
             "label": {"type": "plain_text", "text": "Deadline time (optional)"},
+            "hint": {
+                "type": "plain_text",
+                "text": (
+                    "Optional. Add a time to enable an exact-time deadline DM."
+                ),
+            },
             "element": time_element,
         },
         {
@@ -2225,7 +2308,8 @@ def _shared_deadline_blocks(
             "hint": {
                 "type": "plain_text",
                 "text": (
-                    "Requires both date and time. Delivery also depends on "
+                    "Requires a future date and time; date-only deadlines "
+                    "have no exact-time DM alert. Delivery also depends on "
                     "the assignee's Shared deadline DMs setting."
                 ),
             },
@@ -2432,8 +2516,14 @@ def edit_shared_task_modal_view(
     stored_zone = _normalized_timezone(task.get("due_timezone"))
     zone = stored_zone or _normalized_timezone(timezone)
     due_date = due_time = None
-    if zone is not None and isinstance(task.get("due_at"), datetime):
-        due_date, due_time = local_due_fields(task.get("due_at"), zone)
+    if zone is not None:
+        if isinstance(task.get("due_at"), datetime):
+            due_date, due_time = local_due_fields(task.get("due_at"), zone)
+        elif isinstance(task.get("due_date"), str):
+            try:
+                due_date = validate_due_date(task.get("due_date"))
+            except ValueError:
+                due_date = None
     blocks: list[dict] = [
         {
             "type": "input",
@@ -2465,7 +2555,9 @@ def edit_shared_task_modal_view(
             zone,
             due_date=due_date,
             due_time=due_time,
-            alert_enabled=task.get("due_alert_enabled") is True,
+            alert_enabled=(
+                task.get("due_alert_enabled") is True and due_time is not None
+            ),
         )
     )
     return {
@@ -2718,6 +2810,7 @@ async def assigned_home_blocks(
                 "title": 1,
                 "status": 1,
                 "due_at": 1,
+                "due_date": 1,
                 "due_timezone": 1,
                 "revision": 1,
                 "assignee": 1,

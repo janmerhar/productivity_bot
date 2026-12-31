@@ -590,6 +590,7 @@ def _valid_todo_alert(todo: dict) -> tuple[dict, datetime] | None:
         or not alert.get("recipient")
         or due is None
         or stored_utc(alert.get("due_at")) != due
+        or todo.get("due_date") is not None
         or todo.get("status") == "done"
         or not isinstance(todo.get("_id"), ObjectId)
         or not isinstance(todo.get("account_id"), ObjectId)
@@ -788,6 +789,7 @@ def repair_todo_jobs(db: Database, *, now: datetime | None = None) -> None:
             "_id": 1,
             "account_id": 1,
             "due_at": 1,
+            "due_date": 1,
             "status": 1,
             "slack_due_alert": 1,
             "revision": 1,
@@ -1552,6 +1554,7 @@ def sync_shared_due_job(
         or not assignee
         or task.get("due_alert_enabled") is not True
         or due_at is None
+        or task.get("due_date") is not None
     ):
         _cancel_shared_due_jobs(db, stamp, source_ids=[task_id])
         return
@@ -1746,6 +1749,7 @@ def _shared_due_payload(
         or task.get("assignee") != recipient
         or task.get("due_alert_enabled") is not True
         or due_at is None
+        or task.get("due_date") is not None
         or stored_utc(job.get("scheduled_at")) != due_at
     ):
         return {"action": "cancel"}

@@ -17,6 +17,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
+from services.todo_deadlines import parse_deadline
 from services.todo_lists import owned_list
 from services.timezone_settings import normalize_timezone, resolve_timezone
 from services.todo_service import (
@@ -361,6 +362,7 @@ from slack_bot.todos import (
     ACTION_TASK_FOCUS,
     ACTION_MOVE_TODO,
     ACTION_OPEN_TIMEZONE_SETUP,
+    DATE_ONLY_ALERT_ERROR,
     DUE_DATE_BLOCK_ID,
     DUE_ALERT_BLOCK_ID,
     EDIT_TITLE_BLOCK_ID,
@@ -400,7 +402,6 @@ from slack_bot.todos import (
     owned_task,
     parse_filter_action_context,
     parse_list_filter_block_id,
-    parse_local_due,
     parse_modal_metadata,
     parse_page_navigation_context,
     parse_task_action_context,
@@ -415,7 +416,6 @@ from slack_bot.todos import (
     submitted_due_fields,
     submitted_modal_title,
     todo_blocks,
-    validate_due_fields,
     validate_edit_fields,
     view_page,
 )
@@ -436,6 +436,8 @@ HELP_TEXT = (
     "Todo, Add to Todo, Create Reminder, or Start Pomodoro message shortcut. "
     "Personal tasks, lists, reminders, habits, timers, and due alerts stay "
     "private; shared tasks belong to the current channel's shared lists. "
+    "Tasks can be due on a date without a time; date-only deadlines have "
+    "no exact-time DM alert. "
     "Examples: /pbot add Email Sam about Friday, /pbot add, /pbot list "
     "(then choose Completed history), /pbot today, /pbot shared, or "
     "/pbot settings. Open App Home for your private dashboard."
@@ -523,7 +525,9 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "habits, focus/break timers, and due alerts stay in your "
                     "private App Home or direct messages.\n"
                     "- *Shared:* `/pbot shared` and *Add to Todo* use the "
-                    "current channel's shared lists when sharing is allowed."
+                    "current channel's shared lists when sharing is allowed.\n"
+                    "Due dates: tasks and shared deadlines can be date-only "
+                    "(no exact-time DM alert) or include an optional due time."
                 ),
             },
         }
@@ -536,7 +540,9 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                 "text": (
                     "Examples:\n"
                     "- `/pbot add Email Sam about Friday`\n"
-                    "- `/pbot add` - choose a list and optional due date.\n"
+                    "- `/pbot add` - choose a list and optional due date; "
+                    "the due time is optional and date-only deadlines have "
+                    "no exact-time DM alert.\n"
                     "- `/pbot list` - filter by list or choose *Completed history*.\n"
                     "- `/pbot today` - see private tasks due today; use "
                     "*Overdue* or open App Home's *Assigned to me* for more.\n"
@@ -3485,14 +3491,17 @@ def create_app(
                 return
         due_date, due_time = submitted_due_fields(view)
         alert_enabled = submitted_due_alert_enabled(view)
-        due_error = validate_due_fields(due_date, due_time)
-        if due_error is not None:
-            await ack(
-                response_action="errors",
-                errors={DUE_DATE_BLOCK_ID: due_error},
-            )
-            return
+        if not (due_date and due_time):
+            try:
+                parse_deadline(due_date, due_time, None)
+            except ValueError as exc:
+                await ack(
+                    response_action="errors",
+                    errors={DUE_DATE_BLOCK_ID: str(exc)},
+                )
+                return
         due_at = None
+        stored_due_date = None
         slack_due_alert = None
         if due_date or due_time or alert_enabled:
             zone = await _saved_zone_for(db, team, user)
@@ -3527,14 +3536,22 @@ def create_app(
                     view=timezone_view,
                 )
                 return
-            if due_date or due_time:
-                due_at, due_error = parse_local_due(due_date, due_time, zone)
-                if due_error is not None:
-                    await ack(
-                        response_action="errors",
-                        errors={DUE_DATE_BLOCK_ID: due_error},
-                    )
-                    return
+            try:
+                deadline = parse_deadline(due_date, due_time, zone)
+            except ValueError as exc:
+                await ack(
+                    response_action="errors",
+                    errors={DUE_DATE_BLOCK_ID: str(exc)},
+                )
+                return
+            due_at = deadline["due_at"]
+            stored_due_date = deadline["due_date"]
+            if stored_due_date is not None and alert_enabled:
+                await ack(
+                    response_action="errors",
+                    errors={DUE_ALERT_BLOCK_ID: DATE_ONLY_ALERT_ERROR},
+                )
+                return
             if alert_enabled:
                 if due_at is None or due_at <= slack_delivery.current_utc():
                     await ack(
@@ -3559,6 +3576,7 @@ def create_app(
                 title,
                 list_id=selected_list_id,
                 due_at=due_at,
+                due_date=stored_due_date,
                 slack_due_alert=slack_due_alert,
             )
         except TodoValidationError:
@@ -3752,13 +3770,13 @@ def create_app(
             fields["body"],
             fields["status"],
         )
-        if due_controls_present:
-            due_error = validate_due_fields(
-                fields["due_date"],
-                fields["due_time"],
-            )
-            if due_error is not None:
-                errors[DUE_DATE_BLOCK_ID] = due_error
+        if due_controls_present and not (
+            fields["due_date"] and fields["due_time"]
+        ):
+            try:
+                parse_deadline(fields["due_date"], fields["due_time"], None)
+            except ValueError as exc:
+                errors[DUE_DATE_BLOCK_ID] = str(exc)
         if errors:
             await ack(response_action="errors", errors=errors)
             return
@@ -3811,21 +3829,30 @@ def create_app(
                 )
             return
         due_at = None
+        stored_due_date = None
         slack_due_alert = None
         if due_controls_present:
-            if fields["due_date"] or fields["due_time"]:
-                zone = await _timezone_for(db, account_owner)
-                due_at, due_error = parse_local_due(
+            zone = await _timezone_for(db, account_owner)
+            try:
+                deadline = parse_deadline(
                     fields["due_date"],
                     fields["due_time"],
                     zone,
                 )
-                if due_error is not None:
-                    await ack(
-                        response_action="errors",
-                        errors={DUE_DATE_BLOCK_ID: due_error},
-                    )
-                    return
+            except ValueError as exc:
+                await ack(
+                    response_action="errors",
+                    errors={DUE_DATE_BLOCK_ID: str(exc)},
+                )
+                return
+            due_at = deadline["due_at"]
+            stored_due_date = deadline["due_date"]
+            if stored_due_date is not None and alert_enabled:
+                await ack(
+                    response_action="errors",
+                    errors={DUE_ALERT_BLOCK_ID: DATE_ONLY_ALERT_ERROR},
+                )
+                return
             if alert_enabled and (
                 due_at is None or due_at <= slack_delivery.current_utc()
             ):
@@ -3852,6 +3879,7 @@ def create_app(
                 title=fields["title"],
                 body=fields["body"],
                 due_at=due_at,
+                due_date=stored_due_date,
                 status=fields["status"],
                 slack_due_alert=slack_due_alert,
                 keep_due=not due_controls_present,
@@ -7654,16 +7682,17 @@ def create_app(
             await ack()
             return
         due_at = None
+        due_date = None
         due_timezone = None
         due_alert_enabled = False
         if submitted_shared_deadline_controls_present(view):
-            due_date, due_time, due_alert_enabled = (
+            due_date_input, due_time, due_alert_enabled = (
                 submitted_shared_deadline_fields(view)
             )
             account_owner = await owner(db, team, user, create=False)
             timezone = await _timezone_for(db, account_owner)
-            due_at, deadline_errors = validate_shared_deadline_fields(
-                due_date,
+            due_at, due_date, deadline_errors = validate_shared_deadline_fields(
+                due_date_input,
                 due_time,
                 due_alert_enabled,
                 timezone,
@@ -7737,6 +7766,7 @@ def create_app(
                 title,
                 body,
                 due_at=due_at,
+                due_date=due_date,
                 due_timezone=due_timezone,
                 due_alert_enabled=due_alert_enabled,
             )
@@ -7868,7 +7898,7 @@ def create_app(
             return
         deadline_kwargs: dict = {}
         if submitted_shared_deadline_controls_present(view):
-            due_date, due_time, due_alert_enabled = (
+            due_date_input, due_time, due_alert_enabled = (
                 submitted_shared_deadline_fields(view)
             )
             row = await asyncio.to_thread(
@@ -7889,8 +7919,8 @@ def create_app(
                 account_owner = await owner(db, team, user, create=False)
                 personal_zone = await _timezone_for(db, account_owner)
                 timezone = stored_zone or personal_zone
-                due_at, deadline_errors = validate_shared_deadline_fields(
-                    due_date,
+                due_at, due_date, deadline_errors = validate_shared_deadline_fields(
+                    due_date_input,
                     due_time,
                     due_alert_enabled,
                     timezone,
@@ -7904,6 +7934,7 @@ def create_app(
                     return
                 deadline_kwargs = {
                     "due_at": due_at,
+                    "due_date": due_date,
                     "due_timezone": (
                         normalize_timezone(timezone)
                         if isinstance(timezone, str)
