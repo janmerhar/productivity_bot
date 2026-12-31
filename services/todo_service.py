@@ -13,6 +13,8 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from schemas.todo_lists import TodoListCreate
 from schemas.todos import TodoCreate
 from services.account_service import account_id, ensure_identity_indexes, owner_account_id
+from services.timezone_settings import normalize_timezone
+from services.todo_deadlines import deadline_filter, validate_due_date
 
 
 class TodoValidationError(ValueError):
@@ -186,7 +188,12 @@ def list_items_page(
     completed_range: tuple[datetime, datetime] | None = None,
     limit: int | None,
     offset: int,
+    due_period: str | None = None,
+    timezone: str | None = None,
+    now: datetime | None = None,
 ) -> tuple[list[tuple[dict, dict]], int]:
+    if due_period is not None and (due_range is not None or completed_range is not None):
+        raise ValueError("Use due_period without due_range or completed_range.")
     if not parents:
         return [], 0
 
@@ -217,6 +224,15 @@ def list_items_page(
         if start is not None:
             bounds["$gte"] = start
         filters.append({sort_field: bounds})
+    zone_name = None
+    if due_period is not None:
+        zone_name = normalize_timezone(timezone) if isinstance(timezone, str) else None
+        if zone_name is None:
+            raise ValueError("Choose a valid timezone for the due filter.")
+        when = now if now is not None else datetime.now(UTC)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        filters.append(deadline_filter(due_period, zone_name, when))
 
     search_text = (query or "").strip()
     if search_text:
@@ -232,6 +248,36 @@ def list_items_page(
 
     item_query = filters[0] if len(filters) == 1 else {"$and": filters}
     direction = 1 if sort == "ascending" else -1
+    if due_period is not None:
+        pipeline: list[dict] = [
+            {"$match": item_query},
+            {"$set": {"_due_sort_instant": {"$ifNull": [
+                "$due_at",
+                {"$ifNull": [
+                    {"$dateFromString": {
+                        "dateString": "$due_date",
+                        "format": "%Y-%m-%d",
+                        "timezone": zone_name,
+                        "onError": None,
+                        "onNull": None,
+                    }},
+                    datetime(1970, 1, 1, tzinfo=UTC),
+                ]},
+            ]}}},
+            {"$sort": {"_due_sort_instant": direction, "_id": direction}},
+        ]
+        if offset:
+            pipeline.append({"$skip": offset})
+        if limit is not None:
+            pipeline.append({"$limit": limit + 1})
+        rows = []
+        for item in db.todos.aggregate(pipeline):
+            item.pop("_due_sort_instant", None)
+            rows.append((item, parents[item["list_id"]]))
+        total = db.todos.count_documents(item_query)
+        if limit is not None and len(rows) > limit:
+            return rows[:limit], total
+        return rows, total
     ordering = [(sort_field, direction)]
     if limit is not None or window:
         ordering.append(("_id", direction))  # Break ties between pages.
@@ -334,10 +380,22 @@ def create_in_list(
     assignee_id: int | None = None,
     creator_id: int | ObjectId | None = None,
     slack_due_alert: dict | None = None,
+    due_date: str | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     if status not in {"todo", "in_progress", "done"}:
         raise TodoValidationError("Invalid Todo status.")
+    if due_date is not None:
+        try:
+            due_date = validate_due_date(due_date)
+        except ValueError as exc:
+            raise TodoValidationError(str(exc)) from None
+    if due_at is not None and due_date is not None:
+        raise TodoValidationError("Choose either a due date or a due time, not both.")
+    if due_date is not None and (
+        remind_at is not None or reminder is not None or slack_due_alert is not None
+    ):
+        raise TodoValidationError("Date-only deadlines cannot have exact-time reminders or alerts.")
     account_id = parent.get("account_id") or owner_account_id(db, parent.get("user_id"))
     now = datetime.now(UTC)
     new_todo = TodoCreate(
@@ -348,6 +406,7 @@ def create_in_list(
         status=status,
         assignee_id=assignee_id,
         due_at=due_at,
+        due_date=due_date,
         remind_at=remind_at,
         completed_at=now if status == "done" else None,
         created_at=now,
@@ -366,13 +425,14 @@ def create_in_list(
         "status": new_todo.status,
         "assignee_id": new_todo.assignee_id,
         "due_at": new_todo.due_at,
+        "due_date": new_todo.due_date,
         "remind_at": new_todo.remind_at,
     }
     # Equality filters above become part of the upserted document; everything else is $setOnInsert.
     initial = new_todo.model_dump(
         exclude={
             "list_id", "request_id", "title", "body", "status", "assignee_id",
-            "due_at", "remind_at", "account_id", "reminder", "slack_due_alert",
+            "due_at", "due_date", "remind_at", "account_id", "reminder", "slack_due_alert",
         }
     )
     if account_id is not None:
@@ -467,6 +527,7 @@ def duplicate_personal(
         item.get("due_at"),
         status=status,
         assignee_id=item.get("assignee_id"),
+        due_date=item.get("due_date"),
     )
 
 
@@ -501,6 +562,7 @@ def update_personal(
         "title",
         "body",
         "due_at",
+        "due_date",
         "status",
         "remind_at",
         "reminder",
@@ -594,6 +656,35 @@ def guarded_lists(db: Database, *list_ids, known_lists=None):
             db.todo_lists.update_one({"_id": list_id, "mcp_write_token": token}, {"$unset": {"mcp_write_token": ""}})
 
 
+def _normalize_deadline_update(changes: dict, unset: dict, item: dict) -> None:
+    if changes.get("due_at") is not None and changes.get("due_date") is not None:
+        raise TodoValidationError("Choose either a due date or a due time, not both.")
+    if "due_date" in changes:
+        if changes["due_date"] is not None:
+            try:
+                changes["due_date"] = validate_due_date(changes["due_date"])
+            except ValueError as exc:
+                raise TodoValidationError(str(exc)) from None
+            if changes.get("remind_at") is not None or changes.get("reminder") is not None:
+                raise TodoValidationError(
+                    "Date-only deadlines cannot have exact-time reminders or alerts."
+                )
+            changes["due_at"] = None
+            if item.get("reminder") is not None or "reminder" in changes:
+                changes["reminder"] = None
+            if item.get("remind_at") is not None or "remind_at" in changes:
+                changes["remind_at"] = None
+            if item.get("slack_due_alert") is not None or "slack_due_alert" in changes:
+                changes["slack_due_alert"] = None
+        else:
+            changes.pop("due_date")
+            unset["due_date"] = ""
+    elif changes.get("due_at") is not None and item.get("due_date") is not None:
+        unset["due_date"] = ""
+    for key in unset:
+        changes.pop(key, None)
+
+
 def guarded_item_update(
     db: Database,
     query: dict,
@@ -635,6 +726,7 @@ def guarded_item_update(
                 changes["completed_at"] = None
             elif item.get("status") != "done":
                 changes["completed_at"] = changes.get("updated_at") or datetime.now(UTC)
+        _normalize_deadline_update(changes, unset, item)
         if bot_write and item.get("reminder") and (changes.get("status") == "done" or (
             "due_at" in changes and not _same_utc_datetime(changes["due_at"], item.get("due_at")) and "reminder" not in changes
         )):
@@ -651,13 +743,16 @@ def guarded_item_update(
         if "slack_due_alert" in changes and changes["slack_due_alert"] is None:
             changes.pop("slack_due_alert")
             unset["slack_due_alert"] = ""
+        combined_unset = {**update.get("$unset", {}), **unset}
+        for key in combined_unset:
+            changes.pop(key, None)
         update_document = {
             **update,
             "$set": changes,
             "$inc": {**update.get("$inc", {}), "revision": 1},
         }
-        if unset:
-            update_document["$unset"] = {**update.get("$unset", {}), **unset}
+        if combined_unset:
+            update_document["$unset"] = combined_unset
         updated = db.todos.find_one_and_update(
             {**query, "list_id": item.get("list_id"), "revision": item.get("revision")},
             update_document,
