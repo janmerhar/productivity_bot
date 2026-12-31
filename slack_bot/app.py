@@ -124,17 +124,25 @@ from slack_bot.reminders import (
     ACTION_DELETE_REMINDER,
     ACTION_DUPLICATE_REMINDER,
     ACTION_EDIT_REMINDER,
+    ACTION_FILTER_ACTIVE_REMINDERS,
+    ACTION_FILTER_ALL_REMINDERS,
+    ACTION_FILTER_FINISHED_REMINDERS,
+    ACTION_FILTER_PAUSED_REMINDERS,
+    ACTION_NEW_REMINDER,
     ACTION_NEXT_REMINDER_PAGE,
     ACTION_PAUSE_REMINDER,
     ACTION_PAUSE_UNTIL_REMINDER,
     ACTION_PREV_REMINDER_PAGE,
+    ACTION_PREVIEW_REMINDER,
     ACTION_RESUME_REMINDER,
     ACTION_SHOW_REMINDER,
     MODAL_CREATE_REMINDER,
     MODAL_DELETE_REMINDER,
     MODAL_EDIT_REMINDER,
     MODAL_PAUSE_REMINDER,
+    MODE_ACTION_ID,
     PAUSE_DATE_BLOCK_ID,
+    SCHEDULE_MODES,
     SHORTCUT_CREATE_REMINDER,
     STALE_REMINDER_ERROR,
     TITLE_BLOCK_ID as REMINDER_TITLE_BLOCK_ID,
@@ -149,7 +157,11 @@ from slack_bot.reminders import (
     parse_reminder_action,
     parse_reminder_modal_metadata,
     pause_until_modal_view,
+    rebuild_reminder_modal_view,
     reminder_details_blocks,
+    reminder_form_values,
+    reminder_metadata_draft,
+    reminder_preview_text,
     reminders_list_blocks,
     submitted_pause_fields,
     submitted_reminder_fields,
@@ -1259,6 +1271,71 @@ async def _saved_zone_for(
     return await _timezone_for(db, account_owner)
 
 
+def _reminder_modal_context(
+    view: object,
+    team: str,
+    user: str,
+) -> tuple[str, dict] | None:
+    if not isinstance(view, dict):
+        return None
+    callback_id = view.get("callback_id")
+    raw_metadata = view.get("private_metadata")
+    if callback_id == MODAL_CREATE_REMINDER:
+        metadata = parse_create_modal_metadata(raw_metadata)
+    elif callback_id == MODAL_EDIT_REMINDER:
+        metadata = parse_reminder_modal_metadata(raw_metadata)
+    else:
+        return None
+    if (
+        metadata is None
+        or metadata["team"] != team
+        or metadata["user"] != user
+    ):
+        return None
+    return callback_id, metadata
+
+
+async def _reminder_modal_zone(
+    db: Database | None,
+    team: str,
+    user: str,
+    callback_id: str,
+    metadata: dict,
+) -> str | None:
+    if db is None:
+        return None
+    account_owner = await owner(db, team, user, create=False)
+    if account_owner is None:
+        return None
+    zone = await _timezone_for(db, account_owner)
+    if callback_id == MODAL_EDIT_REMINDER:
+        item = await asyncio.to_thread(
+            slack_delivery.get_standalone_reminder,
+            db,
+            team,
+            account_owner,
+            user,
+            metadata["reminder"],
+            metadata["revision"],
+        )
+        if item is None:
+            return None
+        zone = zone or item.get("timezone")
+    return zone
+
+
+def _reminder_modal_view_id(view: object, body: object) -> str | None:
+    if isinstance(view, dict) and isinstance(view.get("id"), str):
+        return view["id"]
+    if isinstance(body, dict):
+        container = body.get("container")
+        if isinstance(container, dict):
+            view_id = container.get("view_id")
+            if isinstance(view_id, str):
+                return view_id
+    return None
+
+
 async def _send_reminders(
     db: Database | None,
     team: str,
@@ -1268,10 +1345,17 @@ async def _send_reminders(
     respond,
     *,
     replace: bool = True,
+    status_filter: str = "all",
 ) -> None:
     if db is None or account_owner is None:
         blocks = await asyncio.to_thread(
-            reminders_list_blocks, [], team, user, 0, False
+            reminders_list_blocks,
+            [],
+            team,
+            user,
+            0,
+            False,
+            status_filter=status_filter,
         )
     else:
         blocks, _current = await asyncio.to_thread(
@@ -1281,6 +1365,7 @@ async def _send_reminders(
             account_owner,
             user,
             page,
+            status_filter,
         )
     payload = {
         "response_type": "ephemeral",
@@ -1303,10 +1388,18 @@ async def _send_reminder_details(
     respond,
     *,
     replace: bool = True,
+    status_filter: str = "all",
 ) -> bool:
     if db is None or account_owner is None:
         await _send_reminders(
-            db, team, user, account_owner, page, respond, replace=replace
+            db,
+            team,
+            user,
+            account_owner,
+            page,
+            respond,
+            replace=replace,
+            status_filter=status_filter,
         )
         return False
     blocks = await asyncio.to_thread(
@@ -1318,10 +1411,18 @@ async def _send_reminder_details(
         reminder_id,
         revision,
         page,
+        status_filter,
     )
     if blocks is None:
         await _send_reminders(
-            db, team, user, account_owner, page, respond, replace=replace
+            db,
+            team,
+            user,
+            account_owner,
+            page,
+            respond,
+            replace=replace,
+            status_filter=status_filter,
         )
         return False
     await _respond_private(
@@ -1378,6 +1479,8 @@ async def _refresh_reminders_after_stale(
     user: str,
     page: int,
     respond,
+    *,
+    status_filter: str = "all",
 ) -> None:
     account_owner = (
         await owner(db, team, user, create=False) if db is not None else None
@@ -1390,6 +1493,7 @@ async def _refresh_reminders_after_stale(
         page,
         respond,
         replace=True,
+        status_filter=status_filter,
     )
 
 
@@ -4217,6 +4321,11 @@ def create_app(
         zone = await _timezone_for(db, account_owner)
         now = slack_delivery.current_utc()
         fields = submitted_reminder_fields(view)
+        draft = reminder_metadata_draft(raw_metadata)
+        if not fields.get("mode"):
+            fields["mode"] = draft.get("mode", "")
+        if not fields.get("weekday"):
+            fields["weekday"] = draft.get("weekday", "")
         title, schedule, _when, errors = validate_reminder_fields(
             fields, zone, now
         )
@@ -4283,6 +4392,11 @@ def create_app(
         zone = await _timezone_for(db, account_owner) or item.get("timezone")
         now = slack_delivery.current_utc()
         fields = submitted_reminder_fields(view)
+        draft = reminder_metadata_draft(raw_metadata)
+        if not fields.get("mode"):
+            fields["mode"] = draft.get("mode", "")
+        if not fields.get("weekday"):
+            fields["weekday"] = draft.get("weekday", "")
         title, schedule, _when, errors = validate_reminder_fields(
             fields, zone, now
         )
@@ -4416,6 +4530,206 @@ def create_app(
         if client is not None:
             await publish_home(client, db, team, user)
 
+    @app.action(MODE_ACTION_ID)
+    async def handle_reminder_mode_change(
+        ack,
+        action,
+        view,
+        context,
+        client=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        modal_view = (
+            view
+            if isinstance(view, dict)
+            else body.get("view") if isinstance(body, dict) else None
+        )
+        modal_context = _reminder_modal_context(modal_view, team, user)
+        if modal_context is None:
+            return
+        callback_id, metadata = modal_context
+        selected = (
+            action.get("selected_option")
+            if isinstance(action, dict)
+            else None
+        )
+        mode = (
+            selected.get("value")
+            if isinstance(selected, dict)
+            else None
+        )
+        if mode not in SCHEDULE_MODES:
+            return
+        zone = await _reminder_modal_zone(
+            db,
+            team,
+            user,
+            callback_id,
+            metadata,
+        )
+        if zone is None:
+            return
+        fields = reminder_form_values(modal_view, mode_override=mode)
+        try:
+            updated = rebuild_reminder_modal_view(modal_view, zone, fields)
+        except SlackReminderError:
+            return
+        view_id = _reminder_modal_view_id(modal_view, body)
+        if client is None or view_id is None or updated is None:
+            return
+        await client.views_update(view_id=view_id, view=updated)
+
+    @app.action(ACTION_PREVIEW_REMINDER)
+    async def handle_preview_reminder(
+        ack,
+        action,
+        view,
+        context,
+        client=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        modal_view = (
+            view
+            if isinstance(view, dict)
+            else body.get("view") if isinstance(body, dict) else None
+        )
+        modal_context = _reminder_modal_context(modal_view, team, user)
+        if modal_context is None:
+            return
+        callback_id, metadata = modal_context
+        zone = await _reminder_modal_zone(
+            db,
+            team,
+            user,
+            callback_id,
+            metadata,
+        )
+        if zone is None:
+            return
+        fields = reminder_form_values(modal_view)
+        draft = reminder_metadata_draft(
+            modal_view.get("private_metadata")
+            if isinstance(modal_view, dict)
+            else None
+        )
+        if not fields.get("mode"):
+            fields["mode"] = draft.get("mode", "")
+        if not fields.get("weekday"):
+            fields["weekday"] = draft.get("weekday", "")
+        now = slack_delivery.current_utc()
+        _title, schedule, when, errors = validate_reminder_fields(
+            fields,
+            zone,
+            now,
+        )
+        preview_text = None
+        error_text = None
+        if errors:
+            error_text = "\n".join(dict.fromkeys(errors.values()))
+        elif schedule is None or when is None:
+            error_text = "Choose a valid future schedule."
+        else:
+            try:
+                preview_text = reminder_preview_text(
+                    schedule,
+                    zone,
+                    when,
+                )
+            except SlackReminderError as exc:
+                error_text = str(exc)
+        try:
+            updated = rebuild_reminder_modal_view(
+                modal_view,
+                zone,
+                fields,
+                preview_text=preview_text,
+                error_text=error_text,
+            )
+        except SlackReminderError:
+            return
+        view_id = _reminder_modal_view_id(modal_view, body)
+        if client is None or view_id is None or updated is None:
+            return
+        await client.views_update(view_id=view_id, view=updated)
+
+    @app.action(ACTION_NEW_REMINDER)
+    async def handle_new_reminder(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_page_action(raw_value)
+        page = (
+            parsed["page"]
+            if parsed is not None
+            and parsed["team"] == team
+            and parsed["user"] == user
+            else 0
+        )
+        trigger = _trigger_id(body)
+        request_id = _slack_request_id(team, user, trigger)
+        zone = await _saved_zone_for(db, team, user)
+        if zone is None:
+            if client is None or trigger is None or request_id is None:
+                if respond is not None:
+                    await _respond_private(
+                        respond,
+                        response_type="ephemeral",
+                        text=REMINDER_TIMEZONE_REQUIRED_MESSAGE,
+                    )
+                return
+            view = _settings_continuation_view(
+                team,
+                user,
+                {
+                    "route": "remind",
+                    "draft": {
+                        "request_id": request_id,
+                        "title": "",
+                    },
+                },
+            )
+            if view is None:
+                if respond is not None:
+                    await _respond_private(
+                        respond,
+                        response_type="ephemeral",
+                        text=CONTINUATION_TOO_LARGE_MESSAGE,
+                    )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
+            return
+        if client is None or trigger is None or request_id is None:
+            if respond is not None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Couldn't open the reminder form. Try again.",
+                )
+            return
+        await client.views_open(
+            trigger_id=trigger,
+            view=create_reminder_modal_view(
+                team,
+                user,
+                request_id,
+                zone,
+                page=page,
+            ),
+        )
+
     @app.action(ACTION_SHOW_REMINDER)
     async def handle_show_reminder(
         ack,
@@ -4437,11 +4751,20 @@ def create_app(
         )
         if item is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         blocks = reminder_details_blocks(
-            item, team, user, parsed["page"]
+            item,
+            team,
+            user,
+            parsed["page"],
+            status_filter=parsed["status_filter"],
         )
         await _respond_private(
             respond,
@@ -4474,7 +4797,12 @@ def create_app(
         )
         if item is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         trigger = _trigger_id(body)
@@ -4488,6 +4816,7 @@ def create_app(
                 parsed["revision"],
                 parsed["page"],
                 respond,
+                status_filter=parsed["status_filter"],
             )
             return
         zone = await _timezone_for(db, account_owner) or item["timezone"]
@@ -4523,7 +4852,12 @@ def create_app(
         )
         if item is None or account_owner is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         try:
@@ -4539,11 +4873,20 @@ def create_app(
             )
         except SlackReminderError:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         blocks = reminder_details_blocks(
-            duplicated, team, user, parsed["page"]
+            duplicated,
+            team,
+            user,
+            parsed["page"],
+            status_filter=parsed["status_filter"],
         )
         await _respond_private(
             respond,
@@ -4574,7 +4917,12 @@ def create_app(
         )
         if item is None or account_owner is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         try:
@@ -4590,7 +4938,12 @@ def create_app(
             )
         except SlackReminderError:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         await _respond_private(
@@ -4599,7 +4952,11 @@ def create_app(
             replace_original=True,
             text="Reminder paused.",
             blocks=reminder_details_blocks(
-                updated, team, user, parsed["page"]
+                updated,
+                team,
+                user,
+                parsed["page"],
+                status_filter=parsed["status_filter"],
             ),
         )
 
@@ -4626,7 +4983,12 @@ def create_app(
         )
         if item is None or account_owner is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         trigger = _trigger_id(body)
@@ -4640,6 +5002,7 @@ def create_app(
                 parsed["revision"],
                 parsed["page"],
                 respond,
+                status_filter=parsed["status_filter"],
             )
             return
         zone = await _timezone_for(db, account_owner) or item["timezone"]
@@ -4675,7 +5038,12 @@ def create_app(
         )
         if item is None or account_owner is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         try:
@@ -4691,7 +5059,12 @@ def create_app(
             )
         except SlackReminderError:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         await _respond_private(
@@ -4700,7 +5073,11 @@ def create_app(
             replace_original=True,
             text="Reminder resumed.",
             blocks=reminder_details_blocks(
-                updated, team, user, parsed["page"]
+                updated,
+                team,
+                user,
+                parsed["page"],
+                status_filter=parsed["status_filter"],
             ),
         )
 
@@ -4727,7 +5104,12 @@ def create_app(
         )
         if item is None or account_owner is None:
             await _refresh_reminders_after_stale(
-                db, team, user, parsed["page"], respond
+                db,
+                team,
+                user,
+                parsed["page"],
+                respond,
+                status_filter=parsed["status_filter"],
             )
             return
         trigger = _trigger_id(body)
@@ -4741,6 +5123,7 @@ def create_app(
                 parsed["revision"],
                 parsed["page"],
                 respond,
+                status_filter=parsed["status_filter"],
             )
             return
         await client.views_open(
@@ -4756,6 +5139,10 @@ def create_app(
     @app.action(ACTION_BACK_TO_REMINDERS)
     @app.action(ACTION_PREV_REMINDER_PAGE)
     @app.action(ACTION_NEXT_REMINDER_PAGE)
+    @app.action(ACTION_FILTER_ALL_REMINDERS)
+    @app.action(ACTION_FILTER_ACTIVE_REMINDERS)
+    @app.action(ACTION_FILTER_PAUSED_REMINDERS)
+    @app.action(ACTION_FILTER_FINISHED_REMINDERS)
     async def handle_reminder_page(
         ack,
         action,
@@ -4766,6 +5153,17 @@ def create_app(
         await ack()
         if db is None:
             return
+        action_id = (
+            action.get("action_id")
+            if isinstance(action, dict)
+            else None
+        )
+        filter_by_action = {
+            ACTION_FILTER_ALL_REMINDERS: "all",
+            ACTION_FILTER_ACTIVE_REMINDERS: "active",
+            ACTION_FILTER_PAUSED_REMINDERS: "paused",
+            ACTION_FILTER_FINISHED_REMINDERS: "finished",
+        }
         raw_value = action.get("value") if isinstance(action, dict) else None
         parsed = parse_page_action(raw_value)
         if (
@@ -4774,9 +5172,21 @@ def create_app(
             or parsed["user"] != user
         ):
             page = 0
+            status_filter = "all"
         else:
             page = parsed["page"]
-        await _refresh_reminders_after_stale(db, team, user, page, respond)
+            status_filter = parsed["status_filter"]
+        if action_id in filter_by_action:
+            page = 0
+            status_filter = filter_by_action[action_id]
+        await _refresh_reminders_after_stale(
+            db,
+            team,
+            user,
+            page,
+            respond,
+            status_filter=status_filter,
+        )
 
     @app.action(ACTION_SHOW_HABITS)
     async def handle_show_habits(

@@ -15,11 +15,13 @@ from services.reminder_schedule import (
     stored_utc,
 )
 from services.timezone_settings import normalize_timezone
+from slack_bot import delivery as reminder_delivery
 from slack_bot.delivery import (
     UNKNOWN_DELIVERY_WARNING,
     SlackReminderError,
     get_standalone_reminder,
     list_standalone_reminders,
+    normalize_reminder_status_filter,
     normalize_schedule,
 )
 from slack_bot.todos import escape_slack_text, parse_local_due
@@ -39,9 +41,19 @@ ACTION_DELETE_REMINDER = "delete_slack_reminder"
 ACTION_PREV_REMINDER_PAGE = "previous_slack_reminder_page"
 ACTION_NEXT_REMINDER_PAGE = "next_slack_reminder_page"
 ACTION_BACK_TO_REMINDERS = "back_to_slack_reminders"
+ACTION_NEW_REMINDER = "new_slack_reminder"
+ACTION_PREVIEW_REMINDER = "preview_slack_reminder"
+ACTION_FILTER_ALL_REMINDERS = "filter_all_slack_reminders"
+ACTION_FILTER_ACTIVE_REMINDERS = "filter_active_slack_reminders"
+ACTION_FILTER_PAUSED_REMINDERS = "filter_paused_slack_reminders"
+ACTION_FILTER_FINISHED_REMINDERS = "filter_finished_slack_reminders"
 
 TITLE_BLOCK_ID = "reminder_title_block"
 TITLE_ACTION_ID = "reminder_title"
+MODE_BLOCK_ID = "reminder_mode_block"
+MODE_ACTION_ID = "reminder_mode"
+WEEKDAY_BLOCK_ID = "reminder_weekday_block"
+WEEKDAY_ACTION_ID = "reminder_weekday"
 CRON_BLOCK_ID = "reminder_cron_block"
 CRON_ACTION_ID = "reminder_cron"
 DATE_BLOCK_ID = "reminder_date_block"
@@ -56,6 +68,26 @@ PAUSE_DATE_BLOCK_ID = "pause_until_date_block"
 PAUSE_DATE_ACTION_ID = "pause_until_date"
 PAUSE_TIME_BLOCK_ID = "pause_until_time_block"
 PAUSE_TIME_ACTION_ID = "pause_until_time"
+PREVIEW_BLOCK_ID = "reminder_preview_block"
+
+SCHEDULE_MODES = ("once", "daily", "weekdays", "weekly", "custom")
+MODE_OPTIONS = (
+    ("once", "One time"),
+    ("daily", "Daily"),
+    ("weekdays", "Weekdays"),
+    ("weekly", "Weekly"),
+    ("custom", "Custom cron"),
+)
+WEEKDAY_OPTIONS = (
+    (0, "Monday"),
+    (1, "Tuesday"),
+    (2, "Wednesday"),
+    (3, "Thursday"),
+    (4, "Friday"),
+    (5, "Saturday"),
+    (6, "Sunday"),
+)
+MAX_METADATA_LENGTH = 3000
 
 TITLE_ERROR = "Use a single-line reminder title of 1 to 100 characters."
 TIMEZONE_REQUIRED_MESSAGE = (
@@ -74,7 +106,12 @@ def normalize_page(page: object) -> int:
 
 
 def _action_value(payload: dict) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
 
 
 def _parse_json(raw: object) -> dict | None:
@@ -93,6 +130,7 @@ def reminder_action_value(
     reminder_id: str,
     revision: int,
     page: int,
+    status_filter: str = "all",
 ) -> str:
     return _action_value(
         {
@@ -101,13 +139,24 @@ def reminder_action_value(
             "reminder": reminder_id,
             "revision": revision,
             "page": normalize_page(page),
+            "status_filter": normalize_reminder_status_filter(status_filter),
         }
     )
 
 
-def page_action_value(team: str, user: str, page: int) -> str:
+def page_action_value(
+    team: str,
+    user: str,
+    page: int,
+    status_filter: str = "all",
+) -> str:
     return _action_value(
-        {"team": team, "user": user, "page": normalize_page(page)}
+        {
+            "team": team,
+            "user": user,
+            "page": normalize_page(page),
+            "status_filter": normalize_reminder_status_filter(status_filter),
+        }
     )
 
 
@@ -139,6 +188,9 @@ def parse_reminder_action(raw: object) -> dict | None:
         "reminder": reminder,
         "revision": revision,
         "page": normalize_page(page),
+        "status_filter": normalize_reminder_status_filter(
+            payload.get("status_filter")
+        ),
     }
 
 
@@ -158,7 +210,44 @@ def parse_page_action(raw: object) -> dict | None:
         or page < 0
     ):
         return None
-    return {"team": team, "user": user, "page": normalize_page(page)}
+    return {
+        "team": team,
+        "user": user,
+        "page": normalize_page(page),
+        "status_filter": normalize_reminder_status_filter(
+            payload.get("status_filter")
+        ),
+    }
+
+
+def _draft_fields(draft: dict | None) -> dict[str, str]:
+    if not isinstance(draft, dict):
+        return {}
+    return {
+        key: value
+        for key, value in draft.items()
+        if key
+        in {
+            "mode",
+            "title",
+            "cron",
+            "date",
+            "time",
+            "weekday",
+            "expiry_date",
+            "expiry_time",
+        }
+        and isinstance(value, str)
+    }
+
+
+def _encode_metadata(payload: dict) -> str:
+    encoded = _action_value(payload)
+    if len(encoded) > MAX_METADATA_LENGTH:
+        raise SlackReminderError(
+            "This reminder draft is too large to keep open."
+        )
+    return encoded
 
 
 def create_modal_metadata(
@@ -166,15 +255,18 @@ def create_modal_metadata(
     user: str,
     request_id: str,
     page: int = 0,
+    *,
+    draft: dict | None = None,
 ) -> str:
-    return _action_value(
-        {
-            "team": team,
-            "user": user,
-            "request_id": request_id,
-            "page": normalize_page(page),
-        }
-    )
+    payload = {
+        "team": team,
+        "user": user,
+        "request_id": request_id,
+        "page": normalize_page(page),
+    }
+    if draft_fields := _draft_fields(draft):
+        payload["draft"] = draft_fields
+    return _encode_metadata(payload)
 
 
 def parse_create_modal_metadata(raw: object) -> dict | None:
@@ -211,20 +303,30 @@ def reminder_modal_metadata(
     reminder_id: str,
     revision: int,
     page: int,
+    *,
+    draft: dict | None = None,
 ) -> str:
-    return _action_value(
-        {
-            "team": team,
-            "user": user,
-            "reminder": reminder_id,
-            "revision": revision,
-            "page": normalize_page(page),
-        }
-    )
+    payload = {
+        "team": team,
+        "user": user,
+        "reminder": reminder_id,
+        "revision": revision,
+        "page": normalize_page(page),
+    }
+    if draft_fields := _draft_fields(draft):
+        payload["draft"] = draft_fields
+    return _encode_metadata(payload)
 
 
 def parse_reminder_modal_metadata(raw: object) -> dict | None:
     return parse_reminder_action(raw)
+
+
+def reminder_metadata_draft(raw: object) -> dict[str, str]:
+    payload = _parse_json(raw)
+    if payload is None:
+        return {}
+    return _draft_fields(payload.get("draft"))
 
 
 def _submitted_element(
@@ -241,18 +343,36 @@ def _submitted_element(
     return element if isinstance(element, dict) else {}
 
 
+def _element_value(element: dict, picked_key: str) -> str:
+    selected = element.get("selected_option")
+    if isinstance(selected, dict):
+        value = selected.get("value")
+        return value if isinstance(value, str) else ""
+    value = element.get(picked_key, element.get("value"))
+    return value if isinstance(value, str) else ""
+
+
 def submitted_reminder_fields(view: object) -> dict[str, str]:
     def text(block_id: str, action_id: str) -> str:
-        value = _submitted_element(view, block_id, action_id).get("value")
-        return value.strip() if isinstance(value, str) else ""
+        return _element_value(
+            _submitted_element(view, block_id, action_id),
+            "value",
+        ).strip()
 
     def picked(block_id: str, action_id: str, key: str) -> str:
-        element = _submitted_element(view, block_id, action_id)
-        value = element.get(key, element.get("value"))
-        return value.strip() if isinstance(value, str) else ""
+        return _element_value(
+            _submitted_element(view, block_id, action_id),
+            key,
+        ).strip()
 
     return {
+        "mode": picked(MODE_BLOCK_ID, MODE_ACTION_ID, "selected_option"),
         "title": text(TITLE_BLOCK_ID, TITLE_ACTION_ID),
+        "weekday": picked(
+            WEEKDAY_BLOCK_ID,
+            WEEKDAY_ACTION_ID,
+            "selected_option",
+        ),
         "cron": text(CRON_BLOCK_ID, CRON_ACTION_ID),
         "date": picked(DATE_BLOCK_ID, DATE_ACTION_ID, "selected_date"),
         "time": picked(TIME_BLOCK_ID, TIME_ACTION_ID, "selected_time"),
@@ -263,6 +383,110 @@ def submitted_reminder_fields(view: object) -> dict[str, str]:
             EXPIRY_TIME_BLOCK_ID, EXPIRY_TIME_ACTION_ID, "selected_time"
         ),
     }
+
+
+def reminder_form_values(
+    view: object,
+    *,
+    mode_override: str | None = None,
+) -> dict[str, str]:
+    fields = {
+        "mode": "",
+        "title": "",
+        "cron": "",
+        "date": "",
+        "time": "",
+        "weekday": "0",
+        "expiry_date": "",
+        "expiry_time": "",
+    }
+    if isinstance(view, dict):
+        fields.update(reminder_metadata_draft(view.get("private_metadata")))
+    state_values = (
+        view.get("state", {}).get("values")
+        if isinstance(view, dict)
+        else None
+    )
+    if isinstance(state_values, dict):
+        block_map = (
+            (MODE_BLOCK_ID, MODE_ACTION_ID, "mode", "selected_option"),
+            (TITLE_BLOCK_ID, TITLE_ACTION_ID, "title", "value"),
+            (CRON_BLOCK_ID, CRON_ACTION_ID, "cron", "value"),
+            (DATE_BLOCK_ID, DATE_ACTION_ID, "date", "selected_date"),
+            (TIME_BLOCK_ID, TIME_ACTION_ID, "time", "selected_time"),
+            (
+                WEEKDAY_BLOCK_ID,
+                WEEKDAY_ACTION_ID,
+                "weekday",
+                "selected_option",
+            ),
+            (
+                EXPIRY_DATE_BLOCK_ID,
+                EXPIRY_DATE_ACTION_ID,
+                "expiry_date",
+                "selected_date",
+            ),
+            (
+                EXPIRY_TIME_BLOCK_ID,
+                EXPIRY_TIME_ACTION_ID,
+                "expiry_time",
+                "selected_time",
+            ),
+        )
+        for block_id, action_id, key, picked_key in block_map:
+            block_state = state_values.get(block_id)
+            if not isinstance(block_state, dict):
+                continue
+            element = block_state.get(action_id)
+            if not isinstance(element, dict):
+                continue
+            fields[key] = _element_value(element, picked_key)
+    elif isinstance(view, dict):
+        for block in view.get("blocks") or []:
+            if block.get("type") != "input":
+                continue
+            block_id = block.get("block_id")
+            element = block.get("element")
+            if not isinstance(block_id, str) or not isinstance(element, dict):
+                continue
+            mapping = {
+                TITLE_BLOCK_ID: ("title", "value", "initial_value"),
+                CRON_BLOCK_ID: ("cron", "value", "initial_value"),
+                MODE_BLOCK_ID: (
+                    "mode",
+                    "selected_option",
+                    "initial_option",
+                ),
+                WEEKDAY_BLOCK_ID: (
+                    "weekday",
+                    "selected_option",
+                    "initial_option",
+                ),
+                DATE_BLOCK_ID: ("date", "selected_date", "initial_date"),
+                TIME_BLOCK_ID: ("time", "selected_time", "initial_time"),
+                EXPIRY_DATE_BLOCK_ID: (
+                    "expiry_date",
+                    "selected_date",
+                    "initial_date",
+                ),
+                EXPIRY_TIME_BLOCK_ID: (
+                    "expiry_time",
+                    "selected_time",
+                    "initial_time",
+                ),
+            }
+            entry = mapping.get(block_id)
+            if entry is None:
+                continue
+            key, _, initial_key = entry
+            initial = element.get(initial_key)
+            if isinstance(initial, dict):
+                fields[key] = _element_value(initial, "value")
+            elif isinstance(initial, str):
+                fields[key] = initial
+    if mode_override is not None:
+        fields["mode"] = mode_override
+    return fields
 
 
 def submitted_pause_fields(view: object) -> tuple[str, str]:
@@ -280,6 +504,109 @@ def submitted_pause_fields(view: object) -> tuple[str, str]:
     )
 
 
+def _clock_parts(value: str) -> tuple[int, int]:
+    if not isinstance(value, str) or len(value) != 5:
+        raise SlackReminderError("Use a 24-hour time in HH:MM format.")
+    try:
+        parsed = datetime.strptime(value, "%H:%M")
+    except (TypeError, ValueError):
+        raise SlackReminderError(
+            "Use a 24-hour time in HH:MM format."
+        ) from None
+    if parsed.strftime("%H:%M") != value:
+        raise SlackReminderError("Use a 24-hour time in HH:MM format.")
+    return parsed.hour, parsed.minute
+
+
+def schedule_from_fields(
+    mode: str,
+    timezone: str,
+    *,
+    date_value: str = "",
+    time_value: str = "",
+    weekday: int | None = None,
+    cron: str = "",
+    expires_at: datetime | None = None,
+) -> dict:
+    if mode not in SCHEDULE_MODES:
+        raise SlackReminderError(
+            "Choose one of one time, daily, weekdays, weekly, or custom cron."
+        )
+    zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
+    if zone is None:
+        raise SlackReminderError("Use a valid IANA timezone.")
+    if mode == "once":
+        if (
+            not isinstance(date_value, str)
+            or not isinstance(time_value, str)
+            or not date_value
+            or not time_value
+        ):
+            raise SlackReminderError("Set both a reminder date and time.")
+        due_at, due_error = parse_local_due(date_value, time_value, zone)
+        if due_error or due_at is None:
+            raise SlackReminderError(
+                due_error or "Choose a valid reminder date and time."
+            )
+        schedule: dict = {"remind_at": due_at.isoformat()}
+    else:
+        if mode == "custom":
+            canonical = " ".join(cron.split()) if isinstance(cron, str) else ""
+            if len(canonical.split()) != 5 or not croniter.is_valid(canonical):
+                raise SlackReminderError(
+                    "Use a five-field cron expression, such as 0 9 * * 1-5."
+                )
+            schedule = {"cron": canonical, "timezone": zone}
+        else:
+            hour, minute = _clock_parts(time_value)
+            if mode == "daily":
+                cron_text = f"{minute} {hour} * * *"
+            elif mode == "weekdays":
+                cron_text = f"{minute} {hour} * * 1-5"
+            else:
+                if type(weekday) is not int or not 0 <= weekday <= 6:
+                    raise SlackReminderError(
+                        "Choose a weekday from Monday to Sunday."
+                    )
+                cron_text = f"{minute} {hour} * * {(weekday + 1) % 7}"
+            schedule = {"cron": cron_text, "timezone": zone}
+    normalized = normalize_schedule(schedule)
+    if expires_at is not None:
+        if (
+            not isinstance(expires_at, datetime)
+            or expires_at.tzinfo is None
+            or expires_at.utcoffset() is None
+        ):
+            raise SlackReminderError(
+                "Expiry must be a date and time with a UTC offset."
+            )
+        try:
+            expiry = parse_reminder_time(expires_at.isoformat())
+            normalized["expires_at"] = expiry.isoformat()
+            normalized = normalize_schedule(normalized)
+            when = next_occurrence(
+                normalized,
+                reminder_delivery.current_utc(),
+            )
+        except ReminderScheduleError as exc:
+            raise SlackReminderError(str(exc)) from None
+        if when is None:
+            raise SlackReminderError(
+                "Choose a future occurrence before expiry."
+            )
+    return normalized
+
+
+def _schedule_error_block(mode: str) -> str:
+    if mode == "once":
+        return DATE_BLOCK_ID
+    if mode == "custom":
+        return CRON_BLOCK_ID
+    if mode == "weekly":
+        return WEEKDAY_BLOCK_ID
+    return TIME_BLOCK_ID
+
+
 def validate_reminder_fields(
     fields: dict[str, str],
     timezone: str | None,
@@ -292,77 +619,99 @@ def validate_reminder_fields(
     zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
     if zone is None:
         errors[DATE_BLOCK_ID] = TIMEZONE_REQUIRED_MESSAGE
+        return title, None, None, errors
     cron = " ".join(fields.get("cron", "").split())
-    date_value = fields.get("date", "")
-    time_value = fields.get("time", "")
-    expiry_date = fields.get("expiry_date", "")
-    expiry_time = fields.get("expiry_time", "")
+    mode = fields.get("mode", "").strip()
+    if not mode:
+        mode = "custom" if cron else "once"
+    date_value = fields.get("date", "").strip()
+    time_value = fields.get("time", "").strip()
+    weekday_value = fields.get("weekday", "").strip()
+    expiry_date = fields.get("expiry_date", "").strip()
+    expiry_time = fields.get("expiry_time", "").strip()
     schedule: dict | None = None
     when: datetime | None = None
-    if zone is None:
-        return title, schedule, when, errors
-    if cron:
-        if date_value or time_value:
-            errors[CRON_BLOCK_ID] = (
-                "Choose a repeating cron or a one-time date and time, not both."
+    if mode not in SCHEDULE_MODES:
+        errors[MODE_BLOCK_ID] = (
+            "Choose one of one time, daily, weekdays, weekly, or custom cron."
+        )
+    weekday: int | None = None
+    if mode == "weekly":
+        try:
+            if len(weekday_value) != 1:
+                raise ValueError
+            weekday = int(weekday_value, 10)
+            if str(weekday) != weekday_value or not 0 <= weekday <= 6:
+                raise ValueError
+        except ValueError:
+            errors[WEEKDAY_BLOCK_ID] = (
+                "Choose a weekday from Monday to Sunday."
             )
-        elif (
-            len(cron.split()) != 5
-            or not croniter.is_valid(cron)
-        ):
-            errors[CRON_BLOCK_ID] = (
-                "Use a five-field cron expression, such as 0 9 * * 1-5."
-            )
-        else:
-            schedule = {"cron": cron, "timezone": zone}
-    else:
-        if not date_value and not time_value:
-            errors[DATE_BLOCK_ID] = "Choose a future date and time."
-        elif not date_value or not time_value:
-            errors[DATE_BLOCK_ID] = "Set both a date and time, or use a cron."
-        else:
-            due_at, due_error = parse_local_due(date_value, time_value, zone)
-            if due_error:
-                errors[DATE_BLOCK_ID] = due_error
-            elif due_at is not None and due_at <= now:
-                errors[DATE_BLOCK_ID] = "Choose a future date and time."
-            elif due_at is not None:
-                schedule = {"remind_at": due_at.isoformat()}
-    if schedule is not None and (expiry_date or expiry_time):
+    expiry_at: datetime | None = None
+    if expiry_date or expiry_time:
         if not expiry_date or not expiry_time:
             errors[EXPIRY_DATE_BLOCK_ID] = (
                 "Set both an expiry date and time, or clear both."
             )
         else:
             expiry_at, expiry_error = parse_local_due(
-                expiry_date, expiry_time, zone
+                expiry_date,
+                expiry_time,
+                zone,
             )
             if expiry_error:
                 errors[EXPIRY_DATE_BLOCK_ID] = expiry_error
-            elif expiry_at is not None:
-                if schedule.get("remind_at"):
-                    remind = parse_reminder_time(schedule["remind_at"])
-                    if expiry_at <= remind:
+    if mode in SCHEDULE_MODES and not any(
+        key != TITLE_BLOCK_ID for key in errors
+    ):
+        try:
+            schedule = schedule_from_fields(
+                mode,
+                zone,
+                date_value=date_value,
+                time_value=time_value,
+                weekday=weekday,
+                cron=cron,
+            )
+        except (SlackReminderError, ReminderScheduleError) as exc:
+            errors[_schedule_error_block(mode)] = str(exc)
+        else:
+            if expiry_at is not None:
+                try:
+                    canonical_expiry = parse_reminder_time(
+                        expiry_at.isoformat()
+                    )
+                    if schedule.get("remind_at") and (
+                        canonical_expiry
+                        <= parse_reminder_time(schedule["remind_at"])
+                    ):
                         errors[EXPIRY_DATE_BLOCK_ID] = (
                             "Expiry must be after the reminder time."
                         )
                     else:
-                        schedule["expires_at"] = expiry_at.isoformat()
+                        schedule["expires_at"] = canonical_expiry.isoformat()
+                        schedule = normalize_schedule(schedule)
+                except (SlackReminderError, ReminderScheduleError) as exc:
+                    errors[EXPIRY_DATE_BLOCK_ID] = str(exc)
+            if not any(key != TITLE_BLOCK_ID for key in errors):
+                try:
+                    when = next_occurrence(schedule, now)
+                except ReminderScheduleError as exc:
+                    errors[_schedule_error_block(mode)] = str(exc)
                 else:
-                    schedule["expires_at"] = expiry_at.isoformat()
-    if schedule is not None and not errors:
-        try:
-            normalized = normalize_schedule(schedule)
-            when = next_occurrence(normalized, now)
-        except (SlackReminderError, ReminderScheduleError) as exc:
-            errors[CRON_BLOCK_ID if cron else DATE_BLOCK_ID] = str(exc)
-        else:
-            if when is None:
-                errors[EXPIRY_DATE_BLOCK_ID if cron else DATE_BLOCK_ID] = (
-                    "Choose a future occurrence before expiry."
-                )
-            else:
-                schedule = normalized
+                    if when is None:
+                        if mode == "once" and expiry_at is not None:
+                            errors[EXPIRY_DATE_BLOCK_ID] = (
+                                "Expiry must be after the reminder time."
+                            )
+                        elif expiry_at is not None:
+                            errors[EXPIRY_DATE_BLOCK_ID] = (
+                                "Choose a future occurrence before expiry."
+                            )
+                        else:
+                            errors[_schedule_error_block(mode)] = (
+                                "Choose a future date and time."
+                            )
     return title, schedule, when, errors
 
 
@@ -407,19 +756,58 @@ def local_time_label(value: object, timezone: str) -> str:
     return f"{local.strftime('%Y-%m-%d %H:%M %Z')} ({zone})"
 
 
+def reminder_preview_text(
+    schedule: dict,
+    timezone: str,
+    when: datetime,
+) -> str:
+    zone = normalize_timezone(timezone) or timezone
+    when_utc = stored_utc(when)
+    if when_utc is None:
+        raise SlackReminderError("Choose a valid future schedule.")
+    if schedule.get("cron"):
+        summary = f"Repeats `{schedule['cron']}` in {zone}"
+    else:
+        summary = f"One time in {zone}"
+    lines = [
+        f"*Schedule preview*\n{summary}",
+        f"Next private delivery: {local_time_label(when_utc, zone)}",
+        f"UTC instant: {when_utc.isoformat()}",
+    ]
+    expiry = stored_utc(schedule.get("expires_at"))
+    if expiry is not None:
+        lines.append(f"Expires: {local_time_label(expiry, zone)}")
+    return "\n".join(lines)
+
+
+def _select_option(value: str, label: str) -> dict:
+    return {
+        "text": {"type": "plain_text", "text": label},
+        "value": value,
+    }
+
+
 def _reminder_form_view(
     *,
     callback_id: str,
     metadata: str,
     timezone: str,
     title: str,
+    mode: str = "once",
     cron: str = "",
     date_value: str = "",
     time_value: str = "",
+    weekday: str = "0",
     expiry_date: str = "",
     expiry_time: str = "",
+    preview_text: str | None = None,
+    error_text: str | None = None,
     submit: str = "Save reminder",
 ) -> dict:
+    if mode not in SCHEDULE_MODES:
+        mode = "once"
+    if weekday not in {str(value) for value, _ in WEEKDAY_OPTIONS}:
+        weekday = "0"
     title_input = {
         "type": "plain_text_input",
         "action_id": TITLE_ACTION_ID,
@@ -427,9 +815,24 @@ def _reminder_form_view(
         "max_length": 100,
         "placeholder": {"type": "plain_text", "text": "What should I remind you about?"},
     }
-    clean_title = " ".join((title or "").split()).strip()[:100]
+    clean_title = title[:100] if isinstance(title, str) else ""
     if clean_title:
         title_input["initial_value"] = clean_title
+    mode_options = [
+        _select_option(value, label)
+        for value, label in MODE_OPTIONS
+    ]
+    selected_mode = next(
+        option
+        for option in mode_options
+        if option["value"] == mode
+    )
+    mode_input = {
+        "type": "static_select",
+        "action_id": MODE_ACTION_ID,
+        "options": mode_options,
+        "initial_option": selected_mode,
+    }
     cron_input = {
         "type": "plain_text_input",
         "action_id": CRON_ACTION_ID,
@@ -468,62 +871,120 @@ def _reminder_form_view(
     }
     if expiry_time:
         expiry_time_input["initial_time"] = expiry_time
-    return {
-        "type": "modal",
-        "callback_id": callback_id,
-        "private_metadata": metadata,
-        "title": {
-            "type": "plain_text",
-            "text": "Edit reminder" if callback_id == MODAL_EDIT_REMINDER else "Create reminder",
+    blocks: list[dict] = [
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    "Private destination: your direct messages in this Slack workspace. "
+                    f"Saved timezone: *{timezone}*."
+                ),
+            },
         },
-        "submit": {"type": "plain_text", "text": submit},
-        "close": {"type": "plain_text", "text": "Cancel"},
-        "blocks": [
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        f"Private destination: your direct messages in this Slack workspace. "
-                        f"Saved timezone: *{timezone}*."
-                    ),
+        {
+            "type": "input",
+            "block_id": TITLE_BLOCK_ID,
+            "label": {"type": "plain_text", "text": "Reminder title"},
+            "element": title_input,
+        },
+        {
+            "type": "input",
+            "block_id": MODE_BLOCK_ID,
+            "dispatch_action": True,
+            "label": {"type": "plain_text", "text": "Schedule"},
+            "element": mode_input,
+        },
+    ]
+    if mode == "once":
+        blocks.extend(
+            [
+                {
+                    "type": "input",
+                    "block_id": DATE_BLOCK_ID,
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "Date"},
+                    "hint": {
+                        "type": "plain_text",
+                        "text": f"Local date in {timezone}. Private DM delivery.",
+                    },
+                    "element": date_input,
                 },
-            },
-            {
-                "type": "input",
-                "block_id": TITLE_BLOCK_ID,
-                "label": {"type": "plain_text", "text": "Reminder title"},
-                "element": title_input,
-            },
-            {
-                "type": "input",
-                "block_id": CRON_BLOCK_ID,
-                "optional": True,
-                "label": {"type": "plain_text", "text": "Repeat (optional)"},
-                "hint": {
-                    "type": "plain_text",
-                    "text": "Five-field cron in your saved timezone. Leave blank for one time.",
+                {
+                    "type": "input",
+                    "block_id": TIME_BLOCK_ID,
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "Time"},
+                    "element": time_input,
                 },
-                "element": cron_input,
-            },
-            {
-                "type": "input",
-                "block_id": DATE_BLOCK_ID,
-                "optional": True,
-                "label": {"type": "plain_text", "text": "Date (one-time)"},
-                "hint": {
-                    "type": "plain_text",
-                    "text": f"Local date in {timezone}. Private DM delivery.",
-                },
-                "element": date_input,
-            },
+            ]
+        )
+    elif mode in ("daily", "weekdays"):
+        blocks.append(
             {
                 "type": "input",
                 "block_id": TIME_BLOCK_ID,
                 "optional": True,
-                "label": {"type": "plain_text", "text": "Time (one-time)"},
+                "label": {"type": "plain_text", "text": "Time"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": f"Local time in {timezone}.",
+                },
                 "element": time_input,
-            },
+            }
+        )
+    elif mode == "weekly":
+        weekday_options = [
+            _select_option(str(value), label)
+            for value, label in WEEKDAY_OPTIONS
+        ]
+        selected_weekday = next(
+            option
+            for option in weekday_options
+            if option["value"] == weekday
+        )
+        blocks.extend(
+            [
+                {
+                    "type": "input",
+                    "block_id": WEEKDAY_BLOCK_ID,
+                    "label": {"type": "plain_text", "text": "Weekday"},
+                    "element": {
+                        "type": "static_select",
+                        "action_id": WEEKDAY_ACTION_ID,
+                        "options": weekday_options,
+                        "initial_option": selected_weekday,
+                    },
+                },
+                {
+                    "type": "input",
+                    "block_id": TIME_BLOCK_ID,
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "Time"},
+                    "hint": {
+                        "type": "plain_text",
+                        "text": f"Local time in {timezone}.",
+                    },
+                    "element": time_input,
+                },
+            ]
+        )
+    else:
+        blocks.append(
+            {
+                "type": "input",
+                "block_id": CRON_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Custom cron"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": f"Five-field cron in {timezone}.",
+                },
+                "element": cron_input,
+            }
+        )
+    blocks.extend(
+        [
             {
                 "type": "input",
                 "block_id": EXPIRY_DATE_BLOCK_ID,
@@ -542,7 +1003,51 @@ def _reminder_form_view(
                 "label": {"type": "plain_text", "text": "Expiry time (optional)"},
                 "element": expiry_time_input,
             },
-        ],
+        ]
+    )
+    if error_text:
+        blocks.append(
+            {
+                "type": "section",
+                "block_id": PREVIEW_BLOCK_ID,
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f":warning: {escape_slack_text(error_text)}",
+                },
+            }
+        )
+    elif preview_text:
+        blocks.append(
+            {
+                "type": "section",
+                "block_id": PREVIEW_BLOCK_ID,
+                "text": {"type": "mrkdwn", "text": preview_text},
+            }
+        )
+    blocks.append(
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Preview schedule"},
+                    "action_id": ACTION_PREVIEW_REMINDER,
+                    "value": "{}",
+                }
+            ],
+        }
+    )
+    return {
+        "type": "modal",
+        "callback_id": callback_id,
+        "private_metadata": metadata,
+        "title": {
+            "type": "plain_text",
+            "text": "Edit reminder" if callback_id == MODAL_EDIT_REMINDER else "Create reminder",
+        },
+        "submit": {"type": "plain_text", "text": submit},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": blocks,
     }
 
 
@@ -553,12 +1058,44 @@ def create_reminder_modal_view(
     timezone: str,
     title: str = "",
     page: int = 0,
+    *,
+    mode: str = "once",
+    cron: str = "",
+    date_value: str = "",
+    time_value: str = "",
+    weekday: str = "0",
+    expiry_date: str = "",
+    expiry_time: str = "",
 ) -> dict:
+    draft_title = title[:100] if isinstance(title, str) else ""
+    draft = {
+        "mode": mode,
+        "title": draft_title,
+        "cron": cron,
+        "date": date_value,
+        "time": time_value,
+        "weekday": weekday,
+        "expiry_date": expiry_date,
+        "expiry_time": expiry_time,
+    }
     return _reminder_form_view(
         callback_id=MODAL_CREATE_REMINDER,
-        metadata=create_modal_metadata(team, user, request_id, page),
+        metadata=create_modal_metadata(
+            team,
+            user,
+            request_id,
+            page,
+            draft=draft,
+        ),
         timezone=timezone,
-        title=title,
+        title=draft_title,
+        mode=mode,
+        cron=cron,
+        date_value=date_value,
+        time_value=time_value,
+        weekday=weekday,
+        expiry_date=expiry_date,
+        expiry_time=expiry_time,
         submit="Save reminder",
     )
 
@@ -572,8 +1109,20 @@ def edit_reminder_modal_view(
 ) -> dict:
     schedule = reminder.get("schedule") or {}
     cron = schedule.get("cron") or ""
+    mode = "custom" if cron else "once"
     date_value, time_value = _local_fields(schedule.get("remind_at"), timezone)
     expiry_date, expiry_time = _local_fields(schedule.get("expires_at"), timezone)
+    draft_title = str(reminder.get("title") or "")[:100]
+    draft = {
+        "mode": mode,
+        "title": draft_title,
+        "cron": cron,
+        "date": date_value,
+        "time": time_value,
+        "weekday": "0",
+        "expiry_date": expiry_date,
+        "expiry_time": expiry_time,
+    }
     return _reminder_form_view(
         callback_id=MODAL_EDIT_REMINDER,
         metadata=reminder_modal_metadata(
@@ -582,15 +1131,75 @@ def edit_reminder_modal_view(
             str(reminder["_id"]),
             reminder.get("revision", 0),
             page,
+            draft=draft,
         ),
         timezone=timezone,
-        title=str(reminder.get("title") or ""),
+        title=draft_title,
+        mode=mode,
         cron=cron,
         date_value=date_value,
         time_value=time_value,
         expiry_date=expiry_date,
         expiry_time=expiry_time,
         submit="Save changes",
+    )
+
+
+def rebuild_reminder_modal_view(
+    view: object,
+    timezone: str,
+    fields: dict[str, str],
+    *,
+    preview_text: str | None = None,
+    error_text: str | None = None,
+) -> dict | None:
+    if not isinstance(view, dict):
+        return None
+    callback_id = view.get("callback_id")
+    raw_metadata = view.get("private_metadata")
+    if callback_id == MODAL_CREATE_REMINDER:
+        metadata = parse_create_modal_metadata(raw_metadata)
+        if metadata is None:
+            return None
+        encoded = create_modal_metadata(
+            metadata["team"],
+            metadata["user"],
+            metadata["request_id"],
+            metadata["page"],
+            draft=fields,
+        )
+        submit = "Save reminder"
+    elif callback_id == MODAL_EDIT_REMINDER:
+        metadata = parse_reminder_modal_metadata(raw_metadata)
+        if metadata is None:
+            return None
+        encoded = reminder_modal_metadata(
+            metadata["team"],
+            metadata["user"],
+            metadata["reminder"],
+            metadata["revision"],
+            metadata["page"],
+            draft=fields,
+        )
+        submit = "Save changes"
+    else:
+        return None
+    mode = fields.get("mode", "")
+    return _reminder_form_view(
+        callback_id=callback_id,
+        metadata=encoded,
+        timezone=timezone,
+        title=fields.get("title", ""),
+        mode=mode if mode in SCHEDULE_MODES else "once",
+        cron=fields.get("cron", ""),
+        date_value=fields.get("date", ""),
+        time_value=fields.get("time", ""),
+        weekday=fields.get("weekday", "0"),
+        expiry_date=fields.get("expiry_date", ""),
+        expiry_time=fields.get("expiry_time", ""),
+        preview_text=preview_text,
+        error_text=error_text,
+        submit=submit,
     )
 
 
@@ -774,11 +1383,19 @@ def reminder_details_blocks(
     team: str,
     user: str,
     page: int = 0,
+    *,
+    status_filter: str = "all",
 ) -> list[dict]:
+    status_filter = normalize_reminder_status_filter(status_filter)
     reminder_id = str(item["_id"])
     revision = item.get("revision", 0)
     action_value = reminder_action_value(
-        team, user, reminder_id, revision, page
+        team,
+        user,
+        reminder_id,
+        revision,
+        page,
+        status_filter,
     )
     lines = [
         f"*{escape_slack_text(item.get('title'))}*",
@@ -815,7 +1432,7 @@ def reminder_details_blocks(
         _button(
             "Back",
             ACTION_BACK_TO_REMINDERS,
-            page_action_value(team, user, page),
+            page_action_value(team, user, page, status_filter),
         )
     )
     return [
@@ -841,6 +1458,7 @@ def _list_row_buttons(
     team: str,
     user: str,
     page: int,
+    status_filter: str,
 ) -> list[dict]:
     value = reminder_action_value(
         team,
@@ -848,6 +1466,7 @@ def _list_row_buttons(
         str(item["_id"]),
         item.get("revision", 0),
         page,
+        status_filter,
     )
     buttons = [_button("Show", ACTION_SHOW_REMINDER, value)]
     if item.get("status") in ("active", "paused"):
@@ -871,7 +1490,22 @@ def reminders_list_blocks(
     user: str,
     page: int,
     has_more: bool,
+    *,
+    status_filter: str = "all",
 ) -> list[dict]:
+    status_filter = normalize_reminder_status_filter(status_filter)
+    filter_labels = {
+        "all": "All",
+        "active": "Active",
+        "paused": "Paused",
+        "finished": "Finished",
+    }
+    filter_actions = (
+        ("All", ACTION_FILTER_ALL_REMINDERS, "all"),
+        ("Active", ACTION_FILTER_ACTIVE_REMINDERS, "active"),
+        ("Paused", ACTION_FILTER_PAUSED_REMINDERS, "paused"),
+        ("Finished", ACTION_FILTER_FINISHED_REMINDERS, "finished"),
+    )
     blocks: list[dict] = [
         {
             "type": "header",
@@ -881,20 +1515,53 @@ def reminders_list_blocks(
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": "Only you can see these reminders. Delivery is always a private DM.",
+                "text": (
+                    "Only you can see these reminders. Delivery is always a private DM. "
+                    f"Showing: *{filter_labels[status_filter]}*."
+                ),
             },
+        },
+        {
+            "type": "actions",
+            "elements": [
+                *[
+                    _button(
+                        label,
+                        action_id,
+                        page_action_value(team, user, 0, value),
+                        style=(
+                            "primary"
+                            if status_filter == value
+                            else None
+                        ),
+                    )
+                    for label, action_id, value in filter_actions
+                ],
+                _button(
+                    "New reminder",
+                    ACTION_NEW_REMINDER,
+                    page_action_value(team, user, page, status_filter),
+                ),
+            ],
         },
     ]
     if not rows:
+        if status_filter == "all":
+            empty_text = (
+                "No private reminders yet. Use the **New reminder** button, "
+                "`/pbot remind [text]`, or the **Create Reminder** message shortcut."
+            )
+        else:
+            empty_text = (
+                f"No {filter_labels[status_filter].lower()} private reminders. "
+                "Use **New reminder** or change the filter."
+            )
         blocks.append(
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": (
-                        "No private reminders yet. Use `/pbot remind [text]` "
-                        "or the **Create Reminder** message shortcut."
-                    ),
+                    "text": empty_text,
                 },
             }
         )
@@ -916,7 +1583,13 @@ def reminders_list_blocks(
         blocks.append(
             {
                 "type": "actions",
-                "elements": _list_row_buttons(item, team, user, page),
+                "elements": _list_row_buttons(
+                    item,
+                    team,
+                    user,
+                    page,
+                    status_filter,
+                ),
             }
         )
     page_buttons = []
@@ -925,7 +1598,12 @@ def reminders_list_blocks(
             _button(
                 "Previous",
                 ACTION_PREV_REMINDER_PAGE,
-                page_action_value(team, user, page - 1),
+                page_action_value(
+                    team,
+                    user,
+                    page - 1,
+                    status_filter,
+                ),
             )
         )
     if has_more:
@@ -933,7 +1611,12 @@ def reminders_list_blocks(
             _button(
                 "Next",
                 ACTION_NEXT_REMINDER_PAGE,
-                page_action_value(team, user, page + 1),
+                page_action_value(
+                    team,
+                    user,
+                    page + 1,
+                    status_filter,
+                ),
             )
         )
     if page_buttons:
@@ -958,11 +1641,28 @@ def list_reminder_page(
     account: ObjectId,
     recipient: str,
     page: int = 0,
+    status_filter: str = "all",
 ) -> tuple[list[dict], int]:
+    status_filter = normalize_reminder_status_filter(status_filter)
     rows, current, has_more = list_standalone_reminders(
-        db, team, account, recipient, page
+        db,
+        team,
+        account,
+        recipient,
+        page,
+        status_filter=status_filter,
     )
-    return reminders_list_blocks(rows, team, recipient, current, has_more), current
+    return (
+        reminders_list_blocks(
+            rows,
+            team,
+            recipient,
+            current,
+            has_more,
+            status_filter=status_filter,
+        ),
+        current,
+    )
 
 
 def detail_reminder_page(
@@ -973,6 +1673,7 @@ def detail_reminder_page(
     reminder_id: str,
     revision: int | None = None,
     page: int = 0,
+    status_filter: str = "all",
 ) -> list[dict] | None:
     item = get_standalone_reminder(
         db,
@@ -984,4 +1685,10 @@ def detail_reminder_page(
     )
     if item is None:
         return None
-    return reminder_details_blocks(item, team, recipient, page)
+    return reminder_details_blocks(
+        item,
+        team,
+        recipient,
+        page,
+        status_filter=status_filter,
+    )

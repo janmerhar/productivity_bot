@@ -42,6 +42,7 @@ DOWNTIME_GRACE = timedelta(seconds=60)
 UNKNOWN_DELIVERY_WARNING = (
     "Delivery outcome unknown. Check your Slack DMs before resending."
 )
+REMINDER_STATUS_FILTERS = ("all", "active", "paused", "finished")
 
 
 class SlackReminderError(ValueError):
@@ -50,6 +51,12 @@ class SlackReminderError(ValueError):
 
 def current_utc() -> datetime:
     return datetime.now(UTC)
+
+
+def normalize_reminder_status_filter(value: object) -> str:
+    if isinstance(value, str) and value in REMINDER_STATUS_FILTERS:
+        return value
+    return "all"
 
 
 def occurrence_key(value: datetime) -> str:
@@ -265,9 +272,18 @@ def list_standalone_reminders(
     account: ObjectId,
     recipient: str,
     page: int = 0,
+    *,
+    status_filter: str = "all",
 ) -> tuple[list[dict], int, bool]:
     current = page if type(page) is int and page >= 0 else 0
     query = _reminder_query(team, account, recipient)
+    selected_filter = normalize_reminder_status_filter(status_filter)
+    if selected_filter == "active":
+        query["status"] = {"$in": ["active", "leased"]}
+    elif selected_filter == "paused":
+        query["status"] = "paused"
+    elif selected_filter == "finished":
+        query["status"] = {"$in": ["delivered", "expired", "cancelled"]}
     rows = list(
         db.slack_jobs.find(query)
         .sort([("created_at", -1), ("_id", -1)])
