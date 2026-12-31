@@ -55,7 +55,7 @@
         "command": "/pbot",
         "url": "https://example.com/slack/commands",
         "description": "Manage personal work and eligible shared channel tasks",
-        "usage_hint": "add [title] | list | lists | today | remind [text] | reminders | habits | focus [minutes] | break [minutes] | timer | shared | settings | help",
+        "usage_hint": "add [title] | list | remind [text] | shared add [title] | help",
         "should_escape": false
       }
     ]
