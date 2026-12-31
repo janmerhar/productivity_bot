@@ -98,6 +98,10 @@ from slack_bot.habits import (
     update_habit,
 )
 from slack_bot.identity import owner, verified_slack_identity
+from slack_bot.notifications import (
+    ACTION_OPEN_NOTIFICATION,
+    parse_notification_action,
+)
 from slack_bot.policy import (
     ACTION_WORKSPACE_SETTINGS,
     ASSIGNMENT_MODES,
@@ -158,6 +162,7 @@ from slack_bot.reminders import (
     parse_reminder_modal_metadata,
     pause_until_modal_view,
     rebuild_reminder_modal_view,
+    reminder_detail_modal_view,
     reminder_details_blocks,
     reminder_form_values,
     reminder_metadata_draft,
@@ -1845,6 +1850,128 @@ async def _open_move_modal(
             list_id=list_id,
         ),
     )
+
+
+def _notification_modal(title: str, blocks: list[dict]) -> dict:
+    visible = [
+        block for block in blocks if block.get("type") != "actions"
+    ]
+    if not visible:
+        visible = [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "No current details are available.",
+                },
+            }
+        ]
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": title},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": visible,
+    }
+
+
+def _notification_unavailable_view(kind: str) -> dict:
+    label = {
+        "todo": "Task",
+        "reminder": "Reminder",
+        "habit": "Habit",
+    }.get(kind, "Item")
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": f"{label} unavailable"},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"This {label.lower()} is unavailable or no longer "
+                        "belongs to you. Nothing was changed."
+                    ),
+                },
+            }
+        ],
+    }
+
+
+async def _notification_open_view(
+    db: Database | None,
+    team: str,
+    user: str,
+    parsed: dict,
+) -> dict:
+    kind = parsed["kind"]
+    source_id = parsed["source_id"]
+    account_owner = (
+        await owner(db, team, user, create=False)
+        if db is not None
+        else None
+    )
+    if db is not None and account_owner is not None:
+        if kind == "todo":
+            row = await asyncio.to_thread(
+                owned_task,
+                db,
+                account_owner,
+                source_id,
+            )
+            if row is not None:
+                item, parent = row
+                revision = item.get("revision")
+                if type(revision) is not int or revision < 0:
+                    revision = 0
+                list_id = parent.get("_id")
+                return edit_modal_view(
+                    team,
+                    user,
+                    item,
+                    revision=revision,
+                    page=0,
+                    source=SOURCE_HOME,
+                    view_filter=VIEW_ALL,
+                    timezone=await _timezone_for(db, account_owner),
+                    list_id=str(list_id) if list_id is not None else None,
+                )
+        elif kind == "reminder":
+            item = await asyncio.to_thread(
+                slack_delivery.get_standalone_reminder,
+                db,
+                team,
+                account_owner,
+                user,
+                source_id,
+            )
+            if item is not None:
+                return reminder_detail_modal_view(item, team, user)
+        elif kind == "habit":
+            item = await asyncio.to_thread(
+                get_habit,
+                db,
+                account_owner,
+                source_id,
+            )
+            if item is not None:
+                zone = await asyncio.to_thread(
+                    habit_saved_timezone,
+                    db,
+                    account_owner,
+                )
+                return _notification_modal(
+                    "Habit details",
+                    habit_detail_blocks(
+                        item,
+                        team=team,
+                        user=user,
+                        page=0,
+                        timezone=zone,
+                    ),
+                )
+    return _notification_unavailable_view(kind)
 
 
 async def _open_task_modal(
@@ -5187,6 +5314,39 @@ def create_app(
             respond,
             status_filter=status_filter,
         )
+
+    @app.action(ACTION_OPEN_NOTIFICATION)
+    async def handle_open_notification(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        await ack()
+        try:
+            team, user = verified_slack_identity(context)
+        except ValueError:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_notification_action(raw_value)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+        ):
+            return
+        trigger = _trigger_id(body)
+        if client is None or trigger is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Couldn't open this item. Refresh and try again.",
+            )
+            return
+        view = await _notification_open_view(db, team, user, parsed)
+        await client.views_open(trigger_id=trigger, view=view)
 
     @app.action(ACTION_SHOW_HABITS)
     async def handle_show_habits(

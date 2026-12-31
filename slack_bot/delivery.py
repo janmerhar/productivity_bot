@@ -24,6 +24,10 @@ from services.reminder_schedule import (
 )
 from services.timezone_settings import normalize_timezone
 from services.todo_service import get_personal
+from slack_bot.notifications import (
+    ACTION_OPEN_NOTIFICATION,
+    notification_action_value,
+)
 from slack_bot.policy import can_share as _can_share_policy, load_policy
 
 logger = logging.getLogger(__name__)
@@ -1460,11 +1464,44 @@ def _reminder_payload(
         return {"action": "reschedule", "future": future}
     if scheduled > stamp:
         return {"action": "wait", "scheduled_at": scheduled}
+    title = _escape(job.get("title"))
+    action_value = notification_action_value(
+        "reminder",
+        job["team"],
+        job["recipient"],
+        str(job["_id"]),
+    )
     return {
         "action": "send",
         "payload": {
             "channel": job["recipient"],
-            "text": f"Reminder: {_escape(job.get('title'))}",
+            "text": (
+                f"Reminder: {title}\n"
+                "Open reminder to view its current details."
+            ),
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*Reminder:* {title}",
+                    },
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Open reminder",
+                            },
+                            "action_id": ACTION_OPEN_NOTIFICATION,
+                            "value": action_value,
+                        }
+                    ],
+                },
+            ],
             "unfurl_links": False,
             "unfurl_media": False,
         },
@@ -1498,11 +1535,44 @@ def _todo_payload(db: Database, job: dict, stamp: datetime) -> dict:
         return {"action": "cancel"}
     if due > stamp:
         return {"action": "wait", "scheduled_at": due}
+    title = _escape(todo.get("title") or "Task")
+    action_value = notification_action_value(
+        "todo",
+        team,
+        recipient,
+        str(todo["_id"]),
+    )
     return {
         "action": "send",
         "payload": {
             "channel": recipient,
-            "text": f"Task due: {_escape(todo.get('title') or 'Task')}",
+            "text": (
+                f"Task due: {title}\n"
+                "Open task to view its current details."
+            ),
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*Task due:* {title}",
+                    },
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Open task",
+                            },
+                            "action_id": ACTION_OPEN_NOTIFICATION,
+                            "value": action_value,
+                        }
+                    ],
+                },
+            ],
             "unfurl_links": False,
             "unfurl_media": False,
         },
