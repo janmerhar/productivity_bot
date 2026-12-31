@@ -145,15 +145,14 @@ async def publish_home(
     selected = normalize_view_filter(view_filter)
     owner_id = await owner(db, team, user, create=False)
     timezone_missing = False
+    zone = None
     if owner_id is None:
         rows, current_page, has_more = [], 0, False
         timezone_missing = selected in (VIEW_TODAY, VIEW_COMPLETED)
     else:
-        zone = None
-        if selected in (VIEW_TODAY, VIEW_COMPLETED):
-            zone = await asyncio.to_thread(saved_timezone, db, owner_id)
-            if zone is None:
-                timezone_missing = True
+        zone = await asyncio.to_thread(saved_timezone, db, owner_id)
+        if selected in (VIEW_TODAY, VIEW_COMPLETED) and zone is None:
+            timezone_missing = True
         if timezone_missing:
             rows, current_page, has_more = [], 0, False
         else:
@@ -177,6 +176,7 @@ async def publish_home(
         has_more=has_more,
         view_filter=selected,
         timezone_missing=timezone_missing,
+        timezone=zone,
     )[:MAX_HOME_BLOCKS]
     await client.views_publish(
         user_id=user,
