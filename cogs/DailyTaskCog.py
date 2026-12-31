@@ -45,7 +45,7 @@ from views.ReminderOutputView import ReminderOutputView
 
 
 class ScheduledJobDeliveryUnavailable(Exception):
-    """Raised when a scheduled job should be retried after a delivery failure."""
+    """Raised when a scheduled job cannot be delivered."""
 
 
 class DailyTaskCog(commands.Cog):
@@ -314,38 +314,13 @@ class DailyTaskCog(commands.Cog):
             try:
                 payload = await asyncio.to_thread(job.run)
                 await self._run_job(job, payload)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "Failed to process scheduled job",
-                    extra={"job_id": str(job.id), "job_type": job.type},
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Failed to process scheduled job: job_id=%s job_type=%s error=%s",
+                    job.id,
+                    job.type,
+                    exc.__cause__ or exc,
                 )
-                await self._retry_one_time_job(job)
-
-    @staticmethod
-    def _is_one_time_job(job: DailyJob) -> bool:
-        schedule = job.schedule
-        if isinstance(schedule, dict):
-            return schedule.get("mode") == "one-time"
-        return getattr(schedule, "mode", None) == "one-time"
-
-    async def _retry_one_time_job(self, job: DailyJob) -> None:
-        if not self._is_one_time_job(job) or job.last_run is None:
-            return
-
-        try:
-            reset = await asyncio.to_thread(job.reset_run)
-        except Exception:
-            logging.getLogger(__name__).exception(
-                "Failed to restore one-time scheduled job for retry",
-                extra={"job_id": str(job.id), "job_type": job.type},
-            )
-            return
-
-        if reset:
-            logging.getLogger(__name__).warning(
-                "Restored one-time scheduled job for retry",
-                extra={"job_id": str(job.id), "job_type": job.type},
-            )
 
     @staticmethod
     def _has_sendable_payload(payload: Dict[str, Any]) -> bool:
@@ -608,10 +583,6 @@ class DailyTaskCog(commands.Cog):
                 if dm_delivery:
                     user_id = dm_user_id
                     if not user_id:
-                        logging.getLogger(__name__).warning(
-                            "Skipping todo DM reminder without recipient",
-                            extra={"job_id": str(job.id), "task_id": task_id},
-                        )
                         raise ScheduledJobDeliveryUnavailable(
                             "Todo DM reminder has no recipient."
                         )
@@ -623,14 +594,10 @@ class DailyTaskCog(commands.Cog):
                             discord.NotFound,
                             discord.Forbidden,
                             discord.HTTPException,
-                        ):
-                            logging.getLogger(__name__).exception(
-                                "Failed to resolve todo reminder DM recipient",
-                                extra={"user_id": user_id, "task_id": task_id},
-                            )
+                        ) as exc:
                             raise ScheduledJobDeliveryUnavailable(
                                 "Todo DM recipient is unavailable."
-                            )
+                            ) from exc
                     todo_payload = TodoEmbeds.todo_reminder_payload(
                         todo,
                         todo_list=todo_list,
@@ -639,10 +606,6 @@ class DailyTaskCog(commands.Cog):
                     try:
                         await user.send(**todo_payload)
                     except discord.HTTPException as exc:
-                        logging.getLogger(__name__).exception(
-                            "Failed to DM todo reminder",
-                            extra={"user_id": user_id, "task_id": task_id},
-                        )
                         raise ScheduledJobDeliveryUnavailable(
                             "Todo DM delivery failed."
                         ) from exc
@@ -702,10 +665,6 @@ class DailyTaskCog(commands.Cog):
                     try:
                         await self._send_habit_reminder(user, habit)
                     except discord.HTTPException as exc:
-                        logging.getLogger(__name__).exception(
-                            "Failed to DM habit reminder",
-                            extra={"user_id": user_id, "habit_id": habit_id},
-                        )
                         raise ScheduledJobDeliveryUnavailable(
                             "Habit DM delivery failed."
                         ) from exc
