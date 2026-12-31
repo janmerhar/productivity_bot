@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from datetime import date
 from zoneinfo import ZoneInfo
 
 from pymongo import MongoClient
@@ -82,6 +83,7 @@ from slack_bot.habits import (
     get_habit,
     ensure_habit_indexes,
     habit_action_value,
+    habit_checkin_blocks,
     habit_detail_blocks,
     habit_list_blocks,
     list_habits,
@@ -99,6 +101,8 @@ from slack_bot.habits import (
 )
 from slack_bot.identity import owner, verified_slack_identity
 from slack_bot.notifications import (
+    ACTION_HABIT_DM_COMPLETE,
+    ACTION_HABIT_DM_SKIP,
     ACTION_OPEN_NOTIFICATION,
     parse_notification_action,
 )
@@ -807,6 +811,8 @@ async def _build_settings_continuation_target(
             continuation.get("page", 0),
             name=draft.get("name", ""),
             description=draft.get("description", ""),
+            reminder_time=draft.get("reminder_time", ""),
+            timezone=timezone,
         )
     return _settings_unavailable_view(
         "Setup unavailable",
@@ -1228,6 +1234,15 @@ async def _timezone_for(db: Database | None, account_owner) -> str | None:
     if db is None or account_owner is None:
         return None
     return await asyncio.to_thread(saved_timezone, db, account_owner)
+
+
+def _habit_today_for(timezone: str | None) -> date | None:
+    if not isinstance(timezone, str) or not timezone:
+        return None
+    stamp = slack_delivery.current_utc()
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=ZoneInfo("UTC"))
+    return stamp.astimezone(ZoneInfo(timezone)).date()
 
 
 async def _personal_lists_for(
@@ -1899,6 +1914,64 @@ def _notification_unavailable_view(kind: str) -> dict:
     }
 
 
+async def _update_habit_dm_message(
+    client,
+    body: object,
+    user: str,
+    text: str,
+    blocks: list[dict],
+) -> None:
+    if client is None:
+        return
+    container = body.get("container") if isinstance(body, dict) else None
+    message_ts = (
+        container.get("message_ts")
+        if isinstance(container, dict)
+        else None
+    )
+    if not isinstance(message_ts, str) or not message_ts:
+        return
+    channel_id = (
+        container.get("channel_id")
+        if isinstance(container, dict)
+        else None
+    )
+    if not isinstance(channel_id, str) or not channel_id:
+        channel = body.get("channel") if isinstance(body, dict) else None
+        channel_id = (
+            channel.get("id")
+            if isinstance(channel, dict)
+            else None
+        )
+    if not isinstance(channel_id, str) or not channel_id:
+        channel_id = user
+    try:
+        await client.chat_update(
+            channel=channel_id,
+            ts=message_ts,
+            text=text,
+            blocks=blocks,
+        )
+    except Exception:
+        await _notify_private(client, user, text)
+
+
+def _habit_unavailable_dm(
+    prompted_day: date,
+) -> tuple[str, list[dict]]:
+    text = (
+        f"Habit check-in for {prompted_day.isoformat()}: unavailable.\n"
+        "This habit is unavailable or no longer belongs to you. "
+        "Nothing was changed."
+    )
+    return text, [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": text},
+        }
+    ]
+
+
 async def _notification_open_view(
     db: Database | None,
     team: str,
@@ -1969,6 +2042,7 @@ async def _notification_open_view(
                         user=user,
                         page=0,
                         timezone=zone,
+                        today=_habit_today_for(zone),
                     ),
                 )
     return _notification_unavailable_view(kind)
@@ -2092,6 +2166,8 @@ async def _send_habits(
     *,
     replace: bool = False,
 ) -> None:
+    zone = await _timezone_for(db, account_owner)
+    today = _habit_today_for(zone)
     if db is None or account_owner is None:
         blocks = habit_list_blocks(
             [],
@@ -2099,6 +2175,8 @@ async def _send_habits(
             user=user,
             page=0,
             has_more=False,
+            timezone=zone,
+            today=today,
         )
     else:
         try:
@@ -2113,6 +2191,8 @@ async def _send_habits(
             user=user,
             page=current_page,
             has_more=has_more,
+            timezone=zone,
+            today=today,
         )
     await _respond_private(
         respond,
@@ -2213,6 +2293,7 @@ async def _refresh_habit_detail_or_list(
         user=user,
         page=parsed["page"],
         timezone=zone,
+        today=_habit_today_for(zone),
     )
     container = body.get("container") if isinstance(body, dict) else None
     from_home = isinstance(container, dict) and container.get("type") == "view"
@@ -5348,6 +5429,188 @@ def create_app(
         view = await _notification_open_view(db, team, user, parsed)
         await client.views_open(trigger_id=trigger, view=view)
 
+    @app.action(ACTION_HABIT_DM_COMPLETE)
+    @app.action(ACTION_HABIT_DM_SKIP)
+    async def handle_habit_notification_mark(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+    ) -> None:
+        await ack()
+        try:
+            team, user = verified_slack_identity(context)
+        except ValueError:
+            return
+        action_id = (
+            action.get("action_id")
+            if isinstance(action, dict)
+            else None
+        )
+        if action_id == ACTION_HABIT_DM_COMPLETE:
+            mode = "complete"
+        elif action_id == ACTION_HABIT_DM_SKIP:
+            mode = "skip"
+        else:
+            return
+        raw_value = (
+            action.get("value")
+            if isinstance(action, dict)
+            else None
+        )
+        parsed = parse_notification_action(raw_value)
+        if (
+            parsed is None
+            or parsed["kind"] != "habit"
+            or parsed["team"] != team
+            or parsed["user"] != user
+        ):
+            return
+        prompted_day = date.fromisoformat(parsed["occurrence"])
+        unavailable_text, unavailable_blocks = (
+            _habit_unavailable_dm(prompted_day)
+        )
+        if db is None:
+            await _update_habit_dm_message(
+                client,
+                body,
+                user,
+                unavailable_text,
+                unavailable_blocks,
+            )
+            return
+        account_owner = await owner(db, team, user, create=False)
+        habit = None
+        if account_owner is not None:
+            habit = await asyncio.to_thread(
+                get_habit,
+                db,
+                account_owner,
+                parsed["source_id"],
+            )
+        if habit is None:
+            await _update_habit_dm_message(
+                client,
+                body,
+                user,
+                unavailable_text,
+                unavailable_blocks,
+            )
+            return
+        zone = await asyncio.to_thread(
+            habit_saved_timezone,
+            db,
+            account_owner,
+        )
+        if zone is None:
+            name = escape_slack_text(habit.get("name") or "Habit")
+            text = (
+                f"Habit check-in for {prompted_day.isoformat()}: {name}\n"
+                "Set your timezone with `/pbot settings` to check in. "
+                "Nothing was changed."
+            )
+            await _update_habit_dm_message(
+                client,
+                body,
+                user,
+                text,
+                [
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": text},
+                    }
+                ],
+            )
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    section=VIEW_HABITS,
+                )
+            return
+        now = slack_delivery.current_utc()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=ZoneInfo("UTC"))
+        local_today = now.astimezone(ZoneInfo(zone)).date()
+        if prompted_day > local_today:
+            name = escape_slack_text(habit.get("name") or "Habit")
+            text = (
+                f"Habit check-in for {prompted_day.isoformat()}: {name}\n"
+                "This check-in is in the future; nothing was changed."
+            )
+            await _update_habit_dm_message(
+                client,
+                body,
+                user,
+                text,
+                [
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": text},
+                    }
+                ],
+            )
+            return
+        expected_revision = parsed.get("revision")
+        current = habit
+        if expected_revision is not None:
+            try:
+                current = await asyncio.to_thread(
+                    mark_habit,
+                    db,
+                    account_owner,
+                    parsed["source_id"],
+                    prompted_day,
+                    mode,
+                    expected_revision,
+                    timezone=zone,
+                    now=now,
+                    team=team,
+                    recipient=user,
+                )
+            except SlackHabitError:
+                current = await asyncio.to_thread(
+                    get_habit,
+                    db,
+                    account_owner,
+                    parsed["source_id"],
+                )
+        if current is None:
+            await _update_habit_dm_message(
+                client,
+                body,
+                user,
+                unavailable_text,
+                unavailable_blocks,
+            )
+            return
+        text, blocks = habit_checkin_blocks(
+            current,
+            team=team,
+            user=user,
+            prompted_day=prompted_day,
+            timezone=zone,
+            today=local_today,
+        )
+        await _update_habit_dm_message(
+            client,
+            body,
+            user,
+            text,
+            blocks,
+        )
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                section=VIEW_HABITS,
+            )
+
     @app.action(ACTION_SHOW_HABITS)
     async def handle_show_habits(
         ack,
@@ -5439,6 +5702,16 @@ def create_app(
                 body,
             )
             return
+        account_owner = await owner(db, team, user, create=False)
+        zone = (
+            await asyncio.to_thread(
+                habit_saved_timezone,
+                db,
+                account_owner,
+            )
+            if account_owner is not None
+            else None
+        )
         await client.views_open(
             trigger_id=trigger_id,
             view=create_habit_modal_view(
@@ -5446,6 +5719,7 @@ def create_app(
                 user,
                 request_id,
                 page,
+                timezone=zone,
             ),
         )
 
@@ -5717,6 +5991,18 @@ def create_app(
                 body,
             )
             return
+        if parsed.get("surface") == "list":
+            await _refresh_habits(
+                client,
+                db,
+                team,
+                user,
+                account_owner,
+                parsed["page"],
+                respond,
+                body,
+            )
+            return
         zone = await asyncio.to_thread(
             habit_saved_timezone, db, account_owner
         )
@@ -5726,6 +6012,7 @@ def create_app(
             user=user,
             page=parsed["page"],
             timezone=zone,
+            today=_habit_today_for(zone),
         )
         container = body.get("container") if isinstance(body, dict) else None
         from_home = isinstance(container, dict) and container.get("type") == "view"
@@ -5841,6 +6128,7 @@ def create_app(
             await ack()
             return
         name, description = submitted_habit_fields(view)
+        reminder = submitted_reminder_time(view)
         errors: dict[str, str] = {}
         clean_name = name.strip()
         if (
@@ -5852,12 +6140,58 @@ def create_app(
             errors[NAME_BLOCK_ID] = NAME_ERROR
         if len(description.strip()) > 800:
             errors[DESCRIPTION_BLOCK_ID] = DESCRIPTION_ERROR
+        try:
+            clean_reminder = parse_reminder_time(reminder)
+        except SlackHabitError:
+            clean_reminder = None
+            errors[REMINDER_BLOCK_ID] = REMINDER_TIME_ERROR
         if errors:
             await ack(response_action="errors", errors=errors)
             return
-        await ack()
         if db is None:
+            await ack()
             return
+        existing_owner = await owner(db, team, user, create=False)
+        zone = (
+            await asyncio.to_thread(
+                habit_saved_timezone,
+                db,
+                existing_owner,
+            )
+            if existing_owner is not None
+            else None
+        )
+        if clean_reminder is not None and zone is None:
+            draft = {
+                "request_id": metadata["request_id"],
+                "name": clean_name,
+                "description": description.strip(),
+            }
+            if clean_reminder:
+                draft["reminder_time"] = clean_reminder
+            timezone_view = _settings_continuation_view(
+                team,
+                user,
+                {
+                    "route": "habit",
+                    "draft": draft,
+                    "page": metadata["page"],
+                },
+            )
+            if timezone_view is None:
+                await ack(
+                    response_action="errors",
+                    errors={
+                        REMINDER_BLOCK_ID: CONTINUATION_TOO_LARGE_MESSAGE
+                    },
+                )
+                return
+            await ack(
+                response_action="update",
+                view=timezone_view,
+            )
+            return
+        await ack()
         account_owner = await owner(db, team, user, create=True)
         try:
             await asyncio.to_thread(
@@ -5867,6 +6201,10 @@ def create_app(
                 metadata["request_id"],
                 name,
                 description,
+                reminder_time=clean_reminder,
+                team=team,
+                recipient=user,
+                now=slack_delivery.current_utc(),
             )
         except SlackHabitError:
             pass
