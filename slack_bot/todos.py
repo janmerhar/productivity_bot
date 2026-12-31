@@ -82,6 +82,7 @@ ACTION_FILTER_ALL = "filter_all_personal_todos"
 ACTION_FILTER_TODAY = "filter_today_personal_todos"
 ACTION_FILTER_OVERDUE = "filter_overdue_personal_todos"
 ACTION_FILTER_COMPLETED = "filter_completed_personal_todos"
+ACTION_FILTER_HISTORY = "filter_history_personal_todos"
 ACTION_FILTER_LIST = "filter_personal_todos_by_list"
 SOURCE_HOME = "home"
 SOURCE_LIST = "list"
@@ -89,7 +90,14 @@ VIEW_ALL = "all"
 VIEW_TODAY = "today"
 VIEW_OVERDUE = "overdue"
 VIEW_COMPLETED = "completed"
-VIEW_FILTERS = (VIEW_ALL, VIEW_TODAY, VIEW_OVERDUE, VIEW_COMPLETED)
+VIEW_HISTORY = "history"
+VIEW_FILTERS = (
+    VIEW_ALL,
+    VIEW_TODAY,
+    VIEW_OVERDUE,
+    VIEW_COMPLETED,
+    VIEW_HISTORY,
+)
 LIST_UNAVAILABLE_MESSAGE = (
     "This list is unavailable. Choose another list or return to all "
     "personal tasks."
@@ -221,6 +229,8 @@ def view_page(
             raise TimezoneRequiredError(TIMEZONE_REQUIRED_MESSAGE)
         status = "done"
         window_kwargs["completed_range"] = completion_window("today", zone, when)
+    elif selected == VIEW_HISTORY:
+        status = "done"
     else:
         status = "open"
 
@@ -303,22 +313,24 @@ def edit_personal_task(
     due_at: datetime | None,
     status: str,
     slack_due_alert: dict | None | object = _UNSET,
+    keep_due: bool = False,
 ) -> bool:
     errors = validate_edit_fields(title, body, status)
     if errors:
         raise TodoValidationError(next(iter(errors.values())))
-    if due_at is not None:
+    if not keep_due and due_at is not None:
         if not isinstance(due_at, datetime) or due_at.tzinfo is None:
             raise TodoValidationError(DUE_FORMAT_ERROR)
         due_at = due_at.astimezone(UTC)
     changes = {
         "title": title,
         "body": body,
-        "due_at": due_at,
         "status": status,
     }
-    if slack_due_alert is not _UNSET:
-        changes["slack_due_alert"] = slack_due_alert
+    if not keep_due:
+        changes["due_at"] = due_at
+        if slack_due_alert is not _UNSET:
+            changes["slack_due_alert"] = slack_due_alert
     row = update_personal(
         db,
         owner,
@@ -785,6 +797,7 @@ def todo_blocks(
         VIEW_TODAY: "Due today",
         VIEW_OVERDUE: "Overdue",
         VIEW_COMPLETED: "Completed today",
+        VIEW_HISTORY: "Completed history",
     }
     if selected_list_id and list_name:
         list_label = escape_slack_text(list_name)
@@ -815,7 +828,7 @@ def todo_blocks(
             "type": "actions",
             "elements": [
                 _button(
-                    "All",
+                    "All open",
                     ACTION_FILTER_ALL,
                     filter_action_value(
                         VIEW_ALL,
@@ -825,7 +838,7 @@ def todo_blocks(
                     ),
                 ),
                 _button(
-                    "Today",
+                    "Due today",
                     ACTION_FILTER_TODAY,
                     filter_action_value(
                         VIEW_TODAY,
@@ -845,10 +858,20 @@ def todo_blocks(
                     ),
                 ),
                 _button(
-                    "Completed",
+                    "Completed today",
                     ACTION_FILTER_COMPLETED,
                     filter_action_value(
                         VIEW_COMPLETED,
+                        source,
+                        page,
+                        list_id=selected_list_id,
+                    ),
+                ),
+                _button(
+                    "Completed history",
+                    ACTION_FILTER_HISTORY,
+                    filter_action_value(
+                        VIEW_HISTORY,
                         source,
                         page,
                         list_id=selected_list_id,
@@ -921,6 +944,7 @@ def todo_blocks(
             VIEW_TODAY: "No open personal tasks due today.",
             VIEW_OVERDUE: "No open overdue personal tasks.",
             VIEW_COMPLETED: "No personal tasks completed today.",
+            VIEW_HISTORY: "No completed personal tasks yet.",
         }
         blocks.append(
             {
@@ -929,6 +953,22 @@ def todo_blocks(
                     "type": "mrkdwn",
                     "text": empty_messages[selected],
                 },
+            }
+        )
+    if selected == VIEW_TODAY:
+        blocks.append(
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": (
+                            "Due today shows only your private tasks due today. "
+                            "Use Overdue for late tasks; open App Home and choose "
+                            "*Assigned to me* for shared tasks."
+                        ),
+                    }
+                ],
             }
         )
     for item, parent in rows:
@@ -1180,13 +1220,15 @@ def edit_modal_view(
     page: int,
     source: str,
     view_filter: str,
-    timezone: str,
+    timezone: str | None = None,
     list_id: str | None = None,
 ) -> dict:
-    zone_name = normalize_timezone(timezone)
-    if zone_name is None:
-        raise TodoValidationError(TIMEZONE_REQUIRED_MESSAGE)
-    due_date, due_time = local_due_fields(item.get("due_at"), zone_name)
+    zone_name = normalize_timezone(timezone) if isinstance(timezone, str) else None
+    due_date, due_time = (
+        local_due_fields(item.get("due_at"), zone_name)
+        if zone_name is not None
+        else (None, None)
+    )
     status = item.get("status") if item.get("status") in STATUS_LABELS else "todo"
     notes = item.get("body") if isinstance(item.get("body"), str) else ""
     alert = item.get("slack_due_alert")
@@ -1210,21 +1252,6 @@ def edit_modal_view(
     }
     if notes:
         notes_element["initial_value"] = notes
-    date_element = {
-        "type": "datepicker",
-        "action_id": DUE_DATE_ACTION_ID,
-        "placeholder": {"type": "plain_text", "text": "Select a due date"},
-    }
-    if due_date:
-        date_element["initial_date"] = due_date
-    time_element = {
-        "type": "timepicker",
-        "action_id": DUE_TIME_ACTION_ID,
-        "timezone": zone_name,
-        "placeholder": {"type": "plain_text", "text": "Select a due time"},
-    }
-    if due_time:
-        time_element["initial_time"] = due_time
     status_options = [
         {
             "text": {"type": "plain_text", "text": label},
@@ -1235,67 +1262,89 @@ def edit_modal_view(
     initial_status = next(
         option for option in status_options if option["value"] == status
     )
-    return {
-        "type": "modal",
-        "callback_id": MODAL_EDIT_TODO,
-        "private_metadata": _task_modal_metadata(
-            team,
-            user,
-            str(item["_id"]),
-            revision,
-            page,
-            source,
-            view_filter,
-            list_id=list_id,
-        ),
-        "title": {"type": "plain_text", "text": "Task details"},
-        "submit": {"type": "plain_text", "text": "Save changes"},
-        "close": {"type": "plain_text", "text": "Cancel"},
-        "blocks": [
+    blocks: list[dict] = [
+        {
+            "type": "input",
+            "block_id": EDIT_TITLE_BLOCK_ID,
+            "label": {"type": "plain_text", "text": "Task title"},
+            "element": title_element,
+        },
+        {
+            "type": "input",
+            "block_id": NOTES_BLOCK_ID,
+            "optional": True,
+            "label": {"type": "plain_text", "text": "Notes"},
+            "element": notes_element,
+        },
+    ]
+    if zone_name is None:
+        blocks.append(
             {
-                "type": "input",
-                "block_id": EDIT_TITLE_BLOCK_ID,
-                "label": {"type": "plain_text", "text": "Task title"},
-                "element": title_element,
-            },
-            {
-                "type": "input",
-                "block_id": NOTES_BLOCK_ID,
-                "optional": True,
-                "label": {"type": "plain_text", "text": "Notes"},
-                "element": notes_element,
-            },
-            {
-                "type": "input",
-                "block_id": DUE_DATE_BLOCK_ID,
-                "optional": True,
-                "label": {"type": "plain_text", "text": "Due date"},
-                "hint": {
-                    "type": "plain_text",
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
                     "text": (
-                        f"Local time in {zone_name}. Private DM alerts go only to you."
+                        f"{TIMEZONE_REQUIRED_MESSAGE} Any existing due date or "
+                        "alert will be kept unchanged."
                     ),
                 },
-                "element": date_element,
-            },
-            {
-                "type": "input",
-                "block_id": DUE_TIME_BLOCK_ID,
-                "optional": True,
-                "label": {"type": "plain_text", "text": "Due time"},
-                "element": time_element,
-            },
-            {
-                "type": "input",
-                "block_id": STATUS_BLOCK_ID,
-                "label": {"type": "plain_text", "text": "Status"},
-                "element": {
-                    "type": "static_select",
-                    "action_id": STATUS_ACTION_ID,
-                    "options": status_options,
-                    "initial_option": initial_status,
+            }
+        )
+    else:
+        date_element = {
+            "type": "datepicker",
+            "action_id": DUE_DATE_ACTION_ID,
+            "placeholder": {"type": "plain_text", "text": "Select a due date"},
+        }
+        if due_date:
+            date_element["initial_date"] = due_date
+        time_element = {
+            "type": "timepicker",
+            "action_id": DUE_TIME_ACTION_ID,
+            "timezone": zone_name,
+            "placeholder": {"type": "plain_text", "text": "Select a due time"},
+        }
+        if due_time:
+            time_element["initial_time"] = due_time
+        blocks.extend(
+            [
+                {
+                    "type": "input",
+                    "block_id": DUE_DATE_BLOCK_ID,
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "Due date"},
+                    "hint": {
+                        "type": "plain_text",
+                        "text": (
+                            f"Local time in {zone_name}. Private DM alerts go only to you."
+                        ),
+                    },
+                    "element": date_element,
                 },
+                {
+                    "type": "input",
+                    "block_id": DUE_TIME_BLOCK_ID,
+                    "optional": True,
+                    "label": {"type": "plain_text", "text": "Due time"},
+                    "element": time_element,
+                },
+            ]
+        )
+    blocks.append(
+        {
+            "type": "input",
+            "block_id": STATUS_BLOCK_ID,
+            "label": {"type": "plain_text", "text": "Status"},
+            "element": {
+                "type": "static_select",
+                "action_id": STATUS_ACTION_ID,
+                "options": status_options,
+                "initial_option": initial_status,
             },
+        }
+    )
+    if zone_name is not None:
+        blocks.append(
             {
                 "type": "input",
                 "block_id": DUE_ALERT_BLOCK_ID,
@@ -1336,8 +1385,25 @@ def edit_modal_view(
                         else {}
                     ),
                 },
-            },
-        ],
+            }
+        )
+    return {
+        "type": "modal",
+        "callback_id": MODAL_EDIT_TODO,
+        "private_metadata": _task_modal_metadata(
+            team,
+            user,
+            str(item["_id"]),
+            revision,
+            page,
+            source,
+            view_filter,
+            list_id=list_id,
+        ),
+        "title": {"type": "plain_text", "text": "Task details"},
+        "submit": {"type": "plain_text", "text": "Save changes"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": blocks,
     }
 
 
@@ -1413,6 +1479,20 @@ def submitted_edit_fields(view: object) -> dict[str, str | None]:
         "due_time": raw_time.strip() if isinstance(raw_time, str) else "",
         "status": status.strip() if isinstance(status, str) else "",
     }
+
+
+def submitted_due_controls_present(view: object) -> bool:
+    if not isinstance(view, dict):
+        return False
+    try:
+        values = view["state"]["values"]
+    except (KeyError, TypeError):
+        return False
+    return (
+        isinstance(values, dict)
+        and DUE_DATE_BLOCK_ID in values
+        and DUE_TIME_BLOCK_ID in values
+    )
 
 
 def submitted_due_fields(view: object) -> tuple[str, str]:

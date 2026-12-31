@@ -301,6 +301,7 @@ from slack_bot.todos import (
     ACTION_EDIT_TODO,
     ACTION_FILTER_ALL,
     ACTION_FILTER_COMPLETED,
+    ACTION_FILTER_HISTORY,
     ACTION_FILTER_LIST,
     ACTION_FILTER_OVERDUE,
     ACTION_FILTER_TODAY,
@@ -327,6 +328,7 @@ from slack_bot.todos import (
     TITLE_ERROR,
     VIEW_ALL,
     VIEW_COMPLETED,
+    VIEW_HISTORY,
     VIEW_OVERDUE,
     VIEW_TODAY,
     TimezoneRequiredError,
@@ -356,6 +358,7 @@ from slack_bot.todos import (
     submitted_list_id,
     submitted_edit_fields,
     submitted_due_alert_enabled,
+    submitted_due_controls_present,
     submitted_due_fields,
     submitted_modal_title,
     todo_blocks,
@@ -374,7 +377,11 @@ HELP_TEXT = (
     "/pbot habits, /pbot focus [minutes], /pbot break [minutes], "
     "/pbot timer, /pbot shared, or /pbot settings. Use the Add to Personal "
     "Todo, Add to Todo, Create Reminder, or Start Pomodoro message shortcut. "
-    "Open App Home for your private dashboard."
+    "Personal tasks, lists, reminders, habits, timers, and due alerts stay "
+    "private; shared tasks belong to the current channel's shared lists. "
+    "Examples: /pbot add Email Sam about Friday, /pbot add, /pbot list "
+    "(then choose Completed history), /pbot today, /pbot shared, or "
+    "/pbot settings. Open App Home for your private dashboard."
 )
 
 
@@ -401,8 +408,8 @@ def split_command(text: str) -> tuple[str, str]:
     return route, title
 
 
-def _help_blocks() -> list[dict]:
-    return [
+def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
+    blocks = [
         {
             "type": "header",
             "text": {"type": "plain_text", "text": "Productivity Bot help"},
@@ -433,6 +440,55 @@ def _help_blocks() -> list[dict]:
             },
         },
     ]
+    if unknown_route:
+        safe_route = escape_slack_text(unknown_route[:100].replace("`", "'"))
+        blocks.insert(
+            1,
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"Unknown command `/pbot {safe_route}` was not recognized. "
+                        "Nothing was changed."
+                    ),
+                },
+            },
+        )
+    blocks.append(
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    "Destinations:\n"
+                    "- *Private:* personal tasks, personal lists, reminders, "
+                    "habits, focus/break timers, and due alerts stay in your "
+                    "private App Home or direct messages.\n"
+                    "- *Shared:* `/pbot shared` and *Add to Todo* use the "
+                    "current channel's shared lists when sharing is allowed."
+                ),
+            },
+        }
+    )
+    blocks.append(
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    "Examples:\n"
+                    "- `/pbot add Email Sam about Friday`\n"
+                    "- `/pbot add` - choose a list and optional due date.\n"
+                    "- `/pbot list` - filter by list or choose *Completed history*.\n"
+                    "- `/pbot today` - see private tasks due today; use "
+                    "*Overdue* or open App Home's *Assigned to me* for more.\n"
+                    "- `/pbot shared` - browse shared lists in this channel."
+                ),
+            },
+        }
+    )
+    return blocks
 
 
 def _slack_request_id(team: str, user: str, trigger_id: object) -> str | None:
@@ -1176,6 +1232,7 @@ async def _refresh_list(
         VIEW_TODAY: "Your tasks due today.",
         VIEW_OVERDUE: "Your overdue tasks.",
         VIEW_COMPLETED: "Your tasks completed today.",
+        VIEW_HISTORY: "Your completed personal tasks.",
     }
     await _respond_private(
         respond,
@@ -1490,25 +1547,6 @@ async def _open_task_modal(
     item, _parent = row
     if kind == "edit":
         zone = await _timezone_for(db, account_owner)
-        if zone is None:
-            await _refresh_task_views(
-                db,
-                client,
-                team,
-                user,
-                account_owner,
-                page=page,
-                source=source,
-                view_filter=selected,
-                respond=respond,
-                list_id=list_id,
-            )
-            await _respond_private(
-                respond,
-                response_type="ephemeral",
-                text=TIMEZONE_REQUIRED_MESSAGE,
-            )
-            return
         view = edit_modal_view(
             team,
             user,
@@ -2183,10 +2221,14 @@ def create_app(
             )
             return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
+        safe_route = route[:100].replace("`", "'")
         await ack(
             response_type="ephemeral",
-            text=HELP_TEXT,
-            blocks=_help_blocks(),
+            text=(
+                f"Unknown command `/pbot {safe_route}` was not recognized. "
+                f"Nothing was changed.\n\n{HELP_TEXT}"
+            ),
+            blocks=_help_blocks(unknown_route=route),
         )
 
     @app.shortcut(SHORTCUT_ADD_TODO)
@@ -2592,15 +2634,24 @@ def create_app(
             await ack()
             return
         fields = submitted_edit_fields(view)
-        alert_enabled = submitted_due_alert_enabled(view)
+        due_controls_present = submitted_due_controls_present(view)
+        alert_enabled = (
+            due_controls_present
+            and fields["status"] != "done"
+            and submitted_due_alert_enabled(view)
+        )
         errors = validate_edit_fields(
             fields["title"],
             fields["body"],
             fields["status"],
         )
-        due_error = validate_due_fields(fields["due_date"], fields["due_time"])
-        if due_error is not None:
-            errors[DUE_DATE_BLOCK_ID] = due_error
+        if due_controls_present:
+            due_error = validate_due_fields(
+                fields["due_date"],
+                fields["due_time"],
+            )
+            if due_error is not None:
+                errors[DUE_DATE_BLOCK_ID] = due_error
         if errors:
             await ack(response_action="errors", errors=errors)
             return
@@ -2653,33 +2704,36 @@ def create_app(
                 )
             return
         due_at = None
-        if fields["due_date"] or fields["due_time"]:
-            zone = await _timezone_for(db, account_owner)
-            due_at, due_error = parse_local_due(
-                fields["due_date"],
-                fields["due_time"],
-                zone,
-            )
-            if due_error is not None:
-                await ack(
-                    response_action="errors",
-                    errors={DUE_DATE_BLOCK_ID: due_error},
-                )
-                return
         slack_due_alert = None
-        if alert_enabled:
-            if due_at is None or due_at <= slack_delivery.current_utc():
+        if due_controls_present:
+            if fields["due_date"] or fields["due_time"]:
+                zone = await _timezone_for(db, account_owner)
+                due_at, due_error = parse_local_due(
+                    fields["due_date"],
+                    fields["due_time"],
+                    zone,
+                )
+                if due_error is not None:
+                    await ack(
+                        response_action="errors",
+                        errors={DUE_DATE_BLOCK_ID: due_error},
+                    )
+                    return
+            if alert_enabled and (
+                due_at is None or due_at <= slack_delivery.current_utc()
+            ):
                 await ack(
                     response_action="errors",
                     errors={DUE_ALERT_BLOCK_ID: SLACK_ALERT_DUE_ERROR},
                 )
                 return
-            slack_due_alert = {
-                "enabled": True,
-                "team": team,
-                "recipient": user,
-                "due_at": due_at,
-            }
+            if alert_enabled:
+                slack_due_alert = {
+                    "enabled": True,
+                    "team": team,
+                    "recipient": user,
+                    "due_at": due_at,
+                }
         await ack()
         try:
             await asyncio.to_thread(
@@ -2693,6 +2747,7 @@ def create_app(
                 due_at=due_at,
                 status=fields["status"],
                 slack_due_alert=slack_due_alert,
+                keep_due=not due_controls_present,
             )
         except TodoValidationError:
             pass
@@ -3180,6 +3235,7 @@ def create_app(
     @app.action(ACTION_FILTER_TODAY)
     @app.action(ACTION_FILTER_OVERDUE)
     @app.action(ACTION_FILTER_COMPLETED)
+    @app.action(ACTION_FILTER_HISTORY)
     async def handle_filter_todos(
         ack,
         action,
