@@ -1,7 +1,7 @@
 import re
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Callable, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -334,6 +334,7 @@ def create_in_list(
     assignee_id: int | None = None,
     creator_id: int | ObjectId | None = None,
     slack_due_alert: dict | None = None,
+    authorize_parent: Callable[[dict], None] | None = None,
 ) -> tuple[dict, dict]:
     _check_text(title, body)
     if status not in {"todo", "in_progress", "done"}:
@@ -390,6 +391,8 @@ def create_in_list(
         current = parents[parent["_id"]]
         if current.get("scope") != parent.get("scope") or current.get("user_id") != parent.get("user_id"):
             raise TodoValidationError("List changed. Refresh and retry.")
+        if authorize_parent is not None:
+            authorize_parent(current)
         try:
             item = db.todos.find_one_and_update(
                 request,
@@ -602,6 +605,7 @@ def guarded_item_update(
     bot_write=False,
     item=None,
     parent=None,
+    authorize_parent: Callable[[dict], None] | None = None,
     **kwargs,
 ):
     provided_item = item
@@ -624,6 +628,10 @@ def guarded_item_update(
         target_id = changes.get("list_id", parent_id)
         parent_doc = parents.get(parent_id) if isinstance(parent_id, ObjectId) else None
         target = parents.get(target_id) if isinstance(target_id, ObjectId) else None
+        if authorize_parent is not None:
+            if parent_doc is None:
+                raise TodoValidationError("List no longer exists.")
+            authorize_parent(parent_doc)
         if parent_doc and parent_doc.get("scope") == "personal" and target and (
             target.get("scope") != "personal" or target.get("user_id") != parent_doc.get("user_id")
         ):
@@ -664,7 +672,14 @@ def guarded_item_update(
             return_document=ReturnDocument.AFTER,
         )
     if updated is None and provided_item is not None:
-        return guarded_item_update(db, original_query, update, bot_write=bot_write, **kwargs)
+        return guarded_item_update(
+            db,
+            original_query,
+            update,
+            bot_write=bot_write,
+            authorize_parent=authorize_parent,
+            **kwargs,
+        )
     return updated
 
 

@@ -15,8 +15,10 @@ from slack_sdk.web.async_client import AsyncWebClient
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
 from services.timezone_settings import resolve_timezone
+from services.slack_discord_links import ensure_link_indexes
 from services.todo_service import TodoValidationError, ensure_mcp_indexes
 from slack_bot import delivery as slack_delivery
+from slack_bot.discord_link import register_link_actions
 from slack_bot.delivery import (
     REQUEST_TIMEOUT_SECONDS,
     SlackReminderError,
@@ -42,6 +44,7 @@ from slack_bot.home import (
     VIEW_HABITS,
     VIEW_TIMER,
     VIEW_TODOS,
+    configure_discord_linking,
 )
 from slack_bot.habits import (
     ACTION_ADD_HABIT,
@@ -1702,6 +1705,12 @@ def create_app(
         )
     else:
         app = AsyncApp(client=client, **options)
+    discord_linking = bool(
+        getattr(settings, "slack_discord_linking", False) and db is not None
+    )
+    configure_discord_linking(db, discord_linking)
+    if discord_linking:
+        register_link_actions(app, db)
 
     # Socket Mode delivers /pbot over the websocket; the manifest URL is a required placeholder.
     @app.command("/pbot")
@@ -5822,6 +5831,8 @@ async def main() -> None:
         await asyncio.to_thread(ensure_habit_indexes, db)
         await asyncio.to_thread(ensure_pomodoro_indexes, db)
         await asyncio.to_thread(ensure_shared_indexes, db)
+        if settings.slack_discord_linking:
+            await asyncio.to_thread(ensure_link_indexes, db)
         app = create_app(settings, db)
         delivery_client = AsyncWebClient(
             token=settings.slack_bot_token.get_secret_value(),

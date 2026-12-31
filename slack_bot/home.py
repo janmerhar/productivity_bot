@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime
+from weakref import WeakKeyDictionary
 
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
 from schemas.settings import SettingsUpdate
 from services.timezone_settings import normalize_timezone, resolve_timezone
@@ -51,6 +53,25 @@ SETTINGS_ASSIGNMENT_DM_ACTION_ID = "assignment_dm"
 SETTINGS_TIMEZONE_ERROR = (
     "Use a valid IANA timezone, such as Europe/Ljubljana."
 )
+_DISCORD_LINKING_DBS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def configure_discord_linking(db: Database | None, enabled: bool) -> None:
+    if db is None:
+        return
+    if enabled:
+        _DISCORD_LINKING_DBS[db] = True
+    else:
+        _DISCORD_LINKING_DBS.pop(db, None)
+
+
+def discord_linking_enabled(db: Database | None) -> bool:
+    if db is None:
+        return False
+    try:
+        return bool(_DISCORD_LINKING_DBS.get(db, False))
+    except TypeError:
+        return False
 
 
 def saved_timezone(db: Database, account: ObjectId | None) -> str | None:
@@ -317,6 +338,7 @@ async def publish_home(
     habit_page: int = 0,
     habit_id: str | None = None,
     assigned_page: int = 0,
+    discord_linking: bool | None = None,
 ) -> None:
     if section == VIEW_HABITS:
         await _publish_habits_home(
@@ -395,6 +417,29 @@ async def publish_home(
                 "text": {"type": "mrkdwn", "text": timer_text},
             }
         )
+    if discord_linking is None:
+        discord_linking = discord_linking_enabled(db)
+    if discord_linking:
+        from services.slack_discord_links import link_for
+        from slack_bot.discord_link import home_link_blocks
+
+        try:
+            link = await asyncio.to_thread(link_for, db, team, user)
+        except PyMongoError:
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": (
+                            "*Discord connection*\nConnection status is "
+                            "unavailable right now. Try again shortly."
+                        ),
+                    },
+                }
+            )
+        else:
+            blocks.extend(home_link_blocks(link))
     is_admin = await is_workspace_admin(client, team, user)
     blocks.extend(home_navigation_blocks(VIEW_TODOS, is_admin=is_admin))
     blocks = blocks[:MAX_HOME_BLOCKS]
