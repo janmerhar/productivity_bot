@@ -390,7 +390,7 @@ class PomodoroCog(commands.Cog):
             message_id=posted_message.id,
         )
 
-    @pomodoro_group.command(name="stop", description="Stop your active pomodoro timer")
+    @pomodoro_group.command(name="stop", description="End the timer, discard remaining time and reset the current streak")
     @app_commands.describe(visibility=VISIBILITY_DESC)
     @app_commands.choices(visibility=VISIBILITY_CHOICES)
     async def pomodoro_stop(
@@ -432,7 +432,7 @@ class PomodoroCog(commands.Cog):
         await interaction.followup.send(ephemeral=ephemeral, **payload)
 
     @pomodoro_group.command(
-        name="pause", description="Pause your active pomodoro timer"
+        name="pause", description="Pause the timer and keep your remaining time and streak"
     )
     @app_commands.describe(visibility=VISIBILITY_DESC)
     @app_commands.choices(visibility=VISIBILITY_CHOICES)

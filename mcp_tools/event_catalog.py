@@ -49,9 +49,14 @@ class Subscription(BaseModel):
     truncated: bool = False
 
 
+TODO_MONITOR_REQUEST = "Monitor my todo reminders in this chat and include suggested replies with each one."
+
 TODO_DUE = {
     "name": "todo.due",
-    "description": "A scheduled reminder for a personal task is due. Both times are UTC.",
+    "description": (
+        "A personal task reminder is due. Both times are UTC. The todo_id identifies the task "
+        "for follow-up requests to change its status, edit, duplicate or delete it."
+    ),
     "delivery": ["webhook"],
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     "payloadSchema": {

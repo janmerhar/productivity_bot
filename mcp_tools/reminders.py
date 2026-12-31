@@ -12,6 +12,7 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from mcp_tools import pomodoro, standalone_reminders
+from mcp_tools.event_catalog import TODO_MONITOR_REQUEST
 from mcp_tools.events import active_subscription, todo_due_event
 from mcp_tools.reminder_delivery import (
     RETRY_DELAYS,
@@ -21,7 +22,7 @@ from mcp_tools.reminder_delivery import (
 )
 from mcp_tools.time_utils import parse_time, stored_time, utc_now as _now
 from mcp_tools.webhook import send_event
-from schemas.todos import TodoMonitorReminder
+from schemas.todos import TodoDiscordReminder, TodoMonitorReminder
 from services.todo_service import get_personal
 
 
@@ -30,7 +31,7 @@ MONITOR_FIRST = (
     'No reminder was created or changed because ChatGPT is not monitoring todo reminders in this chat. '
     'Tell the user notifications are not active and offer to enable todo.due monitoring here. '
     'If they agree and you can subscribe to events in this conversation, subscribe to todo.due and retry. '
-    'Otherwise ask the user to say "Monitor my todo reminders in this chat", then retry. Do not claim it succeeded.'
+    f'Otherwise ask the user to say "{TODO_MONITOR_REQUEST}" Then retry. Do not claim it succeeded.'
 )
 
 
@@ -54,6 +55,14 @@ def validate_reminder(remind_at: datetime, due_at: datetime | None, now: datetim
         raise ToolError("Choose a future reminder at or before the due date, or clear the reminder.")
 
 
+def discord_dm_reminder(due_at: datetime, minutes: int | None, delivery: str) -> dict:
+    return TodoDiscordReminder(
+        reminder_delivery=delivery,
+        remind_before_minutes=minutes,
+        due_at=due_at,
+    ).model_dump()
+
+
 def schedule_reminder(
     db: Database,
     user_id: ObjectId,
@@ -61,11 +70,20 @@ def schedule_reminder(
     due_at: datetime | None,
     minutes: int | None,
     item: dict | None = None,
+    *,
+    discord_fallback: bool = False,
 ) -> dict:
     now = _now()
     validate_reminder(remind_at, due_at, now)
-    subscription = active_subscription(db, user_id, now)
+    try:
+        subscription = active_subscription(db, user_id, now)
+    except (RuntimeError, ValueError, InvalidToken):
+        if not discord_fallback:
+            raise
+        subscription = None
     if subscription is None:
+        if discord_fallback:
+            return discord_dm_reminder(due_at, minutes, "auto")
         raise ToolError(MONITOR_FIRST)
     previous = item.get("reminder") if item else None
     if isinstance(previous, dict) and previous.get("state") != "pending":
@@ -98,6 +116,8 @@ def reminder_changes(
     due: datetime | None,
     minutes: int | None,
     fixed: str | None,
+    *,
+    discord_fallback: bool = False,
 ) -> dict:
     previous = item.get("reminder")
     if fixed == "" and minutes is None:
@@ -115,7 +135,9 @@ def reminder_changes(
     if item.get("status") == "done":
         raise ToolError("Reopen the task before scheduling a reminder.")
     alert = reminder_time(due, minutes, fixed)
-    reminder = schedule_reminder(db, user_id, alert, due, minutes, item)
+    reminder = schedule_reminder(
+        db, user_id, alert, due, minutes, item, discord_fallback=discord_fallback,
+    )
     if reminder is previous:
         return {"reminder": {**previous, "due_at": due}} if stored_time(previous.get("due_at")) != due else {}
     return {"remind_at": alert, "reminder": reminder}

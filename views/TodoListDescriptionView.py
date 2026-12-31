@@ -150,25 +150,24 @@ class TodoListDescriptionView(discord.ui.View):
             TodoListShowButton,
         )
 
-        has_list = bool(self.todo_list and self.todo_list.get("_id"))
-        is_custom = has_list and (
+        self.clear_items()
+        if not self.todo_list or not self.todo_list.get("_id"):
+            return
+        is_custom = (
             TodoFunctions.list_type(self.todo_list) == TodoFunctions._CUSTOM_LIST_TYPE
         )
         encoded_user_id = int(self.user_id or 0)
 
-        self.clear_items()
         self.add_item(
             TodoListShowButton(
                 self.list_id,
                 encoded_user_id,
-                disabled=not has_list,
             )
         )
         self.add_item(
             TodoListAddButton(
                 self.list_id,
                 encoded_user_id,
-                disabled=not has_list,
             )
         )
         self.add_item(
@@ -182,7 +181,6 @@ class TodoListDescriptionView(discord.ui.View):
             TodoListClearButton(
                 self.list_id,
                 encoded_user_id,
-                disabled=not has_list,
             )
         )
         self.add_item(

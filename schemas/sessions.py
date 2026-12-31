@@ -125,6 +125,9 @@ class TodoListItemState(_SessionState):
     todo_user_id: int | None = None
     sort: str = "ascending"
     status_filter: str = "active"
+    due_filter: str | None = None
+    completed_filter: str | None = None
+    due_timezone: str | None = None
     assignee_filter_ids: Ids = Field(default_factory=list)
     assignee_filter_unassigned: FalseIfNone = False
     user_id: int | None = None
