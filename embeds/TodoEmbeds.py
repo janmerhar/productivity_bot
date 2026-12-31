@@ -2,6 +2,7 @@
 import datetime
 import math
 from typing import Optional, Union, List, Dict, Any
+from zoneinfo import ZoneInfo
 
 import discord
 
@@ -9,6 +10,7 @@ from classes.TodoFunctions import TodoFunctions
 from classes.UserSettingsFunctions import UserSettingsFunctions
 from services.due_datetime import DueDateService
 from services.todo_service import CompletionFilter, DueFilter, completion_window, due_window
+from services.timezone_settings import normalize_timezone
 from services import todo_list_item_sessions
 from services.error_reporting import (
     UserVisibleError,
@@ -1740,16 +1742,45 @@ class TodoListItemsView(discord.ui.View):
             now = datetime.datetime.now(datetime.UTC)
             if self.completed_filter:
                 start, end = completion_window(self.completed_filter, self.due_timezone, now)
-                field = "completed_at"
+                dated = [
+                    (date, str(item.get("_id")), item)
+                    for item in filtered_items
+                    if isinstance(date := TodoFunctions._coerce_utc_datetime(item.get("completed_at")), datetime.datetime)
+                    and (start is None or date >= start) and date < end
+                ]
             else:
                 start, end = due_window(self.due_filter, self.due_timezone, now)
-                field = "due_at"
-            dated = [
-                (date, str(item.get("_id")), item)
-                for item in filtered_items
-                if isinstance(date := TodoFunctions._coerce_utc_datetime(item.get(field)), datetime.datetime)
-                and (start is None or date >= start) and date < end
-            ]
+                zone_name = (
+                    normalize_timezone(self.due_timezone)
+                    if isinstance(self.due_timezone, str)
+                    else None
+                )
+                zone = ZoneInfo(zone_name) if zone_name else None
+                local_today = now.astimezone(zone).date() if zone else None
+                dated = []
+                for item in filtered_items:
+                    due_dt = TodoFunctions._coerce_utc_datetime(item.get("due_at"))
+                    sort_instant = None
+                    if isinstance(due_dt, datetime.datetime):
+                        if (start is None or due_dt >= start) and due_dt < end:
+                            sort_instant = due_dt
+                    elif zone and local_today:
+                        due_date = TodoFunctions.item_due_date(item)
+                        if due_date:
+                            due_day = datetime.date.fromisoformat(due_date)
+                            if (
+                                (self.due_filter == "today" and due_day == local_today)
+                                or (self.due_filter == "overdue" and due_day < local_today)
+                                or (
+                                    self.due_filter == "today_or_overdue"
+                                    and due_day <= local_today
+                                )
+                            ):
+                                sort_instant = datetime.datetime.combine(
+                                    due_day, datetime.time.min, zone
+                                ).astimezone(datetime.UTC)
+                    if sort_instant is not None:
+                        dated.append((sort_instant, str(item.get("_id")), item))
             dated.sort(key=lambda row: row[:2], reverse=self.sort == "descending")
             filtered_items = [item for _, _, item in dated]
         self.items = filtered_items
@@ -3397,9 +3428,13 @@ class TodoEmbeds:
         return f"<t:{unix_ts}:R>"
 
     @staticmethod
-    def _due_line(due: Optional[Union[datetime.datetime, str]]) -> Optional[str]:
+    def _due_line(
+        due: Optional[Union[datetime.datetime, str]],
+        *,
+        due_date: Optional[str] = None,
+    ) -> Optional[str]:
         if not due:
-            return None
+            return f"🗓️ Due: {due_date}" if due_date else None
 
         due_dt = TodoEmbeds._parse_due_dt(due)
         if due_dt is None:
@@ -3447,9 +3482,13 @@ class TodoEmbeds:
         return discord.Colour.blurple()
 
     @staticmethod
-    def _due_detail(due: Optional[Union[datetime.datetime, str]]) -> Optional[str]:
+    def _due_detail(
+        due: Optional[Union[datetime.datetime, str]],
+        *,
+        due_date: Optional[str] = None,
+    ) -> Optional[str]:
         if not due:
-            return None
+            return f"🗓️ {due_date}" if due_date else None
         due_dt = TodoEmbeds._parse_due_dt(due)
         if due_dt is None:
             return f"🗓️ {DueDateService.format_due(due)}"
@@ -3570,12 +3609,15 @@ class TodoEmbeds:
             name = TodoFunctions.task_name_from_item(todo) or "Untitled"
             description = TodoFunctions.item_body(todo)
             due_raw = TodoFunctions.item_due(todo)
+            due_date = TodoFunctions.item_due_date(todo)
             lines = []
             if description:
                 lines.append(str(description))
             if due_raw:
                 due = TodoEmbeds._format_due(due_raw)
                 lines.append(f"📅 {due}")
+            elif due_date:
+                lines.append(f"📅 {due_date}")
             embed.add_field(
                 name=f"{TodoEmbeds._number_emoji(index)} {name}",
                 value="\n".join(lines),
@@ -3626,7 +3668,10 @@ class TodoEmbeds:
             status = TodoFunctions.status_label(TodoFunctions.item_status(item))
             list_name = str(item.get("list_name") or "").strip()
             text = TodoFunctions.item_text(item) or ""
-            due_line = TodoEmbeds._due_line(TodoFunctions.item_due(item))
+            due_line = TodoEmbeds._due_line(
+                TodoFunctions.item_due(item),
+                due_date=TodoFunctions.item_due_date(item),
+            )
             assignee_id = TodoFunctions.item_assignee_id(item)
             item_title = (
                 f"{number_emoji} {item_name} [{status}] | {list_name}"
@@ -3713,7 +3758,10 @@ class TodoEmbeds:
             raw_status = TodoFunctions.item_status(item)
             status_emoji = TodoEmbeds._status_emoji(raw_status)
             text = TodoFunctions.item_text(item) or ""
-            due_line = TodoEmbeds._due_line(TodoFunctions.item_due(item))
+            due_line = TodoEmbeds._due_line(
+                TodoFunctions.item_due(item),
+                due_date=TodoFunctions.item_due_date(item),
+            )
             assignee_id = TodoFunctions.item_assignee_id(item)
 
             item_title = f"{number_emoji} {status_emoji} {item_name}"
@@ -3855,7 +3903,10 @@ class TodoEmbeds:
         raw_status = TodoFunctions.item_status(item)
         status_chip = TodoEmbeds._status_chip(raw_status)
         due = TodoFunctions.item_due(item)
-        due_value = TodoEmbeds._due_detail(due) or "Not set"
+        due_value = TodoEmbeds._due_detail(
+            due,
+            due_date=TodoFunctions.item_due_date(item),
+        ) or "Not set"
         assignee_id = TodoFunctions.item_assignee_id(item)
         mention = f"<@{assignee_id}>" if assignee_id is not None else "Unassigned"
         list_name = TodoFunctions.display_list_name(todo_list, "List")

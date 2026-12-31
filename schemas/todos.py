@@ -72,6 +72,7 @@ class Todo(BaseModel):
     list_id: str
     list_name: str
     due_at: str | None
+    due_date: str | None = Field(default=None, exclude_if=lambda value: value is None)
     completed_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
     remind_at: str | None
     remind_before_minutes: int | None

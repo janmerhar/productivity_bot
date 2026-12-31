@@ -13,6 +13,7 @@ from schemas.tasks import TodoReminderTaskData
 from schemas.todos import TodoCreate
 from services.account_service import owner_account_id
 from services.due_datetime import DueDateService
+from services.todo_deadlines import validate_due_date
 from services.todo_service import guarded_item_update, guarded_item_delete, guarded_insert, guarded_lists, default_personal_list
 
 
@@ -201,7 +202,13 @@ class TodoFunctions:
         todo_name = TodoFunctions.task_name_from_item(item) or "Untitled"
         status = TodoFunctions.status_label(TodoFunctions.item_status(item))
         due_value = TodoFunctions.item_due(item)
-        due_label = DueDateService.format_due(due_value) if due_value else "No due date"
+        due_date = TodoFunctions.item_due_date(item)
+        if due_value:
+            due_label = DueDateService.format_due(due_value)
+        elif due_date:
+            due_label = f"Due {due_date}"
+        else:
+            due_label = "No due date"
         return TodoFunctions._item_title_key(
             f"{list_name} {todo_name} {status} {due_label}"
         )
@@ -293,6 +300,13 @@ class TodoFunctions:
         item: Dict[str, Any]
     ) -> Optional[Union[datetime.datetime, str]]:
         return TodoFunctions._coerce_utc_datetime(item.get("due_at"))
+
+    @staticmethod
+    def item_due_date(item: Dict[str, Any]) -> Optional[str]:
+        try:
+            return validate_due_date(item.get("due_date"))
+        except ValueError:
+            return None
 
     @staticmethod
     def item_assignee_id(item: Dict[str, Any]) -> Optional[int]:
@@ -1790,6 +1804,7 @@ class TodoFunctions:
             "body": 1,
             "status": 1,
             "due_at": 1,
+            "due_date": 1,
             "created_at": 1,
             "guild_id": 1,
             "channel_id": 1,
