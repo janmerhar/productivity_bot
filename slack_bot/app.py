@@ -464,6 +464,13 @@ def split_command(text: str) -> tuple[str, str]:
     parts = stripped.split(None, 1)
     route = parts[0].lower()
     title = parts[1].strip() if len(parts) > 1 else ""
+    if route == "shared" and title:
+        shared_parts = title.split(None, 1)
+        if shared_parts[0].lower() == "add":
+            shared_title = (
+                shared_parts[1].strip() if len(shared_parts) > 1 else ""
+            )
+            return "shared add", shared_title
     return route, title
 
 
@@ -892,6 +899,55 @@ async def _shared_capture_assignees(
     if policy.get("assignment_mode") == "self":
         return [user] if user in eligible else []
     return list(dict.fromkeys(eligible))
+
+
+async def _shared_capture_lookup(
+    client,
+    db: Database,
+    team: str,
+    channel: str,
+    user: str,
+) -> tuple[dict, list[dict]]:
+    policy = await authorize_shared(client, db, team, channel, user)
+    lists = await asyncio.to_thread(all_shared_lists, db, team, channel)
+    return policy, lists
+
+
+async def _shared_capture_view(
+    client,
+    db: Database,
+    team: str,
+    user: str,
+    channel: str,
+    request_id: str,
+    *,
+    policy: dict,
+    lists: list[dict],
+    source_ts: str | None,
+    title: str,
+    body: str | None = None,
+    selected_list_id: str | None = None,
+    require_selection: bool = False,
+) -> dict:
+    assignees = await _shared_capture_assignees(
+        client, team, channel, user, policy
+    )
+    account_owner = await owner(db, team, user, create=False)
+    timezone = await _timezone_for(db, account_owner)
+    return capture_task_modal_view(
+        team,
+        user,
+        channel,
+        request_id,
+        source_ts,
+        title,
+        body,
+        lists,
+        selected_list_id=selected_list_id,
+        assignees=assignees,
+        timezone=timezone,
+        require_selection=require_selection,
+    )
 
 
 async def _send_shared_lists(
@@ -3087,7 +3143,18 @@ def create_app(
                 respond,
             )
             return
-        if route == "shared":
+        if route == "shared" and title:
+            unknown_route = "shared ..."
+            await ack(
+                response_type="ephemeral",
+                text=(
+                    f"Unknown command `/pbot {unknown_route}` was not "
+                    f"recognized. Nothing was changed.\n\n{HELP_TEXT}"
+                ),
+                blocks=_help_blocks(unknown_route=unknown_route),
+            )
+            return
+        if route in ("shared", "shared add"):
             await ack()
             raw_channel = (
                 command.get("channel_id") if isinstance(command, dict) else None
@@ -3108,15 +3175,87 @@ def create_app(
                     text="Shared lists are unavailable here.",
                 )
                 return
-            await _send_shared_lists(
-                client,
-                db,
-                team,
-                user,
-                raw_channel,
-                0,
-                respond,
+            if route == "shared":
+                await _send_shared_lists(
+                    client,
+                    db,
+                    team,
+                    user,
+                    raw_channel,
+                    0,
+                    respond,
+                )
+                return
+            title = title.strip()
+            if title and not is_valid_title(title):
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=TITLE_ERROR,
+                )
+                return
+            trigger = _trigger_id(command)
+            trigger_id = (
+                command.get("trigger_id") if isinstance(command, dict) else None
             )
+            request_id = _slack_request_id(team, user, trigger_id)
+            if trigger is None or request_id is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Couldn't open the shared task form. Try again.",
+                )
+                return
+            try:
+                policy, lists = await _shared_capture_lookup(
+                    client, db, team, raw_channel, user
+                )
+            except SharedDenied:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=SHARED_DENIED_MESSAGE,
+                )
+                return
+            except SharedError:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Shared tasks are unavailable right now.",
+                )
+                return
+            if not lists:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=(
+                        "Create a shared list first with `/pbot shared` "
+                        "in this channel."
+                    ),
+                )
+                return
+            try:
+                view = await _shared_capture_view(
+                    client,
+                    db,
+                    team,
+                    user,
+                    raw_channel,
+                    request_id,
+                    policy=policy,
+                    lists=lists,
+                    source_ts=None,
+                    title=title,
+                    require_selection=True,
+                )
+            except SharedError as exc:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=str(exc),
+                )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
             return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
         safe_route = route[:100].replace("`", "'")
@@ -3391,9 +3530,8 @@ def create_app(
             )
             return
         try:
-            await authorize_shared(client, db, team, channel, user)
-            lists = await asyncio.to_thread(
-                all_shared_lists, db, team, channel
+            policy, lists = await _shared_capture_lookup(
+                client, db, team, channel, user
             )
         except SharedDenied:
             await _respond_private(
@@ -3426,22 +3564,28 @@ def create_app(
             room = 800 - len(title)
             if room > 0:
                 body = normalized[:room]
-        account_owner = await owner(db, team, user, create=False)
-        timezone = await _timezone_for(db, account_owner)
-        await client.views_open(
-            trigger_id=trigger,
-            view=capture_task_modal_view(
+        try:
+            view = await _shared_capture_view(
+                client,
+                db,
                 team,
                 user,
                 channel,
                 request_id,
-                source_ts,
-                title,
-                body,
-                lists,
-                timezone=timezone,
-            ),
-        )
+                policy=policy,
+                lists=lists,
+                source_ts=source_ts,
+                title=title,
+                body=body,
+            )
+        except SharedError as exc:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=str(exc),
+            )
+            return
+        await client.views_open(trigger_id=trigger, view=view)
 
     @app.view(MODAL_ADD_TODO)
     async def handle_add_modal_submit(ack, view, context, client=None) -> None:
@@ -8198,9 +8342,8 @@ def create_app(
             f"slack:{uuid4().hex}"
         )
         try:
-            policy = await authorize_shared(client, db, team, channel, user)
-            lists = await asyncio.to_thread(
-                all_shared_lists, db, team, channel
+            policy, lists = await _shared_capture_lookup(
+                client, db, team, channel, user
             )
         except SharedDenied:
             await _respond_private(
@@ -8234,23 +8377,18 @@ def create_app(
                 return
             await client.views_open(trigger_id=trigger, view=view)
             return
-        assignees = await _shared_capture_assignees(
-            client, team, channel, user, policy
-        )
-        account_owner = await owner(db, team, user, create=False)
-        timezone = await _timezone_for(db, account_owner)
         try:
-            view = capture_task_modal_view(
+            view = await _shared_capture_view(
+                client,
+                db,
                 team,
                 user,
                 channel,
                 request_id,
-                None,
-                "",
-                None,
-                lists,
-                assignees=assignees,
-                timezone=timezone,
+                policy=policy,
+                lists=lists,
+                source_ts=None,
+                title="",
             )
         except SharedError as exc:
             await _respond_private(
