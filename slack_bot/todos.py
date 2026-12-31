@@ -73,6 +73,7 @@ TIMEZONE_REQUIRED_MESSAGE = (
 )
 
 SHORTCUT_ADD_TODO = "add_personal_todo"
+SHORTCUT_NEW_PERSONAL_TASK = "new_personal_task"
 MODAL_ADD_TODO = "add_personal_todo_modal"
 MODAL_EDIT_TODO = "edit_personal_todo_modal"
 MODAL_RETURN_TO_TASK = "return_to_task_modal"

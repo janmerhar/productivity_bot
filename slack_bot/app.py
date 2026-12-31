@@ -159,6 +159,7 @@ from slack_bot.reminders import (
     PAUSE_DATE_BLOCK_ID,
     SCHEDULE_MODES,
     SHORTCUT_CREATE_REMINDER,
+    SHORTCUT_NEW_REMINDER,
     STALE_REMINDER_ERROR,
     TITLE_BLOCK_ID as REMINDER_TITLE_BLOCK_ID,
     TIMEZONE_REQUIRED_MESSAGE as REMINDER_TIMEZONE_REQUIRED_MESSAGE,
@@ -373,6 +374,7 @@ from slack_bot.todos import (
     MODAL_DELETE_TODO,
     MODAL_EDIT_TODO,
     SHORTCUT_ADD_TODO,
+    SHORTCUT_NEW_PERSONAL_TASK,
     SOURCE_HOME,
     SOURCE_LIST,
     STALE_TASK_ERROR,
@@ -642,6 +644,16 @@ def _settings_unavailable_view(title: str, message: str) -> dict:
             }
         ],
     }
+
+
+def _settings_recovery_view() -> dict:
+    return _settings_unavailable_view(
+        "Settings unavailable",
+        (
+            "This settings form could not be restored. Nothing was changed. "
+            "Try `/pbot add` or `/pbot remind` again, or reopen `/pbot settings`."
+        ),
+    )
 
 
 async def _notify_settings_continuation_issue(
@@ -3268,6 +3280,7 @@ def create_app(
             blocks=_help_blocks(unknown_route=route),
         )
 
+    @app.shortcut(SHORTCUT_NEW_PERSONAL_TASK)
     @app.shortcut(SHORTCUT_ADD_TODO)
     async def handle_add_personal_todo(
         ack,
@@ -3281,11 +3294,12 @@ def create_app(
         trigger_id = None
         if isinstance(shortcut, dict):
             trigger_id = shortcut.get("trigger_id")
-            message = shortcut.get("message")
-            if isinstance(message, dict):
-                raw_title = message.get("text", "")
-                if isinstance(raw_title, str):
-                    title = raw_title.strip()
+            if shortcut.get("callback_id") == SHORTCUT_ADD_TODO:
+                message = shortcut.get("message")
+                if isinstance(message, dict):
+                    raw_title = message.get("text", "")
+                    if isinstance(raw_title, str):
+                        title = raw_title.strip()
         if not is_valid_title(title):
             await ack()
             zone = await _saved_zone_for(db, team, user)
@@ -3311,6 +3325,7 @@ def create_app(
             respond,
         )
 
+    @app.shortcut(SHORTCUT_NEW_REMINDER)
     @app.shortcut(SHORTCUT_CREATE_REMINDER)
     async def handle_create_reminder_shortcut(
         ack,
@@ -3332,11 +3347,12 @@ def create_app(
         trigger_id = None
         if isinstance(shortcut, dict):
             trigger_id = shortcut.get("trigger_id")
-            message = shortcut.get("message")
-            if isinstance(message, dict):
-                raw_title = message.get("text", "")
-                if isinstance(raw_title, str):
-                    title = raw_title.strip()
+            if shortcut.get("callback_id") == SHORTCUT_CREATE_REMINDER:
+                message = shortcut.get("message")
+                if isinstance(message, dict):
+                    raw_title = message.get("text", "")
+                    if isinstance(raw_title, str):
+                        title = raw_title.strip()
         trigger = _trigger_id({"trigger_id": trigger_id})
         request_id = _slack_request_id(team, user, trigger_id)
         zone = await _saved_zone_for(db, team, user)
@@ -3744,7 +3760,14 @@ def create_app(
             or metadata["team"] != team
             or metadata["user"] != user
         ):
-            await ack()
+            view_id = view.get("id") if isinstance(view, dict) else None
+            if isinstance(view_id, str) and view_id:
+                await ack(
+                    response_action="update",
+                    view=_settings_recovery_view(),
+                )
+            else:
+                await ack()
             return
         raw_timezone = submitted_timezone(view).strip()
         resolved = resolve_timezone(raw_timezone)
