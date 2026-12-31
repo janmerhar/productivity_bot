@@ -260,6 +260,7 @@ from slack_bot.pomodoro import (
     ACTION_NEXT_PHASE_TIMER,
     ACTION_PAUSE_TIMER,
     ACTION_RESTART_TIMER,
+    ACTION_RETURN_TO_TASK_TIMER,
     ACTION_RESUME_TIMER,
     ACTION_START_TIMER,
     ACTION_STOP_TIMER,
@@ -267,7 +268,10 @@ from slack_bot.pomodoro import (
     CYCLE_BLOCK_ID,
     FOCUS_MINUTES_ACTION_ID,
     BREAK_MINUTES_ACTION_ID,
+    LABEL_BLOCK_ID,
+    MAX_LABEL_LENGTH,
     MODAL_CONFIGURE_CYCLE,
+    MODAL_START_LABEL_TIMER,
     SHORTCUT_START_POMODORO,
     SlackPomodoroError,
     TIMER_ERROR,
@@ -276,10 +280,16 @@ from slack_bot.pomodoro import (
     cycle_modal_view,
     ensure_pomodoro_indexes,
     get_timer,
+    normalize_context_label,
+    parse_label_timer_metadata,
     parse_timer_action,
     parse_timer_metadata,
+    peek_timer,
+    resolve_timer_context_label,
+    start_label_modal_view,
     start as start_pomodoro,
     start_next_phase,
+    submitted_label,
     submitted_cycle_fields,
     timer_blocks,
 )
@@ -334,6 +344,7 @@ from slack_bot.todos import (
     ACTION_NEXT_PAGE,
     ACTION_PREV_PAGE,
     ACTION_REOPEN_TODO,
+    ACTION_TASK_FOCUS,
     ACTION_MOVE_TODO,
     ACTION_OPEN_TIMEZONE_SETUP,
     DUE_DATE_BLOCK_ID,
@@ -382,6 +393,7 @@ from slack_bot.todos import (
     parse_task_modal_metadata,
     personal_list_options,
     reopen_personal,
+    return_to_task_modal_view,
     submitted_list_id,
     submitted_edit_fields,
     submitted_due_alert_enabled,
@@ -1695,6 +1707,42 @@ async def _refresh_task_views(
         )
 
 
+async def _refresh_return_task_view(
+    db: Database,
+    client,
+    account_owner,
+    body: object,
+    todo_id: str,
+) -> None:
+    container = body.get("container") if isinstance(body, dict) else None
+    if (
+        client is None
+        or not isinstance(container, dict)
+        or container.get("type") != "view"
+    ):
+        return
+    view_id = container.get("view_id")
+    if not isinstance(view_id, str) or not view_id:
+        return
+    row = None
+    if account_owner is not None:
+        row = await asyncio.to_thread(
+            owned_task,
+            db,
+            account_owner,
+            todo_id,
+        )
+    if (
+        row is not None
+        and row[1].get("scope") == "personal"
+        and row[1].get("user_id") == account_owner
+    ):
+        view = return_to_task_modal_view(row[0], row[1])
+    else:
+        view = _notification_unavailable_view("todo")
+    await client.views_update(view_id=view_id, view=view)
+
+
 async def _send_lists(
     db: Database | None,
     account_owner,
@@ -2355,6 +2403,34 @@ def _command_minutes(text: str) -> int | None:
     return minutes
 
 
+async def _timer_blocks_with_context(
+    db: Database | None,
+    account_owner,
+    timer: dict,
+    *,
+    team: str,
+    user: str,
+    home: bool = False,
+) -> list[dict]:
+    context_label = (
+        await asyncio.to_thread(
+            resolve_timer_context_label,
+            db,
+            account_owner,
+            timer,
+        )
+        if db is not None and account_owner is not None
+        else None
+    )
+    return timer_blocks(
+        timer,
+        team=team,
+        user=user,
+        home=home,
+        context_label=context_label,
+    )
+
+
 async def _send_timer_card(
     db: Database | None,
     team: str,
@@ -2365,6 +2441,7 @@ async def _send_timer_card(
     replace: bool = False,
     client=None,
     body=None,
+    notice: str | None = None,
 ) -> None:
     if db is None or account_owner is None:
         timer = {"state": "empty"}
@@ -2385,13 +2462,19 @@ async def _send_timer_card(
     if from_home and client is not None and db is not None:
         await publish_home(client, db, team, user, section=VIEW_TIMER)
         return
-    blocks = timer_blocks(timer, team=team, user=user)
+    blocks = await _timer_blocks_with_context(
+        db,
+        account_owner,
+        timer,
+        team=team,
+        user=user,
+    )
     if respond is not None:
         await _respond_private(
             respond,
             response_type="ephemeral",
             replace_original=replace,
-            text="Your private Pomodoro timer.",
+            text=notice or "Your private Pomodoro timer.",
             blocks=blocks,
         )
     elif client is not None and db is not None:
@@ -2406,13 +2489,23 @@ async def _start_timer_and_respond(
     mode: str,
     minutes: int | None,
     respond,
+    *,
+    context: dict | None = None,
+    client=None,
 ) -> None:
     if db is None:
-        await _respond_private(
-            respond,
-            response_type="ephemeral",
-            text="Pomodoro timers are unavailable right now.",
-        )
+        if respond is not None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Pomodoro timers are unavailable right now.",
+            )
+        else:
+            await _notify_private(
+                client,
+                user,
+                "Pomodoro timers are unavailable right now.",
+            )
         return
     if request_id is None:
         await _respond_private(
@@ -2433,20 +2526,43 @@ async def _start_timer_and_respond(
             mode,
             minutes,
             slack_delivery.current_utc(),
+            context=context,
         )
     except SlackPomodoroError as exc:
+        if respond is not None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=str(exc),
+            )
+        else:
+            await _notify_private(client, user, str(exc))
+        return
+    blocks = await _timer_blocks_with_context(
+        db,
+        account_owner,
+        timer,
+        team=team,
+        user=user,
+    )
+    if respond is not None:
         await _respond_private(
             respond,
             response_type="ephemeral",
-            text=str(exc),
+            text="Your private Pomodoro timer.",
+            blocks=blocks,
         )
-        return
-    await _respond_private(
-        respond,
-        response_type="ephemeral",
-        text="Your private Pomodoro timer.",
-        blocks=timer_blocks(timer, team=team, user=user),
-    )
+    elif client is not None:
+        try:
+            await client.chat_postMessage(
+                channel=user,
+                text="Your private Pomodoro timer.",
+                blocks=blocks,
+                unfurl_links=False,
+                unfurl_media=False,
+            )
+        except Exception:
+            pass
 
 
 async def _transition_timer_and_respond(
@@ -3000,6 +3116,7 @@ def create_app(
         ack,
         shortcut,
         context,
+        client=None,
         respond=None,
     ) -> None:
         team, user = verified_slack_identity(context)
@@ -3009,7 +3126,52 @@ def create_app(
             if isinstance(shortcut, dict)
             else None
         )
-        request_id = _slack_request_id(team, user, trigger_id)
+        request_id = _slack_request_id(team, user, trigger_id) or (
+            f"slack:{uuid4().hex}"
+        )
+        label = ""
+        if isinstance(shortcut, dict):
+            message = shortcut.get("message")
+            if isinstance(message, dict):
+                raw_text = message.get("text")
+                if isinstance(raw_text, str):
+                    label = " ".join(raw_text.split()).strip()
+        if db is None:
+            await _start_timer_and_respond(
+                db,
+                team,
+                user,
+                request_id,
+                "focus",
+                None,
+                respond,
+            )
+            return
+        if label and len(label) > MAX_LABEL_LENGTH:
+            trigger = _trigger_id({"trigger_id": trigger_id})
+            if client is None or trigger is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Couldn't open the label form. Try again.",
+                )
+                return
+            try:
+                view = start_label_modal_view(
+                    team,
+                    user,
+                    request_id,
+                    label,
+                )
+            except SlackPomodoroError as exc:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=str(exc),
+                )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
+            return
         await _start_timer_and_respond(
             db,
             team,
@@ -3018,6 +3180,11 @@ def create_app(
             "focus",
             None,
             respond,
+            context=(
+                {"kind": "label", "label": label}
+                if label
+                else None
+            ),
         )
 
     @app.shortcut(SHORTCUT_ADD_SHARED_TODO)
@@ -3832,6 +3999,7 @@ def create_app(
         context,
         client=None,
         respond=None,
+        body=None,
     ) -> None:
         team, user = verified_slack_identity(context)
         await ack()
@@ -3873,6 +4041,13 @@ def create_app(
             respond=respond,
             list_id=list_id,
         )
+        await _refresh_return_task_view(
+            db,
+            client,
+            account_owner,
+            body,
+            todo_id,
+        )
 
     @app.action(ACTION_REOPEN_TODO)
     async def handle_reopen_todo(
@@ -3881,6 +4056,7 @@ def create_app(
         context,
         client=None,
         respond=None,
+        body=None,
     ) -> None:
         team, user = verified_slack_identity(context)
         await ack()
@@ -3921,6 +4097,107 @@ def create_app(
             view_filter=view_filter,
             respond=respond,
             list_id=list_id,
+        )
+        await _refresh_return_task_view(
+            db,
+            client,
+            account_owner,
+            body,
+            todo_id,
+        )
+
+    @app.action(ACTION_TASK_FOCUS)
+    async def handle_focus_todo(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        account_owner = await owner(db, team, user, create=False)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_task_action_context(raw_value)
+        if parsed is None or account_owner is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="This task is unavailable or no longer belongs to you.",
+            )
+            return
+        todo_id, _revision, page, source, view_filter, list_id = parsed
+        row = await asyncio.to_thread(
+            owned_task,
+            db,
+            account_owner,
+            todo_id,
+        )
+        if (
+            row is None
+            or row[1].get("scope") != "personal"
+            or row[1].get("user_id") != account_owner
+        ):
+            await _refresh_task_views(
+                db,
+                client,
+                team,
+                user,
+                account_owner,
+                page=page,
+                source=source,
+                view_filter=view_filter,
+                respond=respond,
+                list_id=list_id,
+            )
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=(
+                    "This task is unavailable or no longer belongs to you. "
+                    "Nothing was changed."
+                ),
+            )
+            return
+        request_id = _timer_action_request_id(team, user, body)
+        try:
+            await asyncio.to_thread(
+                start_pomodoro,
+                db,
+                team,
+                account_owner,
+                user,
+                request_id,
+                "focus",
+                None,
+                slack_delivery.current_utc(),
+                context={"kind": "personal_task", "task_id": todo_id},
+            )
+        except SlackPomodoroError as exc:
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+                notice=str(exc),
+            )
+            return
+        await _send_timer_card(
+            db,
+            team,
+            user,
+            account_owner,
+            respond,
+            replace=True,
+            client=client,
+            body=body,
         )
 
     @app.action(ACTION_EDIT_TODO)
@@ -6760,6 +7037,82 @@ def create_app(
             view=cycle_modal_view(team, user, timer),
         )
 
+    @app.action(ACTION_RETURN_TO_TASK_TIMER)
+    async def handle_return_to_task_timer(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_timer_action(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+            or account_owner is None
+        ):
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+            )
+            return
+        timer = await asyncio.to_thread(
+            peek_timer,
+            db,
+            team,
+            account_owner,
+        )
+        row = None
+        timer_context = timer.get("context")
+        if (
+            isinstance(timer_context, dict)
+            and timer_context.get("kind") == "personal_task"
+        ):
+            task_id = timer_context.get("task_id")
+            if isinstance(task_id, str):
+                row = await asyncio.to_thread(
+                    owned_task,
+                    db,
+                    account_owner,
+                    task_id,
+                )
+        if (
+            row is not None
+            and row[1].get("scope") == "personal"
+            and row[1].get("user_id") == account_owner
+        ):
+            view = return_to_task_modal_view(row[0], row[1])
+        else:
+            view = _notification_unavailable_view("todo")
+        trigger = _trigger_id(body)
+        if client is None or trigger is None:
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+            )
+            return
+        await client.views_open(trigger_id=trigger, view=view)
+
     @app.view(MODAL_CONFIGURE_CYCLE)
     async def handle_configure_cycle_submit(
         ack,
@@ -6830,6 +7183,42 @@ def create_app(
                 None,
                 client=client,
             )
+
+    @app.view(MODAL_START_LABEL_TIMER)
+    async def handle_start_label_timer_submit(
+        ack,
+        view,
+        context,
+        client=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        metadata = parse_label_timer_metadata(
+            view.get("private_metadata") if isinstance(view, dict) else None
+        )
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            await ack()
+            return
+        try:
+            label = normalize_context_label(submitted_label(view))
+        except SlackPomodoroError as exc:
+            await ack(response_action="errors", errors={LABEL_BLOCK_ID: str(exc)})
+            return
+        await ack(response_action="clear")
+        await _start_timer_and_respond(
+            db,
+            team,
+            user,
+            metadata["request_id"],
+            "focus",
+            None,
+            None,
+            context={"kind": "label", "label": label},
+            client=client,
+        )
 
     @app.view(MODAL_SHARED_CREATE)
     async def handle_shared_create_list_submit(
