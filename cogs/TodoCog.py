@@ -436,7 +436,13 @@ class TodoCog(commands.Cog):
         todo_name = TodoFunctions.task_name_from_item(item) or "Untitled"
         status = TodoFunctions.status_label(TodoFunctions.item_status(item))
         due_value = TodoFunctions.item_due(item)
-        due_label = DueDateService.format_due(due_value) if due_value else "No due date"
+        due_date = TodoFunctions.item_due_date(item)
+        if due_value:
+            due_label = DueDateService.format_due(due_value)
+        elif due_date:
+            due_label = f"Due {due_date}"
+        else:
+            due_label = "No due date"
         return f"{list_name} / {todo_name} [{status}] - {due_label}"[:100]
 
     @staticmethod

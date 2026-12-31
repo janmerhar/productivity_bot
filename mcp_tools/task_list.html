@@ -127,6 +127,7 @@
       const details = [task.list_name];
       if (task.completed_at) details.push("Completed " + format(task.completed_at));
       else if (task.due_at) details.push("Due " + format(task.due_at));
+      else if (task.due_date) details.push("Due " + task.due_date);
       detail.textContent = details.join(" · ");
       text.append(title, detail);
       if (reminder && !box.checked) {
@@ -135,7 +136,7 @@
         text.append(alert);
       }
       row.append(box, text);
-      if (!box.checked && Date.parse(task.due_at) < Date.now()) {
+      if (!box.checked && task.due_at && Date.parse(task.due_at) < Date.now()) {
         const late = document.createElement("strong");
         late.textContent = "Overdue";
         row.append(late);
