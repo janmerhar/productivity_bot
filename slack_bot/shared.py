@@ -2355,6 +2355,7 @@ def capture_task_modal_view(
     selected_list_id: str | None = None,
     assignees: list[str] | None = None,
     timezone: str | None = None,
+    require_selection: bool = False,
 ) -> dict:
     options = _list_options(lists)
     title_element: dict = {
@@ -2386,7 +2387,7 @@ def capture_task_modal_view(
             (option for option in options if option["value"] == selected_list_id),
             None,
         )
-    if initial_destination is None and options:
+    if initial_destination is None and options and not require_selection:
         initial_destination = options[0]
     if initial_destination is not None:
         destination_element["initial_option"] = initial_destination
