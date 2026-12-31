@@ -9,6 +9,8 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 
 from schemas.settings import SettingsUpdate
+from services.todo_lists import owned_list
+from services.todo_service import TodoValidationError, personal_lists
 from services.timezone_settings import normalize_timezone, resolve_timezone
 from slack_bot.habits import (
     ACTION_SHOW_HABITS,
@@ -30,7 +32,9 @@ from slack_bot.todos import (
     VIEW_COMPLETED,
     VIEW_TODAY,
     TimezoneRequiredError,
+    list_unavailable_blocks,
     normalize_view_filter,
+    ordered_personal_lists,
     todo_blocks,
     view_page,
 )
@@ -317,6 +321,7 @@ async def publish_home(
     habit_page: int = 0,
     habit_id: str | None = None,
     assigned_page: int = 0,
+    list_id: str | None = None,
 ) -> None:
     if section == VIEW_HABITS:
         await _publish_habits_home(
@@ -338,18 +343,38 @@ async def publish_home(
         return
     selected = normalize_view_filter(view_filter)
     owner_id = await owner(db, team, user, create=False)
+    lists: list[dict] = []
+    selected_name = None
+    list_missing = False
     timezone_missing = False
     zone = None
     if owner_id is None:
         rows, current_page, has_more = [], 0, False
         timezone_missing = selected in (VIEW_TODAY, VIEW_COMPLETED)
+        list_missing = list_id is not None
     else:
+        parents = await asyncio.to_thread(personal_lists, db, owner_id)
+        lists = ordered_personal_lists(parents.values())
+        if list_id is not None:
+            try:
+                selected_parent = await asyncio.to_thread(
+                    owned_list,
+                    db,
+                    owner_id,
+                    list_id,
+                )
+            except TodoValidationError:
+                list_missing = True
+            else:
+                selected_name = selected_parent.get("name")
         zone = await asyncio.to_thread(saved_timezone, db, owner_id)
-        if selected in (VIEW_TODAY, VIEW_COMPLETED) and zone is None:
+        if list_missing:
+            rows, current_page, has_more = [], 0, False
+        elif selected in (VIEW_TODAY, VIEW_COMPLETED) and zone is None:
             timezone_missing = True
         if timezone_missing:
             rows, current_page, has_more = [], 0, False
-        else:
+        elif not list_missing:
             try:
                 rows, current_page, has_more = await asyncio.to_thread(
                     view_page,
@@ -358,10 +383,27 @@ async def publish_home(
                     selected,
                     page,
                     timezone=zone,
+                    list_id=list_id,
                 )
             except TimezoneRequiredError:
                 rows, current_page, has_more = [], 0, False
                 timezone_missing = True
+            except TodoValidationError:
+                rows, current_page, has_more = [], 0, False
+                list_missing = True
+    if list_missing:
+        blocks = list_unavailable_blocks(
+            source=SOURCE_HOME,
+            page=0,
+            view_filter=selected,
+        )
+        is_admin = await is_workspace_admin(client, team, user)
+        blocks.extend(home_navigation_blocks(VIEW_TODOS, is_admin=is_admin))
+        await client.views_publish(
+            user_id=user,
+            view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},
+        )
+        return
     # Slack allows at most 100 Home blocks; each page is bounded well below that.
     blocks = todo_blocks(
         rows,
@@ -371,6 +413,9 @@ async def publish_home(
         view_filter=selected,
         timezone_missing=timezone_missing,
         timezone=zone,
+        list_id=list_id,
+        list_name=selected_name,
+        lists=lists,
     )
     if owner_id is not None:
         timer = await asyncio.to_thread(

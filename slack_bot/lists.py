@@ -44,6 +44,8 @@ MODAL_RENAME_LIST = "rename_personal_list_modal"
 MODAL_CONFIRM_LIST = "confirm_personal_list_modal"
 MODAL_MOVE_TODO = "move_personal_todo_modal"
 ACTION_CREATE_LIST = "create_personal_list"
+ACTION_OPEN_LIST = "open_personal_list"
+ACTION_ADD_TO_LIST = "add_to_personal_list"
 ACTION_RENAME_LIST = "rename_personal_list"
 ACTION_CLEAR_LIST = "clear_personal_list"
 ACTION_DELETE_LIST = "delete_personal_list"
@@ -72,11 +74,29 @@ def list_error_message(exc: TodoValidationError) -> str:
 
 
 def _action_value(payload: dict) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
 
 
-def _parse_json_object(raw: object) -> dict | None:
-    if not isinstance(raw, str) or not raw or len(raw) > 2000:
+def _private_metadata(payload: dict) -> str:
+    encoded = _action_value(payload)
+    if len(encoded) > 3000:
+        raise TodoValidationError(
+            "This form is too large. Reopen it and try again."
+        )
+    return encoded
+
+
+def _parse_json_object(
+    raw: object,
+    *,
+    max_length: int = 2000,
+) -> dict | None:
+    if not isinstance(raw, str) or not raw or len(raw) > max_length:
         return None
     try:
         payload = json.loads(raw)
@@ -126,7 +146,7 @@ def parse_list_page_action(raw: object) -> int | None:
 
 
 def _parse_identity_page_metadata(raw: object) -> tuple[dict, str, str, int] | None:
-    payload = _parse_json_object(raw)
+    payload = _parse_json_object(raw, max_length=3000)
     if payload is None:
         return None
     team = payload.get("team")
@@ -400,7 +420,15 @@ def list_blocks(page: TodoListPage, page_number: int = 0) -> list[dict]:
             }
         )
         value = list_action_value(item.id, item.revision, page_number)
-        elements = []
+        elements = [
+            _button(
+                "Open",
+                ACTION_OPEN_LIST,
+                value,
+                style="primary",
+            ),
+            _button("Add task here", ACTION_ADD_TO_LIST, value),
+        ]
         if item.list_type == "custom":
             elements.append(_button("Rename", ACTION_RENAME_LIST, value))
         elements.append(_button("Clear", ACTION_CLEAR_LIST, value))
@@ -473,7 +501,7 @@ def create_list_modal_view(team: str, user: str, page: int = 0) -> dict:
     return {
         "type": "modal",
         "callback_id": MODAL_CREATE_LIST,
-        "private_metadata": _action_value(
+        "private_metadata": _private_metadata(
             {"team": team, "user": user, "page": normalize_page(page)}
         ),
         "title": {"type": "plain_text", "text": "Create list"},
@@ -493,7 +521,7 @@ def rename_list_modal_view(
     return {
         "type": "modal",
         "callback_id": MODAL_RENAME_LIST,
-        "private_metadata": _action_value(
+        "private_metadata": _private_metadata(
             {
                 "team": team,
                 "user": user,
@@ -537,7 +565,7 @@ def confirmation_modal_view(
     return {
         "type": "modal",
         "callback_id": MODAL_CONFIRM_LIST,
-        "private_metadata": _action_value(
+        "private_metadata": _private_metadata(
             {
                 "team": team,
                 "user": user,
@@ -576,6 +604,7 @@ def move_todo_modal_view(
     page: int,
     source: str,
     view_filter: str,
+    list_id: str | None = None,
 ) -> dict:
     options = [
         {
@@ -584,20 +613,21 @@ def move_todo_modal_view(
         }
         for destination in destinations[:MAX_LIST_OPTIONS]
     ]
+    metadata = {
+        "team": team,
+        "user": user,
+        "task": str(item["_id"]),
+        "revision": revision,
+        "page": normalize_page(page),
+        "source": source if source in (SOURCE_HOME, SOURCE_LIST) else SOURCE_HOME,
+        "filter": normalize_view_filter(view_filter),
+    }
+    if list_id is not None:
+        metadata["list"] = list_id
     return {
         "type": "modal",
         "callback_id": MODAL_MOVE_TODO,
-        "private_metadata": _action_value(
-            {
-                "team": team,
-                "user": user,
-                "task": str(item["_id"]),
-                "revision": revision,
-                "page": normalize_page(page),
-                "source": source if source in (SOURCE_HOME, SOURCE_LIST) else SOURCE_HOME,
-                "filter": normalize_view_filter(view_filter),
-            }
-        ),
+        "private_metadata": _private_metadata(metadata),
         "title": {"type": "plain_text", "text": "Move task"},
         "submit": {"type": "plain_text", "text": "Move"},
         "close": {"type": "plain_text", "text": "Cancel"},

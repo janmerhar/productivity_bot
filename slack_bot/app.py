@@ -14,8 +14,13 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
+from services.todo_lists import owned_list
 from services.timezone_settings import resolve_timezone
-from services.todo_service import TodoValidationError, ensure_mcp_indexes
+from services.todo_service import (
+    TodoValidationError,
+    ensure_mcp_indexes,
+    personal_lists,
+)
 from slack_bot import delivery as slack_delivery
 from slack_bot.delivery import (
     REQUEST_TIMEOUT_SECONDS,
@@ -253,10 +258,12 @@ from slack_bot.pomodoro import (
     timer_blocks,
 )
 from slack_bot.lists import (
+    ACTION_ADD_TO_LIST,
     ACTION_CLEAR_LIST,
     ACTION_CREATE_LIST,
     ACTION_DELETE_LIST,
     ACTION_NEXT_LIST_PAGE,
+    ACTION_OPEN_LIST,
     ACTION_PREV_LIST_PAGE,
     ACTION_RENAME_LIST,
     LIST_NAME_BLOCK_ID,
@@ -294,6 +301,7 @@ from slack_bot.todos import (
     ACTION_EDIT_TODO,
     ACTION_FILTER_ALL,
     ACTION_FILTER_COMPLETED,
+    ACTION_FILTER_LIST,
     ACTION_FILTER_OVERDUE,
     ACTION_FILTER_TODAY,
     ACTION_NEXT_PAGE,
@@ -303,6 +311,9 @@ from slack_bot.todos import (
     DUE_DATE_BLOCK_ID,
     DUE_ALERT_BLOCK_ID,
     EDIT_TITLE_BLOCK_ID,
+    LIST_ACTION_ID,
+    LIST_BLOCK_ID,
+    LIST_UNAVAILABLE_MESSAGE,
     MODAL_ADD_TODO,
     MODAL_DELETE_TODO,
     MODAL_EDIT_TODO,
@@ -327,16 +338,22 @@ from slack_bot.todos import (
     edit_modal_view,
     edit_personal_task,
     escape_slack_text,
+    filter_list_options,
     is_valid_title,
+    list_unavailable_blocks,
     normalize_view_filter,
+    ordered_personal_lists,
     owned_task,
-    parse_filter_action,
+    parse_filter_action_context,
+    parse_list_filter_block_id,
     parse_local_due,
     parse_modal_metadata,
-    parse_page_navigation,
-    parse_task_action_value,
+    parse_page_navigation_context,
+    parse_task_action_context,
     parse_task_modal_metadata,
+    personal_list_options,
     reopen_personal,
+    submitted_list_id,
     submitted_edit_fields,
     submitted_due_alert_enabled,
     submitted_due_fields,
@@ -759,6 +776,9 @@ async def _open_add_modal(
     title: str,
     respond,
     timezone: str | None = None,
+    *,
+    db: Database | None = None,
+    list_id: str | None = None,
 ) -> None:
     request_id = _slack_request_id(team, user, trigger_id)
     trigger = _trigger_id({"trigger_id": trigger_id})
@@ -769,10 +789,42 @@ async def _open_add_modal(
             text="Couldn't open the task form. Try again.",
         )
         return
-    await client.views_open(
-        trigger_id=trigger,
-        view=add_modal_view(team, user, request_id, title, timezone=timezone),
+    account_owner = (
+        await owner(db, team, user, create=False)
+        if db is not None
+        else None
     )
+    valid_list, _selected = await _resolve_owned_list(
+        db,
+        account_owner,
+        list_id,
+    )
+    if not valid_list:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=LIST_UNAVAILABLE_MESSAGE,
+        )
+        return
+    lists = await _personal_lists_for(db, account_owner)
+    try:
+        view = add_modal_view(
+            team,
+            user,
+            request_id,
+            title,
+            timezone=timezone,
+            lists=lists,
+            selected_list_id=list_id,
+        )
+    except TodoValidationError as exc:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=str(exc),
+        )
+        return
+    await client.views_open(trigger_id=trigger, view=view)
 
 
 async def _capture_and_confirm(
@@ -824,6 +876,41 @@ async def _timezone_for(db: Database | None, account_owner) -> str | None:
     if db is None or account_owner is None:
         return None
     return await asyncio.to_thread(saved_timezone, db, account_owner)
+
+
+async def _personal_lists_for(
+    db: Database | None,
+    account_owner,
+) -> list[dict]:
+    if db is None or account_owner is None:
+        return []
+    parents = await asyncio.to_thread(
+        personal_lists,
+        db,
+        account_owner,
+    )
+    return ordered_personal_lists(parents.values())
+
+
+async def _resolve_owned_list(
+    db: Database | None,
+    account_owner,
+    list_id: str | None,
+) -> tuple[bool, dict | None]:
+    if list_id is None:
+        return True, None
+    if db is None or account_owner is None:
+        return False, None
+    try:
+        selected = await asyncio.to_thread(
+            owned_list,
+            db,
+            account_owner,
+            list_id,
+        )
+    except TodoValidationError:
+        return False, None
+    return True, selected
 
 
 async def _saved_zone_for(
@@ -978,8 +1065,27 @@ async def _list_blocks_for(
     source: str,
     page: int,
     view_filter: str,
+    list_id: str | None = None,
 ) -> list[dict]:
     selected = normalize_view_filter(view_filter)
+    selected_name = None
+    if list_id is not None:
+        valid_list, selected_parent = await _resolve_owned_list(
+            db,
+            account_owner,
+            list_id,
+        )
+        if not valid_list:
+            return list_unavailable_blocks(
+                source=source,
+                page=page,
+                view_filter=selected,
+            )[:MAX_MESSAGE_BLOCKS]
+        selected_name = (
+            selected_parent.get("name")
+            if isinstance(selected_parent, dict)
+            else None
+        )
     if db is None or account_owner is None:
         return todo_blocks(
             [],
@@ -988,7 +1094,11 @@ async def _list_blocks_for(
             has_more=False,
             view_filter=selected,
             timezone_missing=selected in (VIEW_TODAY, VIEW_COMPLETED),
+            list_id=list_id,
+            list_name=selected_name,
+            lists=[],
         )[:MAX_MESSAGE_BLOCKS]
+    lists = await _personal_lists_for(db, account_owner)
     zone = await _timezone_for(db, account_owner)
     if selected in (VIEW_TODAY, VIEW_COMPLETED) and zone is None:
         return todo_blocks(
@@ -998,6 +1108,9 @@ async def _list_blocks_for(
             has_more=False,
             view_filter=selected,
             timezone_missing=True,
+            list_id=list_id,
+            list_name=selected_name,
+            lists=lists,
         )[:MAX_MESSAGE_BLOCKS]
     try:
         rows, current_page, has_more = await asyncio.to_thread(
@@ -1007,6 +1120,7 @@ async def _list_blocks_for(
             selected,
             page,
             timezone=zone,
+            list_id=list_id,
         )
     except TimezoneRequiredError:
         return todo_blocks(
@@ -1016,6 +1130,15 @@ async def _list_blocks_for(
             has_more=False,
             view_filter=selected,
             timezone_missing=True,
+            list_id=list_id,
+            list_name=selected_name,
+            lists=lists,
+        )[:MAX_MESSAGE_BLOCKS]
+    except TodoValidationError:
+        return list_unavailable_blocks(
+            source=source,
+            page=page,
+            view_filter=selected,
         )[:MAX_MESSAGE_BLOCKS]
     return todo_blocks(
         rows,
@@ -1024,6 +1147,9 @@ async def _list_blocks_for(
         has_more=has_more,
         view_filter=selected,
         timezone=zone,
+        list_id=list_id,
+        list_name=selected_name,
+        lists=lists,
     )[:MAX_MESSAGE_BLOCKS]
 
 
@@ -1033,6 +1159,8 @@ async def _refresh_list(
     page: int,
     respond,
     view_filter: str = VIEW_ALL,
+    *,
+    list_id: str | None = None,
 ) -> None:
     selected = normalize_view_filter(view_filter)
     blocks = await _list_blocks_for(
@@ -1041,6 +1169,7 @@ async def _refresh_list(
         source=SOURCE_LIST,
         page=page,
         view_filter=selected,
+        list_id=list_id,
     )
     messages = {
         VIEW_ALL: "Your personal tasks.",
@@ -1068,6 +1197,7 @@ async def _refresh_task_views(
     source: str,
     view_filter: str,
     respond,
+    list_id: str | None = None,
 ) -> None:
     selected = normalize_view_filter(view_filter)
     if client is not None:
@@ -1078,9 +1208,17 @@ async def _refresh_task_views(
             user,
             page=page if source == SOURCE_HOME else 0,
             view_filter=selected,
+            list_id=list_id,
         )
     if source != SOURCE_HOME:
-        await _refresh_list(db, account_owner, page, respond, selected)
+        await _refresh_list(
+            db,
+            account_owner,
+            page,
+            respond,
+            selected,
+            list_id=list_id,
+        )
 
 
 async def _send_lists(
@@ -1189,12 +1327,31 @@ async def _open_move_modal(
     body,
     respond,
 ) -> None:
-    parsed = parse_task_action_value(raw_value)
+    parsed = parse_task_action_context(raw_value)
     if parsed is None:
         if client is not None:
             await publish_home(client, db, team, user)
         return
-    todo_id, revision, page, source, selected = parsed
+    todo_id, revision, page, source, selected, list_id = parsed
+    valid_list, _selected = await _resolve_owned_list(
+        db,
+        account_owner,
+        list_id,
+    )
+    if not valid_list:
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=selected,
+            respond=respond,
+            list_id=list_id,
+        )
+        return
     loaded = None
     if account_owner is not None:
         loaded = await asyncio.to_thread(
@@ -1215,6 +1372,7 @@ async def _open_move_modal(
             source=source,
             view_filter=selected,
             respond=respond,
+            list_id=list_id,
         )
         return
     item, destinations = loaded
@@ -1230,6 +1388,7 @@ async def _open_move_modal(
             source=source,
             view_filter=selected,
             respond=respond,
+            list_id=list_id,
         )
         return
     await client.views_open(
@@ -1243,6 +1402,7 @@ async def _open_move_modal(
             page=page,
             source=source,
             view_filter=selected,
+            list_id=list_id,
         ),
     )
 
@@ -1259,12 +1419,31 @@ async def _open_task_modal(
     body: object,
     respond,
 ) -> None:
-    parsed = parse_task_action_value(raw_value)
+    parsed = parse_task_action_context(raw_value)
     if parsed is None:
         if client is not None:
             await publish_home(client, db, team, user)
         return
-    todo_id, revision, page, source, selected = parsed
+    todo_id, revision, page, source, selected, list_id = parsed
+    valid_list, _selected = await _resolve_owned_list(
+        db,
+        account_owner,
+        list_id,
+    )
+    if not valid_list:
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=page,
+            source=source,
+            view_filter=selected,
+            respond=respond,
+            list_id=list_id,
+        )
+        return
     trigger = _trigger_id(body)
     row = None
     if account_owner is not None:
@@ -1286,6 +1465,7 @@ async def _open_task_modal(
             source=source,
             view_filter=selected,
             respond=respond,
+            list_id=list_id,
         )
         return
     if client is None or trigger is None:
@@ -1299,6 +1479,7 @@ async def _open_task_modal(
             source=source,
             view_filter=selected,
             respond=respond,
+            list_id=list_id,
         )
         await _respond_private(
             respond,
@@ -1320,6 +1501,7 @@ async def _open_task_modal(
                 source=source,
                 view_filter=selected,
                 respond=respond,
+                list_id=list_id,
             )
             await _respond_private(
                 respond,
@@ -1336,6 +1518,7 @@ async def _open_task_modal(
             source=source,
             view_filter=selected,
             timezone=zone,
+            list_id=list_id,
         )
     else:
         view = delete_modal_view(
@@ -1346,6 +1529,7 @@ async def _open_task_modal(
             page=page,
             source=source,
             view_filter=selected,
+            list_id=list_id,
         )
     await client.views_open(trigger_id=trigger, view=view)
 
@@ -1736,6 +1920,7 @@ def create_app(
                     title,
                     respond,
                     timezone=zone,
+                    db=db,
                 )
                 return
             await ack()
@@ -1843,6 +2028,7 @@ def create_app(
                 has_more=has_more,
                 view_filter=VIEW_TODAY,
                 timezone=zone,
+                lists=await _personal_lists_for(db, account_owner),
             )[:MAX_MESSAGE_BLOCKS]
             await _respond_private(
                 respond,
@@ -2032,6 +2218,7 @@ def create_app(
                 title,
                 respond,
                 timezone=zone,
+                db=db,
             )
             return
         await ack()
@@ -2252,6 +2439,17 @@ def create_app(
         ):
             await ack()
             return
+        valid_selection, selected_list_id = submitted_list_id(view)
+        if not valid_selection:
+            await ack(
+                response_action="errors",
+                errors={
+                    LIST_BLOCK_ID: (
+                        "Choose an available personal list."
+                    )
+                },
+            )
+            return
         title = submitted_modal_title(view).strip()
         if not is_valid_title(title):
             await ack(
@@ -2262,6 +2460,19 @@ def create_app(
         if db is None:
             await ack()
             return
+        current_owner = await owner(db, team, user, create=False)
+        if selected_list_id is not None:
+            valid_selected, _ = await _resolve_owned_list(
+                db,
+                current_owner,
+                selected_list_id,
+            )
+            if not valid_selected:
+                await ack(
+                    response_action="errors",
+                    errors={LIST_BLOCK_ID: LIST_UNAVAILABLE_MESSAGE},
+                )
+                return
         due_date, due_time = submitted_due_fields(view)
         alert_enabled = submitted_due_alert_enabled(view)
         due_error = validate_due_fields(due_date, due_time)
@@ -2311,13 +2522,20 @@ def create_app(
                 account_owner,
                 metadata["request_id"],
                 title,
+                list_id=selected_list_id,
                 due_at=due_at,
                 slack_due_alert=slack_due_alert,
             )
         except TodoValidationError:
             return
         if client is not None:
-            await publish_home(client, db, team, user)
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                list_id=selected_list_id,
+            )
 
     @app.view(MODAL_SETTINGS)
     async def handle_settings_modal_submit(ack, view, context, client=None) -> None:
@@ -2390,6 +2608,25 @@ def create_app(
             await ack()
             return
         account_owner = await owner(db, team, user, create=False)
+        valid_context, _ = await _resolve_owned_list(
+            db,
+            account_owner,
+            metadata.get("list_id"),
+        )
+        if not valid_context:
+            await ack(
+                response_action="errors",
+                errors={EDIT_TITLE_BLOCK_ID: LIST_UNAVAILABLE_MESSAGE},
+            )
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    list_id=metadata.get("list_id"),
+                )
+            return
         row = None
         if account_owner is not None:
             row = await asyncio.to_thread(
@@ -2412,6 +2649,7 @@ def create_app(
                     user,
                     page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
                     view_filter=metadata["filter"],
+                    list_id=metadata.get("list_id"),
                 )
             return
         due_at = None
@@ -2466,6 +2704,7 @@ def create_app(
                 user,
                 page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
                 view_filter=metadata["filter"],
+                list_id=metadata.get("list_id"),
             )
 
     @app.view(MODAL_DELETE_TODO)
@@ -2484,6 +2723,22 @@ def create_app(
             await ack()
             return
         account_owner = await owner(db, team, user, create=False)
+        valid_context, _ = await _resolve_owned_list(
+            db,
+            account_owner,
+            metadata.get("list_id"),
+        )
+        if not valid_context:
+            await ack()
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    list_id=metadata.get("list_id"),
+                )
+            return
         row = None
         if account_owner is not None:
             row = await asyncio.to_thread(
@@ -2513,6 +2768,7 @@ def create_app(
                 user,
                 page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
                 view_filter=metadata["filter"],
+                list_id=metadata.get("list_id"),
             )
 
     @app.view(MODAL_CREATE_LIST)
@@ -2666,6 +2922,30 @@ def create_app(
             return
         await ack()
         account_owner = await owner(db, team, user, create=False)
+        valid_context, _ = await _resolve_owned_list(
+            db,
+            account_owner,
+            metadata.get("list_id"),
+        )
+        if not valid_context:
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    list_id=metadata.get("list_id"),
+                )
+            if respond is not None and metadata["source"] == SOURCE_LIST:
+                await _refresh_list(
+                    db,
+                    account_owner,
+                    metadata["page"],
+                    respond,
+                    metadata["filter"],
+                    list_id=metadata.get("list_id"),
+                )
+            return
         if destination_id is not None and account_owner is not None:
             try:
                 await asyncio.to_thread(
@@ -2686,6 +2966,7 @@ def create_app(
                 user,
                 page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
                 view_filter=metadata["filter"],
+                list_id=metadata.get("list_id"),
             )
         if respond is not None and metadata["source"] == SOURCE_LIST:
             await _refresh_list(
@@ -2694,6 +2975,7 @@ def create_app(
                 metadata["page"],
                 respond,
                 metadata["filter"],
+                list_id=metadata.get("list_id"),
             )
 
     @app.action(ACTION_COMPLETE_TODO)
@@ -2709,14 +2991,19 @@ def create_app(
         if db is None:
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
-        parsed = parse_task_action_value(raw_value)
+        parsed = parse_task_action_context(raw_value)
         if parsed is None:
             if client is not None:
                 await publish_home(client, db, team, user)
             return
-        todo_id, revision, page, source, view_filter = parsed
+        todo_id, revision, page, source, view_filter, list_id = parsed
         account_owner = await owner(db, team, user, create=False)
-        if account_owner is not None:
+        valid_list, _selected = await _resolve_owned_list(
+            db,
+            account_owner,
+            list_id,
+        )
+        if account_owner is not None and valid_list:
             try:
                 await asyncio.to_thread(
                     complete_personal,
@@ -2737,6 +3024,7 @@ def create_app(
             source=source,
             view_filter=view_filter,
             respond=respond,
+            list_id=list_id,
         )
 
     @app.action(ACTION_REOPEN_TODO)
@@ -2752,14 +3040,19 @@ def create_app(
         if db is None:
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
-        parsed = parse_task_action_value(raw_value)
+        parsed = parse_task_action_context(raw_value)
         if parsed is None:
             if client is not None:
                 await publish_home(client, db, team, user)
             return
-        todo_id, revision, page, source, view_filter = parsed
+        todo_id, revision, page, source, view_filter, list_id = parsed
         account_owner = await owner(db, team, user, create=False)
-        if account_owner is not None:
+        valid_list, _selected = await _resolve_owned_list(
+            db,
+            account_owner,
+            list_id,
+        )
+        if account_owner is not None and valid_list:
             try:
                 await asyncio.to_thread(
                     reopen_personal,
@@ -2780,6 +3073,7 @@ def create_app(
             source=source,
             view_filter=view_filter,
             respond=respond,
+            list_id=list_id,
         )
 
     @app.action(ACTION_EDIT_TODO)
@@ -2850,11 +3144,16 @@ def create_app(
         if db is None:
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
-        parsed = parse_page_navigation(raw_value)
+        parsed = parse_page_navigation_context(raw_value)
         if parsed is None:
-            page, source, view_filter = 0, SOURCE_HOME, VIEW_ALL
+            page, source, view_filter, list_id = (
+                0,
+                SOURCE_HOME,
+                VIEW_ALL,
+                None,
+            )
         else:
-            page, source, view_filter = parsed
+            page, source, view_filter, list_id = parsed
         if source == SOURCE_HOME:
             if client is not None:
                 await publish_home(
@@ -2864,10 +3163,18 @@ def create_app(
                     user,
                     page=page,
                     view_filter=view_filter,
+                    list_id=list_id,
                 )
             return
         account_owner = await owner(db, team, user, create=False)
-        await _refresh_list(db, account_owner, page, respond, view_filter)
+        await _refresh_list(
+            db,
+            account_owner,
+            page,
+            respond,
+            view_filter,
+            list_id=list_id,
+        )
 
     @app.action(ACTION_FILTER_ALL)
     @app.action(ACTION_FILTER_TODAY)
@@ -2885,11 +3192,16 @@ def create_app(
         if db is None:
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
-        parsed = parse_filter_action(raw_value)
+        parsed = parse_filter_action_context(raw_value)
         if parsed is None:
-            view_filter, page, source = VIEW_ALL, 0, SOURCE_HOME
+            view_filter, page, source, list_id = (
+                VIEW_ALL,
+                0,
+                SOURCE_HOME,
+                None,
+            )
         else:
-            view_filter, page, source = parsed
+            view_filter, page, source, list_id = parsed
         if source == SOURCE_HOME:
             if client is not None:
                 await publish_home(
@@ -2899,10 +3211,118 @@ def create_app(
                     user,
                     page=page,
                     view_filter=view_filter,
+                    list_id=list_id,
                 )
             return
         account_owner = await owner(db, team, user, create=False)
-        await _refresh_list(db, account_owner, page, respond, view_filter)
+        await _refresh_list(
+            db,
+            account_owner,
+            page,
+            respond,
+            view_filter,
+            list_id=list_id,
+        )
+
+    @app.action(ACTION_FILTER_LIST)
+    async def handle_filter_todos_by_list(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        selected = (
+            action.get("selected_option")
+            if isinstance(action, dict)
+            else None
+        )
+        raw_value = (
+            selected.get("value")
+            if isinstance(selected, dict)
+            else None
+        )
+        parsed = parse_filter_action_context(raw_value)
+        if parsed is None:
+            if client is not None:
+                await publish_home(client, db, team, user)
+            return
+        view_filter, page, source, list_id = parsed
+        if source == SOURCE_HOME:
+            if client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    page=page,
+                    view_filter=view_filter,
+                    list_id=list_id,
+                )
+            return
+        account_owner = await owner(db, team, user, create=False)
+        await _refresh_list(
+            db,
+            account_owner,
+            page,
+            respond,
+            view_filter,
+            list_id=list_id,
+        )
+
+    @app.options(LIST_ACTION_ID)
+    async def handle_add_list_options(ack, body, context) -> None:
+        team, user = verified_slack_identity(context)
+        query = body.get("value") if isinstance(body, dict) else ""
+        query = query.strip().lower() if isinstance(query, str) else ""
+        options: list[dict] = []
+        if db is not None:
+            account_owner = await owner(db, team, user, create=False)
+            lists = await _personal_lists_for(db, account_owner)
+            options = personal_list_options(lists)
+        if query:
+            options = [
+                option
+                for option in options
+                if query
+                in str(
+                    option["text"].get("text") or ""
+                ).lower()
+            ]
+        await ack(options=options[:100])
+
+    @app.options(ACTION_FILTER_LIST)
+    async def handle_filter_list_options(ack, body, context) -> None:
+        team, user = verified_slack_identity(context)
+        block_id = body.get("block_id") if isinstance(body, dict) else None
+        parsed = parse_list_filter_block_id(block_id)
+        query = body.get("value") if isinstance(body, dict) else ""
+        query = query.strip().lower() if isinstance(query, str) else ""
+        options: list[dict] = []
+        if parsed is not None and db is not None:
+            source, page, view_filter = parsed
+            account_owner = await owner(db, team, user, create=False)
+            lists = await _personal_lists_for(db, account_owner)
+            options = filter_list_options(
+                lists,
+                source,
+                page,
+                view_filter,
+            )
+        if query:
+            options = [
+                option
+                for option in options
+                if query
+                in str(
+                    option["text"].get("text") or ""
+                ).lower()
+            ]
+        await ack(options=options[:100])
 
     @app.action(ACTION_MOVE_TODO)
     async def handle_move_todo(
@@ -2928,6 +3348,117 @@ def create_app(
             raw_value,
             body,
             respond,
+        )
+
+    @app.action(ACTION_OPEN_LIST)
+    async def handle_open_list(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_list_action_value(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if parsed is None:
+            await _send_lists(
+                db,
+                account_owner,
+                0,
+                respond,
+                replace=True,
+            )
+            return
+        list_id, _revision, _page = parsed
+        if respond is not None:
+            await _refresh_list(
+                db,
+                account_owner,
+                0,
+                respond,
+                VIEW_ALL,
+                list_id=list_id,
+            )
+        elif client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                list_id=list_id,
+            )
+
+    @app.action(ACTION_ADD_TO_LIST)
+    async def handle_add_to_list(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Personal tasks are unavailable right now.",
+            )
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_list_action_value(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if parsed is None:
+            await _send_lists(
+                db,
+                account_owner,
+                0,
+                respond,
+                replace=True,
+            )
+            return
+        list_id, _revision, _page = parsed
+        valid_list, _selected = await _resolve_owned_list(
+            db,
+            account_owner,
+            list_id,
+        )
+        if not valid_list:
+            if respond is not None:
+                await _refresh_list(
+                    db,
+                    account_owner,
+                    0,
+                    respond,
+                    VIEW_ALL,
+                    list_id=list_id,
+                )
+            elif client is not None:
+                await publish_home(
+                    client,
+                    db,
+                    team,
+                    user,
+                    list_id=list_id,
+                )
+            return
+        zone = await _timezone_for(db, account_owner)
+        await _open_add_modal(
+            client,
+            team,
+            user,
+            _trigger_id(body),
+            "",
+            respond,
+            timezone=zone,
+            db=db,
+            list_id=list_id,
         )
 
     @app.action(ACTION_CREATE_LIST)
