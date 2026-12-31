@@ -65,6 +65,8 @@ SETTINGS_TIMEZONE_BLOCK_ID = "timezone_block"
 SETTINGS_TIMEZONE_ACTION_ID = "timezone"
 SETTINGS_ASSIGNMENT_DM_BLOCK_ID = "assignment_dm_block"
 SETTINGS_ASSIGNMENT_DM_ACTION_ID = "assignment_dm"
+SETTINGS_DEADLINE_DM_BLOCK_ID = "deadline_dm_block"
+SETTINGS_DEADLINE_DM_ACTION_ID = "deadline_dm"
 MAX_SETTINGS_METADATA = 3000
 SETTINGS_CONTINUATION_ROUTES = ("today", "add", "edit", "remind", "habit")
 SETTINGS_TIMEZONE_ERROR = (
@@ -87,6 +89,15 @@ def saved_assignment_dm(db: Database, account: ObjectId | None) -> bool:
         {"account_id": account}, {"assignment_dm_enabled": 1}
     )
     return not record or record.get("assignment_dm_enabled") is not False
+
+
+def saved_deadline_dm(db: Database, account: ObjectId | None) -> bool:
+    if db is None or not isinstance(account, ObjectId):
+        return False
+    record = db.user_settings.find_one(
+        {"account_id": account}, {"deadline_dm_enabled": 1}
+    )
+    return bool(record and record.get("deadline_dm_enabled") is True)
 
 
 def save_timezone(
@@ -117,6 +128,8 @@ def save_personal_settings(
     account: ObjectId,
     raw_timezone: str,
     assignment_dm_enabled: bool,
+    *,
+    deadline_dm_enabled: bool | None = None,
 ) -> str:
     resolved = resolve_timezone(raw_timezone if isinstance(raw_timezone, str) else "")
     if resolved is None:
@@ -128,6 +141,8 @@ def save_personal_settings(
         updated_at=now,
     ).model_dump(exclude_none=True)
     fields["assignment_dm_enabled"] = bool(assignment_dm_enabled)
+    if deadline_dm_enabled is not None:
+        fields["deadline_dm_enabled"] = bool(deadline_dm_enabled)
     db.user_settings.find_one_and_update(
         {"account_id": account},
         {"$set": fields, "$setOnInsert": {"created_at": now}},
@@ -143,6 +158,7 @@ def settings_modal_view(
     timezone: str | None = None,
     assignment_dm_enabled: bool = True,
     *,
+    deadline_dm_enabled: bool = False,
     continuation: dict | None = None,
 ) -> dict:
     metadata = _settings_modal_metadata(team, user, continuation)
@@ -226,6 +242,57 @@ def settings_modal_view(
                             ),
                         },
                         "value": "enabled" if assignment_dm_enabled else "muted",
+                    },
+                },
+            }
+        )
+        deadline_enabled_label = "One private DM before shared deadlines"
+        deadline_disabled_label = "No shared deadline DMs"
+        blocks.append(
+            {
+                "type": "input",
+                "block_id": SETTINGS_DEADLINE_DM_BLOCK_ID,
+                "label": {
+                    "type": "plain_text",
+                    "text": "Shared deadline DMs",
+                },
+                "hint": {
+                    "type": "plain_text",
+                    "text": (
+                        "Separate from assignment DMs and off by default. "
+                        "A shared deadline DM is sent only when both this "
+                        "setting and the task's alert are on."
+                    ),
+                },
+                "element": {
+                    "type": "static_select",
+                    "action_id": SETTINGS_DEADLINE_DM_ACTION_ID,
+                    "options": [
+                        {
+                            "text": {
+                                "type": "plain_text",
+                                "text": deadline_enabled_label,
+                            },
+                            "value": "enabled",
+                        },
+                        {
+                            "text": {
+                                "type": "plain_text",
+                                "text": deadline_disabled_label,
+                            },
+                            "value": "muted",
+                        },
+                    ],
+                    "initial_option": {
+                        "text": {
+                            "type": "plain_text",
+                            "text": (
+                                deadline_enabled_label
+                                if deadline_dm_enabled
+                                else deadline_disabled_label
+                            ),
+                        },
+                        "value": "enabled" if deadline_dm_enabled else "muted",
                     },
                 },
             }
@@ -454,6 +521,30 @@ def submitted_assignment_dm(view: object) -> bool:
     option = element.get("selected_option") if isinstance(element, dict) else None
     value = option.get("value") if isinstance(option, dict) else None
     return value != "muted"
+
+
+def submitted_deadline_dm_present(view: object) -> bool:
+    if not isinstance(view, dict):
+        return False
+    try:
+        values = view["state"]["values"]
+    except (KeyError, TypeError):
+        return False
+    return isinstance(values, dict) and SETTINGS_DEADLINE_DM_BLOCK_ID in values
+
+
+def submitted_deadline_dm(view: object) -> bool:
+    if not isinstance(view, dict):
+        return False
+    try:
+        element = view["state"]["values"][SETTINGS_DEADLINE_DM_BLOCK_ID][
+            SETTINGS_DEADLINE_DM_ACTION_ID
+        ]
+    except (KeyError, TypeError):
+        return False
+    option = element.get("selected_option") if isinstance(element, dict) else None
+    value = option.get("value") if isinstance(option, dict) else None
+    return value == "enabled"
 
 
 def home_navigation_blocks(active: str, *, is_admin: bool = False) -> list[dict]:
