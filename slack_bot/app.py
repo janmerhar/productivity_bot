@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from datetime import date
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pymongo import MongoClient
@@ -256,9 +257,11 @@ from slack_bot.shared import (
 from slack_bot.pomodoro import (
     ACTION_AUTO_CYCLE_TIMER,
     ACTION_EXTEND_TIMER,
+    ACTION_NEXT_PHASE_TIMER,
     ACTION_PAUSE_TIMER,
     ACTION_RESTART_TIMER,
     ACTION_RESUME_TIMER,
+    ACTION_START_TIMER,
     ACTION_STOP_TIMER,
     ACTION_TIMER_REFRESH,
     CYCLE_BLOCK_ID,
@@ -276,6 +279,7 @@ from slack_bot.pomodoro import (
     parse_timer_action,
     parse_timer_metadata,
     start as start_pomodoro,
+    start_next_phase,
     submitted_cycle_fields,
     timer_blocks,
 )
@@ -524,6 +528,16 @@ def _slack_request_id(team: str, user: str, trigger_id: object) -> str | None:
         return None
     seed = f"{team}:{user}:{trigger}".encode()
     return f"slack:{hashlib.sha256(seed).hexdigest()}"
+
+
+def _timer_action_request_id(
+    team: str,
+    user: str,
+    body: object,
+) -> str:
+    trigger_id = _trigger_id(body)
+    request_id = _slack_request_id(team, user, trigger_id)
+    return request_id or f"slack:{uuid4().hex}"
 
 
 def _trigger_id(payload: object) -> str | None:
@@ -6427,6 +6441,130 @@ def create_app(
         if db is None:
             return
         account_owner = await owner(db, team, user, create=False)
+        await _send_timer_card(
+            db,
+            team,
+            user,
+            account_owner,
+            respond,
+            replace=True,
+            client=client,
+            body=body,
+        )
+
+    @app.action(ACTION_START_TIMER)
+    async def handle_start_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_timer_action(raw_value)
+        mode = parsed.get("mode") if parsed is not None else None
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+            or mode not in ("focus", "break")
+        ):
+            account_owner = await owner(db, team, user, create=False)
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+            )
+            return
+        account_owner = await owner(db, team, user, create=True)
+        request_id = _timer_action_request_id(team, user, body)
+        try:
+            await asyncio.to_thread(
+                start_pomodoro,
+                db,
+                team,
+                account_owner,
+                user,
+                request_id,
+                mode,
+                None,
+                slack_delivery.current_utc(),
+            )
+        except SlackPomodoroError:
+            pass
+        await _send_timer_card(
+            db,
+            team,
+            user,
+            account_owner,
+            respond,
+            replace=True,
+            client=client,
+            body=body,
+        )
+
+    @app.action(ACTION_NEXT_PHASE_TIMER)
+    async def handle_next_phase_timer(
+        ack,
+        action,
+        context,
+        client=None,
+        respond=None,
+        body=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if db is None:
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_timer_action(raw_value)
+        account_owner = await owner(db, team, user, create=False)
+        if (
+            parsed is None
+            or parsed["team"] != team
+            or parsed["user"] != user
+            or parsed["session_id"] is None
+            or parsed["phase_id"] is None
+            or parsed["revision"] is None
+            or account_owner is None
+        ):
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
+                client=client,
+                body=body,
+            )
+            return
+        request_id = _timer_action_request_id(team, user, body)
+        try:
+            await asyncio.to_thread(
+                start_next_phase,
+                db,
+                team,
+                account_owner,
+                user,
+                parsed["session_id"],
+                parsed["phase_id"],
+                parsed["revision"],
+                request_id,
+                slack_delivery.current_utc(),
+            )
+        except SlackPomodoroError:
+            pass
         await _send_timer_card(
             db,
             team,

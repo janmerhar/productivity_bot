@@ -21,6 +21,8 @@ DEFAULT_MINUTES = {"focus": 30, "break": 5}
 MAX_REQUEST_LENGTH = 200
 STATES = ("running", "paused", "completed", "stopped")
 SHORTCUT_START_POMODORO = "start_slack_pomodoro"
+ACTION_START_TIMER = "start_slack_pomodoro_timer"
+ACTION_NEXT_PHASE_TIMER = "next_phase_slack_pomodoro"
 ACTION_TIMER_REFRESH = "refresh_slack_pomodoro"
 ACTION_PAUSE_TIMER = "pause_slack_pomodoro"
 ACTION_RESUME_TIMER = "resume_slack_pomodoro"
@@ -229,6 +231,70 @@ def _replay_start(
     return request.get("result") or {"state": "empty"}
 
 
+def _next_phase_args(
+    session_id: str,
+    phase_id: str,
+    revision: int,
+    mode: str,
+) -> dict:
+    return {
+        "action": "next_phase",
+        "session": session_id,
+        "phase": phase_id,
+        "revision": revision,
+        "mode": mode,
+    }
+
+
+def _next_phase_receipt_matches(
+    args: object,
+    session_id: str,
+    phase_id: str,
+    revision: int,
+    mode: str | None,
+) -> bool:
+    if not isinstance(args, dict):
+        return False
+    stored_mode = args.get("mode")
+    return (
+        args.get("action") == "next_phase"
+        and args.get("session") == session_id
+        and args.get("phase") == phase_id
+        and args.get("revision") == revision
+        and stored_mode in ("focus", "break")
+        and (mode is None or stored_mode == mode)
+    )
+
+
+def _completed_phase_mode(
+    doc: dict | None,
+    session_id: str,
+    phase_id: str,
+) -> str | None:
+    if doc is None:
+        return None
+    if (
+        doc.get("session_id") == session_id
+        and doc.get("phase_id") == phase_id
+        and doc.get("mode") in ("focus", "break")
+    ):
+        return str(doc["mode"])
+    candidates: list[object] = []
+    if isinstance(doc.get("last_completed"), dict):
+        candidates.append(doc["last_completed"])
+    if isinstance(doc.get("completed_phases"), list):
+        candidates.extend(doc["completed_phases"])
+    for entry in reversed(candidates):
+        if (
+            isinstance(entry, dict)
+            and entry.get("session_id") == session_id
+            and entry.get("phase_id") == phase_id
+            and entry.get("mode") in ("focus", "break")
+        ):
+            return str(entry["mode"])
+    return None
+
+
 def start(
     db: Database,
     team: str,
@@ -357,6 +423,177 @@ def start(
     from slack_bot import delivery
 
     delivery.sync_pomodoro_job(db, document, now=stamp)
+    return result
+
+
+def start_next_phase(
+    db: Database,
+    team: str,
+    owner: ObjectId,
+    user: str,
+    session_id: str,
+    phase_id: str,
+    revision: int,
+    request_id: str,
+    now: datetime,
+) -> dict:
+    if (
+        not isinstance(team, str)
+        or not team
+        or not isinstance(user, str)
+        or not user
+        or not isinstance(owner, ObjectId)
+    ):
+        raise SlackPomodoroError("Verified Slack owner and team are required.")
+    if (
+        not isinstance(request_id, str)
+        or not request_id
+        or len(request_id) > MAX_REQUEST_LENGTH
+    ):
+        raise SlackPomodoroError("The timer request could not be identified.")
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or not isinstance(phase_id, str)
+        or not phase_id
+        or type(revision) is not int
+        or revision < 0
+    ):
+        raise SlackPomodoroError(STALE_TIMER_ERROR)
+
+    stamp = _stamp(now)
+    ensure_pomodoro_indexes(db)
+    zone_name = saved_timezone(db, owner)
+    timer_id = _timer_id(team, owner)
+    document = db.slack_pomodoros.find_one({"_id": timer_id})
+    source_mode = _completed_phase_mode(
+        document, session_id, phase_id
+    )
+    expected_next_mode = (
+        ("break" if source_mode == "focus" else "focus")
+        if source_mode is not None
+        else None
+    )
+    request_key = _request_id(team, owner, request_id)
+    receipt = db.slack_pomodoro_requests.find_one({"_id": request_key})
+    if receipt is not None:
+        stored_args = receipt.get("arguments")
+        if not _next_phase_receipt_matches(
+            stored_args,
+            session_id,
+            phase_id,
+            revision,
+            expected_next_mode,
+        ):
+            raise SlackPomodoroError(
+                "This request is already used for a different timer action."
+            )
+        stored_result = receipt.get("result")
+        if isinstance(stored_result, dict):
+            return stored_result
+        if document is not None and document.get(
+            "session_id"
+        ) == receipt.get("session_id"):
+            return public_timer(document, stamp, timezone=zone_name)
+        return {"state": "empty"}
+    if (
+        document is not None
+        and document.get("request_id") == request_id
+        and _next_phase_receipt_matches(
+            document.get("request_args"),
+            session_id,
+            phase_id,
+            revision,
+            expected_next_mode,
+        )
+    ):
+        return public_timer(document, stamp, timezone=zone_name)
+
+    current = reconcile_due(db, team, owner, stamp)
+    if (
+        current is None
+        or current.get("state") != "completed"
+        or current.get("team") != team
+        or current.get("account_id") != owner
+        or current.get("session_id") != session_id
+        or current.get("phase_id") != phase_id
+        or current.get("revision") != revision
+    ):
+        raise SlackPomodoroError(STALE_TIMER_ERROR)
+
+    current_mode = normalize_mode(current.get("mode") or "focus")
+    next_mode = "break" if current_mode == "focus" else "focus"
+    duration = int(
+        current.get(f"{next_mode}_minutes")
+        or DEFAULT_MINUTES[next_mode]
+    )
+    args = _next_phase_args(
+        session_id, phase_id, revision, next_mode
+    )
+    fields = {
+        **_new_phase_values(
+            mode=next_mode,
+            duration_minutes=duration,
+            start=stamp,
+        ),
+        "auto_cycle": False,
+        "request_id": request_id,
+        "request_args": args,
+        "updated_at": stamp,
+    }
+    updated = db.slack_pomodoros.find_one_and_update(
+        {
+            "_id": current.get("_id"),
+            "team": team,
+            "account_id": owner,
+            "state": "completed",
+            "session_id": session_id,
+            "phase_id": phase_id,
+            "revision": revision,
+        },
+        {"$set": fields, "$inc": {"revision": 1}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        receipt = db.slack_pomodoro_requests.find_one(
+            {"_id": request_key}
+        )
+        if receipt is not None:
+            if receipt.get("arguments") != args:
+                raise SlackPomodoroError(
+                    "This request is already used for a different timer action."
+                )
+            stored_result = receipt.get("result")
+            if isinstance(stored_result, dict):
+                return stored_result
+        latest = db.slack_pomodoros.find_one({"_id": timer_id})
+        if (
+            latest is not None
+            and latest.get("request_id") == request_id
+            and latest.get("request_args") == args
+        ):
+            return public_timer(latest, stamp, timezone=zone_name)
+        raise SlackPomodoroError(STALE_TIMER_ERROR)
+
+    result = public_timer(updated, stamp, timezone=zone_name)
+    _record_request(
+        db,
+        team,
+        owner,
+        request_id,
+        args,
+        session_id,
+        result,
+    )
+    from slack_bot import delivery
+
+    delivery.cancel_pomodoro_jobs(
+        db,
+        team=team,
+        account=owner,
+        now=stamp,
+    )
+    delivery.sync_pomodoro_job(db, updated, now=stamp)
     return result
 
 
@@ -652,15 +889,20 @@ def timer_action_value(
     team: str,
     user: str,
     timer: dict,
+    *,
+    mode: str | None = None,
 ) -> str:
+    payload = {
+        "team": team,
+        "user": user,
+        "session": timer.get("session_id"),
+        "phase": timer.get("phase_id"),
+        "revision": timer.get("revision"),
+    }
+    if mode is not None:
+        payload["mode"] = normalize_mode(mode)
     return json.dumps(
-        {
-            "team": team,
-            "user": user,
-            "session": timer.get("session_id"),
-            "phase": timer.get("phase_id"),
-            "revision": timer.get("revision"),
-        },
+        payload,
         separators=(",", ":"),
         sort_keys=True,
     )
@@ -680,26 +922,50 @@ def parse_timer_action(raw: object) -> dict | None:
     session = payload.get("session")
     phase = payload.get("phase")
     revision = payload.get("revision")
+    mode = payload.get("mode")
+    has_mode = "mode" in payload
     if (
         not isinstance(team, str)
         or not team
         or not isinstance(user, str)
         or not user
-        or not isinstance(session, str)
-        or not session
-        or not isinstance(phase, str)
-        or not phase
-        or type(revision) is not int
-        or revision < 0
     ):
         return None
-    return {
-        "team": team,
-        "user": user,
-        "session_id": session,
-        "phase_id": phase,
-        "revision": revision,
-    }
+    if has_mode and mode not in ("focus", "break"):
+        return None
+    if (
+        isinstance(session, str)
+        and session
+        and isinstance(phase, str)
+        and phase
+        and type(revision) is int
+        and revision >= 0
+    ):
+        parsed = {
+            "team": team,
+            "user": user,
+            "session_id": session,
+            "phase_id": phase,
+            "revision": revision,
+        }
+    elif (
+        has_mode
+        and session is None
+        and phase is None
+        and revision is None
+    ):
+        parsed = {
+            "team": team,
+            "user": user,
+            "session_id": None,
+            "phase_id": None,
+            "revision": None,
+        }
+    else:
+        return None
+    if has_mode:
+        parsed["mode"] = mode
+    return parsed
 
 
 def _timer_metadata(timer: dict, team: str, user: str) -> str:
@@ -933,6 +1199,36 @@ def timer_blocks(
                 },
             }
         )
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Start focus"},
+                        "action_id": ACTION_START_TIMER,
+                        "value": timer_action_value(
+                            team, user, timer, mode="focus"
+                        ),
+                        "style": "primary",
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Start break"},
+                        "action_id": ACTION_START_TIMER,
+                        "value": timer_action_value(
+                            team, user, timer, mode="break"
+                        ),
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Refresh"},
+                        "action_id": ACTION_TIMER_REFRESH,
+                        "value": timer_action_value(team, user, timer),
+                    },
+                ],
+            }
+        )
         return blocks
     mode = str(timer.get("mode") or "focus").title()
     remaining = _format_duration(int(timer.get("remaining_seconds") or 0))
@@ -996,14 +1292,47 @@ def timer_blocks(
             ]
         )
     elif state == "completed":
+        completed_mode = "focus" if timer.get("mode") != "break" else "break"
+        next_mode = "break" if completed_mode == "focus" else "focus"
+        next_label = "Start break" if next_mode == "break" else "Start focus"
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": next_label},
+                "action_id": ACTION_NEXT_PHASE_TIMER,
+                "value": action_value,
+                "style": "primary",
+            }
+        )
         elements.append(
             {
                 "type": "button",
                 "text": {"type": "plain_text", "text": "Restart"},
                 "action_id": ACTION_RESTART_TIMER,
                 "value": action_value,
-                "style": "primary",
             }
+        )
+    if state == "stopped":
+        elements.extend(
+            [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Start focus"},
+                    "action_id": ACTION_START_TIMER,
+                    "value": timer_action_value(
+                        team, user, timer, mode="focus"
+                    ),
+                    "style": "primary",
+                },
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Start break"},
+                    "action_id": ACTION_START_TIMER,
+                    "value": timer_action_value(
+                        team, user, timer, mode="break"
+                    ),
+                },
+            ]
         )
     if state in ("running", "paused"):
         elements.append(
