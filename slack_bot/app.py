@@ -38,6 +38,7 @@ from slack_bot.home import (
     parse_settings_modal_metadata,
     publish_home,
     save_personal_settings,
+    save_timezone,
     saved_assignment_dm,
     saved_timezone,
     settings_modal_view,
@@ -309,6 +310,7 @@ from slack_bot.todos import (
     ACTION_PREV_PAGE,
     ACTION_REOPEN_TODO,
     ACTION_MOVE_TODO,
+    ACTION_OPEN_TIMEZONE_SETUP,
     DUE_DATE_BLOCK_ID,
     DUE_ALERT_BLOCK_ID,
     EDIT_TITLE_BLOCK_ID,
@@ -370,6 +372,10 @@ from slack_bot.todos import (
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_BLOCKS = 50
+CONTINUATION_TOO_LARGE_MESSAGE = (
+    "Your draft is too large to carry through timezone setup. Nothing was "
+    "changed. Shorten it, then choose Set timezone again."
+)
 
 HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
@@ -516,6 +522,279 @@ async def _respond_private(respond, **payload) -> None:
     except ValueError:
         # A view-originated action may have no response_url; Home is refreshed separately.
         pass
+
+
+def _settings_continuation_view(
+    team: str,
+    user: str,
+    continuation: dict,
+) -> dict | None:
+    try:
+        return settings_modal_view(
+            team,
+            user,
+            continuation=continuation,
+        )
+    except ValueError:
+        return None
+
+
+def _settings_loading_view() -> dict:
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": "Setting up"},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "Saving your timezone and restoring your draft...",
+                },
+            }
+        ],
+    }
+
+
+def _settings_unavailable_view(title: str, message: str) -> dict:
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": title},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": message},
+            }
+        ],
+    }
+
+
+async def _notify_settings_continuation_issue(
+    client,
+    user: str,
+    respond,
+    text: str = CONTINUATION_TOO_LARGE_MESSAGE,
+) -> None:
+    if respond is not None:
+        await _respond_private(
+            respond,
+            response_type="ephemeral",
+            text=text,
+        )
+        return
+    if client is None:
+        return
+    try:
+        await client.chat_postMessage(channel=user, text=text)
+    except Exception:
+        pass
+
+
+def _modal_timezone_continuation(
+    view: object,
+    team: str,
+    user: str,
+) -> dict | None:
+    if not isinstance(view, dict):
+        return None
+    state = view.get("state")
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        return None
+    callback_id = view.get("callback_id")
+    raw_metadata = view.get("private_metadata")
+    if callback_id == MODAL_ADD_TODO:
+        metadata = parse_modal_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            return None
+        valid_list, list_id = submitted_list_id(view)
+        if not valid_list:
+            return None
+        due_date, due_time = submitted_due_fields(view)
+        continuation: dict = {
+            "route": "add",
+            "draft": {
+                "request_id": metadata["request_id"],
+                "title": submitted_modal_title(view),
+                "due_date": due_date,
+                "due_time": due_time,
+                "alert_enabled": submitted_due_alert_enabled(view),
+            },
+        }
+        if list_id is not None:
+            continuation["list_id"] = list_id
+        return continuation
+    if callback_id == MODAL_EDIT_TODO:
+        metadata = parse_task_modal_metadata(raw_metadata)
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
+            return None
+        fields = submitted_edit_fields(view)
+        draft = {
+            "title": fields["title"],
+            "body": fields["body"] or "",
+        }
+        if fields["status"]:
+            draft["status"] = fields["status"]
+        continuation = {
+            "route": "edit",
+            "draft": draft,
+            "task_id": metadata["task"],
+            "revision": metadata["revision"],
+            "page": metadata["page"],
+            "source": metadata["source"],
+            "filter": metadata["filter"],
+        }
+        if metadata.get("list_id") is not None:
+            continuation["list_id"] = metadata["list_id"]
+        return continuation
+    return None
+
+
+def _timezone_action_continuation(raw: object) -> dict:
+    default = {"route": "today", "draft": {}}
+    if not isinstance(raw, str) or not raw:
+        return default
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+    if not isinstance(payload, dict) or payload.get("route") != "today":
+        return default
+    candidate = {"route": "today", "draft": {}}
+    if "page" in payload:
+        candidate["page"] = payload["page"]
+    if "list_id" in payload:
+        candidate["list_id"] = payload["list_id"]
+    return candidate
+
+
+async def _build_settings_continuation_target(
+    client,
+    db: Database,
+    team: str,
+    user: str,
+    timezone: str,
+    continuation: dict,
+) -> dict | None:
+    route = continuation["route"]
+    draft = continuation["draft"]
+    if route == "today":
+        if client is not None:
+            await publish_home(
+                client,
+                db,
+                team,
+                user,
+                page=continuation.get("page", 0),
+                view_filter=VIEW_TODAY,
+                list_id=continuation.get("list_id"),
+            )
+        return None
+    if route == "add":
+        account_owner = await owner(db, team, user, create=False)
+        list_id = continuation.get("list_id")
+        valid_list, _selected = await _resolve_owned_list(
+            db,
+            account_owner,
+            list_id,
+        )
+        if not valid_list:
+            return _settings_unavailable_view(
+                "List unavailable",
+                (
+                    "Your timezone was saved, but the selected list is "
+                    "unavailable. No task was created. Reopen the task form "
+                    "from an available list."
+                ),
+            )
+        lists = await _personal_lists_for(db, account_owner)
+        return add_modal_view(
+            team,
+            user,
+            draft["request_id"],
+            timezone=timezone,
+            lists=lists,
+            selected_list_id=list_id,
+            draft=draft,
+        )
+    if route == "edit":
+        account_owner = await owner(db, team, user, create=False)
+        list_id = continuation.get("list_id")
+        valid_list, _selected = await _resolve_owned_list(
+            db,
+            account_owner,
+            list_id,
+        )
+        if not valid_list:
+            return _settings_unavailable_view(
+                "List unavailable",
+                (
+                    "Your timezone was saved, but the selected list is "
+                    "unavailable. No task changes were made. Reopen the task "
+                    "from an available list."
+                ),
+            )
+        row = None
+        if account_owner is not None:
+            row = await asyncio.to_thread(
+                owned_task,
+                db,
+                account_owner,
+                continuation["task_id"],
+                continuation["revision"],
+            )
+        if row is None:
+            return _settings_unavailable_view(
+                "Task unavailable",
+                (
+                    "Your timezone was saved, but this task changed or is "
+                    "unavailable. No task changes were made. Close this form "
+                    "and reopen the task from your list."
+                ),
+            )
+        item, _parent = row
+        return edit_modal_view(
+            team,
+            user,
+            item,
+            revision=continuation["revision"],
+            page=continuation.get("page", 0),
+            source=continuation.get("source", SOURCE_HOME),
+            view_filter=continuation.get("filter", VIEW_ALL),
+            timezone=timezone,
+            list_id=list_id,
+            draft=draft,
+        )
+    if route == "remind":
+        return create_reminder_modal_view(
+            team,
+            user,
+            draft["request_id"],
+            timezone,
+            title=draft.get("title", ""),
+            page=continuation.get("page", 0),
+        )
+    if route == "habit":
+        return create_habit_modal_view(
+            team,
+            user,
+            draft["request_id"],
+            continuation.get("page", 0),
+            name=draft.get("name", ""),
+            description=draft.get("description", ""),
+        )
+    return _settings_unavailable_view(
+        "Setup unavailable",
+        "This unfinished action is no longer available.",
+    )
 
 
 async def _notify_private(client, user: str, text: str) -> None:
@@ -2037,11 +2316,27 @@ def create_app(
             account_owner = await owner(db, team, user, create=False)
             zone = await _timezone_for(db, account_owner)
             if account_owner is None or zone is None:
-                await _respond_private(
-                    respond,
-                    response_type="ephemeral",
-                    text=TIMEZONE_REQUIRED_MESSAGE,
+                trigger = _trigger_id(command)
+                if client is None or trigger is None:
+                    await _respond_private(
+                        respond,
+                        response_type="ephemeral",
+                        text=TIMEZONE_REQUIRED_MESSAGE,
+                    )
+                    return
+                view = _settings_continuation_view(
+                    team,
+                    user,
+                    {"route": "today", "draft": {}},
                 )
+                if view is None:
+                    await _respond_private(
+                        respond,
+                        response_type="ephemeral",
+                        text=CONTINUATION_TOO_LARGE_MESSAGE,
+                    )
+                    return
+                await client.views_open(trigger_id=trigger, view=view)
                 return
             try:
                 rows, current_page, has_more = await asyncio.to_thread(
@@ -2084,17 +2379,41 @@ def create_app(
                     text="Private reminders are unavailable right now.",
                 )
                 return
-            zone = await _saved_zone_for(db, team, user)
-            if zone is None:
-                await _respond_private(
-                    respond,
-                    response_type="ephemeral",
-                    text=REMINDER_TIMEZONE_REQUIRED_MESSAGE,
-                )
-                return
-            trigger_id = command.get("trigger_id") if isinstance(command, dict) else None
+            trigger_id = (
+                command.get("trigger_id") if isinstance(command, dict) else None
+            )
             trigger = _trigger_id({"trigger_id": trigger_id})
             request_id = _slack_request_id(team, user, trigger_id)
+            zone = await _saved_zone_for(db, team, user)
+            if zone is None:
+                if client is None or trigger is None or request_id is None:
+                    await _respond_private(
+                        respond,
+                        response_type="ephemeral",
+                        text=REMINDER_TIMEZONE_REQUIRED_MESSAGE,
+                    )
+                    return
+                draft_title = " ".join((title or "").split()).strip()[:100]
+                view = _settings_continuation_view(
+                    team,
+                    user,
+                    {
+                        "route": "remind",
+                        "draft": {
+                            "request_id": request_id,
+                            "title": draft_title,
+                        },
+                    },
+                )
+                if view is None:
+                    await _respond_private(
+                        respond,
+                        response_type="ephemeral",
+                        text=CONTINUATION_TOO_LARGE_MESSAGE,
+                    )
+                    return
+                await client.views_open(trigger_id=trigger, view=view)
+                return
             if client is None or trigger is None or request_id is None:
                 await _respond_private(
                     respond,
@@ -2291,14 +2610,6 @@ def create_app(
                 text="Private reminders are unavailable right now.",
             )
             return
-        zone = await _saved_zone_for(db, team, user)
-        if zone is None:
-            await _respond_private(
-                respond,
-                response_type="ephemeral",
-                text=REMINDER_TIMEZONE_REQUIRED_MESSAGE,
-            )
-            return
         title = ""
         trigger_id = None
         if isinstance(shortcut, dict):
@@ -2310,6 +2621,36 @@ def create_app(
                     title = raw_title.strip()
         trigger = _trigger_id({"trigger_id": trigger_id})
         request_id = _slack_request_id(team, user, trigger_id)
+        zone = await _saved_zone_for(db, team, user)
+        if zone is None:
+            if client is None or trigger is None or request_id is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=REMINDER_TIMEZONE_REQUIRED_MESSAGE,
+                )
+                return
+            draft_title = " ".join((title or "").split()).strip()[:100]
+            view = _settings_continuation_view(
+                team,
+                user,
+                {
+                    "route": "remind",
+                    "draft": {
+                        "request_id": request_id,
+                        "title": draft_title,
+                    },
+                },
+            )
+            if view is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=CONTINUATION_TOO_LARGE_MESSAGE,
+                )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
+            return
         if client is None or trigger is None or request_id is None:
             await _respond_private(
                 respond,
@@ -2529,9 +2870,34 @@ def create_app(
         if due_date or due_time or alert_enabled:
             zone = await _saved_zone_for(db, team, user)
             if zone is None:
+                continuation: dict = {
+                    "route": "add",
+                    "draft": {
+                        "request_id": metadata["request_id"],
+                        "title": title,
+                        "due_date": due_date,
+                        "due_time": due_time,
+                        "alert_enabled": alert_enabled,
+                    },
+                }
+                if selected_list_id is not None:
+                    continuation["list_id"] = selected_list_id
+                timezone_view = _settings_continuation_view(
+                    team,
+                    user,
+                    continuation,
+                )
+                if timezone_view is None:
+                    await ack(
+                        response_action="errors",
+                        errors={
+                            DUE_DATE_BLOCK_ID: CONTINUATION_TOO_LARGE_MESSAGE
+                        },
+                    )
+                    return
                 await ack(
-                    response_action="errors",
-                    errors={DUE_DATE_BLOCK_ID: TIMEZONE_REQUIRED_MESSAGE},
+                    response_action="update",
+                    view=timezone_view,
                 )
                 return
             if due_date or due_time:
@@ -2555,7 +2921,7 @@ def create_app(
                     "recipient": user,
                     "due_at": due_at,
                 }
-        await ack()
+        await ack(response_action="clear")
         account_owner = await owner(db, team, user, create=True)
         try:
             await asyncio.to_thread(
@@ -2584,11 +2950,14 @@ def create_app(
         team, user = verified_slack_identity(context)
         raw_metadata = view.get("private_metadata") if isinstance(view, dict) else None
         metadata = parse_settings_modal_metadata(raw_metadata)
-        if metadata is None or metadata != (team, user):
+        if (
+            metadata is None
+            or metadata["team"] != team
+            or metadata["user"] != user
+        ):
             await ack()
             return
         raw_timezone = submitted_timezone(view).strip()
-        assignment_dm = submitted_assignment_dm(view)
         resolved = resolve_timezone(raw_timezone)
         if resolved is None:
             await ack(
@@ -2596,19 +2965,90 @@ def create_app(
                 errors={SETTINGS_TIMEZONE_BLOCK_ID: SETTINGS_TIMEZONE_ERROR},
             )
             return
-        await ack()
+        continuation = metadata["continuation"]
+        if continuation is None:
+            assignment_dm = submitted_assignment_dm(view)
+            await ack()
+            if db is None:
+                return
+            account_owner = await owner(db, team, user, create=True)
+            try:
+                await asyncio.to_thread(
+                    save_personal_settings,
+                    db,
+                    account_owner,
+                    resolved,
+                    assignment_dm,
+                )
+            except (TodoValidationError, ValueError):
+                return
+            try:
+                await asyncio.to_thread(
+                    slack_delivery.repair_habit_jobs,
+                    db,
+                    now=slack_delivery.current_utc(),
+                )
+            except Exception:
+                pass
+            if client is not None:
+                await publish_home(client, db, team, user)
+            return
+
+        route = continuation["route"]
+        view_id = view.get("id") if isinstance(view, dict) else None
+        loading_update = (
+            route != "today"
+            and client is not None
+            and isinstance(view_id, str)
+            and bool(view_id)
+        )
+        if loading_update:
+            await ack(response_action="update", view=_settings_loading_view())
+        elif route == "today":
+            await ack()
         if db is None:
+            if loading_update:
+                await client.views_update(
+                    view_id=view_id,
+                    view=_settings_unavailable_view(
+                        "Setup unavailable",
+                        "Personal settings are unavailable right now.",
+                    ),
+                )
+            elif route != "today":
+                await ack()
             return
         account_owner = await owner(db, team, user, create=True)
         try:
             await asyncio.to_thread(
-                save_personal_settings,
+                save_timezone,
                 db,
                 account_owner,
                 resolved,
-                assignment_dm,
             )
         except (TodoValidationError, ValueError):
+            if loading_update:
+                await client.views_update(
+                    view_id=view_id,
+                    view=_settings_unavailable_view(
+                        "Timezone not saved",
+                        "Could not save your timezone. Try `/pbot settings` again.",
+                    ),
+                )
+            elif route != "today":
+                await ack(
+                    response_action="errors",
+                    errors={
+                        SETTINGS_TIMEZONE_BLOCK_ID: (
+                            "Could not save your timezone. Try again."
+                        )
+                    },
+                )
+            elif client is not None:
+                await client.chat_postMessage(
+                    channel=user,
+                    text="Could not save your timezone. Try `/pbot settings` again.",
+                )
             return
         try:
             await asyncio.to_thread(
@@ -2618,8 +3058,34 @@ def create_app(
             )
         except Exception:
             pass
-        if client is not None:
-            await publish_home(client, db, team, user)
+        if route == "today":
+            if client is not None:
+                await _build_settings_continuation_target(
+                    client,
+                    db,
+                    team,
+                    user,
+                    resolved,
+                    continuation,
+                )
+            return
+        target = await _build_settings_continuation_target(
+            client,
+            db,
+            team,
+            user,
+            resolved,
+            continuation,
+        )
+        if target is None:
+            target = _settings_unavailable_view(
+                "Setup unavailable",
+                "This unfinished action is no longer available.",
+            )
+        if loading_update:
+            await client.views_update(view_id=view_id, view=target)
+        else:
+            await ack(response_action="update", view=target)
 
     @app.view(MODAL_EDIT_TODO)
     async def handle_edit_modal_submit(ack, view, context, client=None) -> None:
@@ -2734,7 +3200,7 @@ def create_app(
                     "recipient": user,
                     "due_at": due_at,
                 }
-        await ack()
+        await ack(response_action="clear")
         try:
             await asyncio.to_thread(
                 edit_personal_task,
@@ -3329,6 +3795,91 @@ def create_app(
             view_filter,
             list_id=list_id,
         )
+
+    @app.action(ACTION_OPEN_TIMEZONE_SETUP)
+    async def handle_open_timezone_setup(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        await ack()
+        if client is None:
+            await _notify_settings_continuation_issue(
+                client,
+                user,
+                respond,
+                "Time zone setup is unavailable right now.",
+            )
+            return
+        trigger = _trigger_id(body)
+        if trigger is None:
+            await _notify_settings_continuation_issue(
+                client,
+                user,
+                respond,
+                "Couldn't open time zone setup. Try again.",
+            )
+            return
+        view = body.get("view") if isinstance(body, dict) else None
+        container = body.get("container") if isinstance(body, dict) else None
+        from_modal = (
+            isinstance(container, dict)
+            and container.get("type") == "view"
+            and isinstance(view, dict)
+            and view.get("type") == "modal"
+        )
+        if from_modal:
+            continuation = _modal_timezone_continuation(view, team, user)
+            if continuation is None:
+                await _notify_settings_continuation_issue(
+                    client,
+                    user,
+                    respond,
+                    (
+                        "Couldn't preserve this draft for time zone setup. "
+                        "Nothing was changed."
+                    ),
+                )
+                return
+            settings_view = _settings_continuation_view(
+                team,
+                user,
+                continuation,
+            )
+            if settings_view is None:
+                await _notify_settings_continuation_issue(
+                    client,
+                    user,
+                    respond,
+                )
+                return
+            await client.views_push(trigger_id=trigger, view=settings_view)
+            return
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        continuation = _timezone_action_continuation(raw_value)
+        settings_view = _settings_continuation_view(
+            team,
+            user,
+            continuation,
+        )
+        if settings_view is None:
+            settings_view = _settings_continuation_view(
+                team,
+                user,
+                {"route": "today", "draft": {}},
+            )
+        if settings_view is None:
+            await _notify_settings_continuation_issue(
+                client,
+                user,
+                respond,
+            )
+            return
+        await client.views_open(trigger_id=trigger, view=settings_view)
 
     @app.options(LIST_ACTION_ID)
     async def handle_add_list_options(ack, body, context) -> None:

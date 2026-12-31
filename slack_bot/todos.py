@@ -84,6 +84,7 @@ ACTION_FILTER_OVERDUE = "filter_overdue_personal_todos"
 ACTION_FILTER_COMPLETED = "filter_completed_personal_todos"
 ACTION_FILTER_HISTORY = "filter_history_personal_todos"
 ACTION_FILTER_LIST = "filter_personal_todos_by_list"
+ACTION_OPEN_TIMEZONE_SETUP = "open_timezone_setup"
 SOURCE_HOME = "home"
 SOURCE_LIST = "list"
 VIEW_ALL = "all"
@@ -646,6 +647,21 @@ def filter_action_value(
     )
 
 
+def timezone_setup_action_value(
+    *,
+    page: int = 0,
+    list_id: str | None = None,
+) -> str:
+    payload: dict = {
+        "route": VIEW_TODAY,
+        "draft": {},
+        "page": normalize_page(page),
+    }
+    if list_id is not None and ObjectId.is_valid(list_id):
+        payload["list_id"] = list_id
+    return _action_value(payload)
+
+
 def _parse_action_value(
     raw: object,
     *,
@@ -938,6 +954,21 @@ def todo_blocks(
                 },
             }
         )
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    _button(
+                        "Set timezone",
+                        ACTION_OPEN_TIMEZONE_SETUP,
+                        timezone_setup_action_value(
+                            page=page,
+                            list_id=selected_list_id,
+                        ),
+                    )
+                ],
+            }
+        )
     elif not rows:
         empty_messages = {
             VIEW_ALL: "No open personal tasks yet.",
@@ -1222,6 +1253,7 @@ def edit_modal_view(
     view_filter: str,
     timezone: str | None = None,
     list_id: str | None = None,
+    draft: dict | None = None,
 ) -> dict:
     zone_name = normalize_timezone(timezone) if isinstance(timezone, str) else None
     due_date, due_time = (
@@ -1231,6 +1263,14 @@ def edit_modal_view(
     )
     status = item.get("status") if item.get("status") in STATUS_LABELS else "todo"
     notes = item.get("body") if isinstance(item.get("body"), str) else ""
+    title_value = str(item.get("title") or "")
+    if isinstance(draft, dict):
+        if isinstance(draft.get("title"), str):
+            title_value = draft["title"]
+        if isinstance(draft.get("body"), str):
+            notes = draft["body"]
+        if draft.get("status") in STATUS_LABELS:
+            status = draft["status"]
     alert = item.get("slack_due_alert")
     alert_enabled = isinstance(alert, dict) and alert.get("enabled") is True
 
@@ -1241,8 +1281,8 @@ def edit_modal_view(
         "max_length": MAX_TITLE_LENGTH,
         "placeholder": {"type": "plain_text", "text": "What needs doing?"},
     }
-    if item.get("title"):
-        title_element["initial_value"] = str(item["title"])
+    if title_value:
+        title_element["initial_value"] = title_value
     notes_element = {
         "type": "plain_text_input",
         "action_id": NOTES_ACTION_ID,
@@ -1284,10 +1324,23 @@ def edit_modal_view(
                 "text": {
                     "type": "mrkdwn",
                     "text": (
-                        f"{TIMEZONE_REQUIRED_MESSAGE} Any existing due date or "
-                        "alert will be kept unchanged."
+                        "Set your timezone to add or change local due dates and "
+                        "alerts. Text and status edits can still be saved, and "
+                        "any existing due date or alert will be kept unchanged."
                     ),
                 },
+            }
+        )
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    _button(
+                        "Set timezone",
+                        ACTION_OPEN_TIMEZONE_SETUP,
+                        "edit",
+                    )
+                ],
             }
         )
     else:
@@ -1530,9 +1583,13 @@ def add_modal_view(
     *,
     lists: list[dict] | None = None,
     selected_list_id: str | None = None,
+    draft: dict | None = None,
 ) -> dict:
-    preview = " ".join((title or "").splitlines()).strip()
-    preview = preview[:MAX_TITLE_LENGTH]
+    if isinstance(draft, dict) and isinstance(draft.get("title"), str):
+        preview = draft["title"]
+    else:
+        preview = " ".join((title or "").splitlines()).strip()
+        preview = preview[:MAX_TITLE_LENGTH]
     element = {
         "type": "plain_text_input",
         "action_id": TITLE_ACTION_ID,
@@ -1555,8 +1612,27 @@ def add_modal_view(
         "timezone": picker_zone,
         "placeholder": {"type": "plain_text", "text": "Optional due time"},
     }
+    draft_due_date = (
+        draft.get("due_date")
+        if isinstance(draft, dict) and isinstance(draft.get("due_date"), str)
+        else ""
+    )
+    draft_due_time = (
+        draft.get("due_time")
+        if isinstance(draft, dict) and isinstance(draft.get("due_time"), str)
+        else ""
+    )
+    draft_alert_enabled = (
+        draft.get("alert_enabled") is True if isinstance(draft, dict) else False
+    )
+    if draft_due_date:
+        due_date_input["initial_date"] = draft_due_date
+    if draft_due_time:
+        due_time_input["initial_time"] = draft_due_time
     timezone_text = (
-        f"Saved timezone: *{zone}*." if zone else "Set your timezone with `/pbot settings` before adding a due alert."
+        f"Saved timezone: *{zone}*."
+        if zone
+        else "Set your timezone before adding a due date or alert. You can still save this task without one."
     )
     list_block = None
     if lists is not None:
@@ -1632,18 +1708,33 @@ def add_modal_view(
     ]
     if list_block is not None:
         blocks.append(list_block)
+    blocks.append(
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    f"{timezone_text} Optional due alerts arrive only in "
+                    "your private Slack direct messages."
+                ),
+            },
+        }
+    )
+    if zone is None:
+        blocks.append(
+            {
+                "type": "actions",
+                "elements": [
+                    _button(
+                        "Set timezone",
+                        ACTION_OPEN_TIMEZONE_SETUP,
+                        "add",
+                    )
+                ],
+            }
+        )
     blocks.extend(
         [
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        f"{timezone_text} Optional due alerts arrive only in "
-                        "your private Slack direct messages."
-                    ),
-                },
-            },
             {
                 "type": "input",
                 "block_id": DUE_DATE_BLOCK_ID,
@@ -1683,6 +1774,21 @@ def add_modal_view(
                             "value": DUE_ALERT_VALUE,
                         }
                     ],
+                    **(
+                        {
+                            "initial_options": [
+                                {
+                                    "text": {
+                                        "type": "plain_text",
+                                        "text": DUE_ALERT_LABEL,
+                                    },
+                                    "value": DUE_ALERT_VALUE,
+                                }
+                            ]
+                        }
+                        if draft_alert_enabled
+                        else {}
+                    ),
                 },
             },
         ]
