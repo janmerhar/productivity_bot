@@ -6,6 +6,8 @@ from datetime import date
 from bson import ObjectId
 
 ACTION_OPEN_NOTIFICATION = "open_slack_notification"
+ACTION_HABIT_DM_COMPLETE = "complete_slack_habit_notification"
+ACTION_HABIT_DM_SKIP = "skip_slack_habit_notification"
 NOTIFICATION_KINDS = ("todo", "reminder", "habit")
 OBJECT_ID_KINDS = ("todo", "reminder", "habit")
 MAX_NOTIFICATION_ACTION_LENGTH = 1000

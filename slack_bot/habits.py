@@ -14,6 +14,12 @@ from pymongo.errors import DuplicateKeyError
 from schemas.habits import HabitChanges, HabitCompletion, HabitCreate
 from services.reminder_schedule import next_occurrence
 from services.timezone_settings import normalize_timezone
+from slack_bot.notifications import (
+    ACTION_HABIT_DM_COMPLETE,
+    ACTION_HABIT_DM_SKIP,
+    ACTION_OPEN_NOTIFICATION,
+    notification_action_value,
+)
 
 PAGE_SIZE = 5
 MAX_PAGE = 10_000
@@ -605,6 +611,7 @@ def habit_action_value(
     *,
     day: str | None = None,
     mode: str | None = None,
+    surface: str | None = None,
 ) -> str:
     payload = {
         "team": team,
@@ -615,6 +622,8 @@ def habit_action_value(
         payload.update({"habit": habit_id, "revision": revision})
     if day is not None and mode is not None:
         payload.update({"day": day, "mode": mode})
+    if surface == "list":
+        payload["surface"] = "list"
     return _action_value(payload)
 
 
@@ -685,11 +694,14 @@ def parse_mark_action(raw: object) -> dict | None:
         or mode not in ("complete", "skip", "incomplete")
     ):
         return None
+    surface = payload.get("surface")
+    if surface not in (None, "list"):
+        return None
     try:
         parsed_day = date.fromisoformat(day)
     except ValueError:
         return None
-    parsed.update({"day": parsed_day, "mode": mode})
+    parsed.update({"day": parsed_day, "mode": mode, "surface": surface})
     return parsed
 
 
@@ -785,6 +797,14 @@ def _escape(value: object) -> str:
     return html.escape(str(value or ""), quote=False)
 
 
+def _status_label(status: str | None) -> str:
+    if status == "complete":
+        return "Complete"
+    if status == "skip":
+        return "Skipped"
+    return "Not marked"
+
+
 def habit_list_blocks(
     habits: list[dict],
     *,
@@ -793,7 +813,17 @@ def habit_list_blocks(
     page: int,
     has_more: bool,
     home: bool = False,
+    timezone: str | None = None,
+    today: date | None = None,
 ) -> list[dict]:
+    zone_name = normalize_timezone(timezone) if isinstance(timezone, str) else None
+    clock_day = (
+        today
+        if zone_name is not None
+        and isinstance(today, date)
+        and not isinstance(today, datetime)
+        else None
+    )
     where = "private home" if home else "private habits"
     blocks: list[dict] = [
         {
@@ -837,8 +867,61 @@ def habit_list_blocks(
         detail = f"*{name}*"
         if description:
             detail += f"\n{_escape(description)[:500]}"
+        status = (
+            status_on_date(habit, clock_day, zone_name)
+            if clock_day is not None and zone_name is not None
+            else None
+        )
+        if clock_day is not None:
+            detail += f"\nToday: {_status_label(status)}"
         action_value = habit_action_value(
             team, user, habit_id, revision, page
+        )
+        elements = [_button("Show", ACTION_SHOW_HABIT, action_value)]
+        if clock_day is not None:
+            elements.extend(
+                [
+                    _button(
+                        "Complete",
+                        ACTION_MARK_HABIT,
+                        habit_action_value(
+                            team,
+                            user,
+                            habit_id,
+                            revision,
+                            page,
+                            day=clock_day.isoformat(),
+                            mode="complete",
+                            surface="list",
+                        ),
+                        style="primary",
+                    ),
+                    _button(
+                        "Skip",
+                        ACTION_MARK_HABIT,
+                        habit_action_value(
+                            team,
+                            user,
+                            habit_id,
+                            revision,
+                            page,
+                            day=clock_day.isoformat(),
+                            mode="skip",
+                            surface="list",
+                        ),
+                    ),
+                ]
+            )
+        elements.extend(
+            [
+                _button("Edit", ACTION_EDIT_HABIT, action_value),
+                _button(
+                    "Delete",
+                    ACTION_DELETE_HABIT,
+                    action_value,
+                    style="danger",
+                ),
+            ]
         )
         blocks.append(
             {
@@ -849,16 +932,7 @@ def habit_list_blocks(
         blocks.append(
             {
                 "type": "actions",
-                "elements": [
-                    _button("Show", ACTION_SHOW_HABIT, action_value),
-                    _button("Edit", ACTION_EDIT_HABIT, action_value),
-                    _button(
-                        "Delete",
-                        ACTION_DELETE_HABIT,
-                        action_value,
-                        style="danger",
-                    ),
-                ],
+                "elements": elements,
             }
         )
     page_buttons = []
@@ -880,16 +954,19 @@ def habit_list_blocks(
         )
     if page_buttons:
         blocks.append({"type": "actions", "elements": page_buttons})
+    context_text = (
+        "Use `/pbot habits` to reopen this list or "
+        "`/pbot help` for commands."
+    )
+    if clock_day is None:
+        context_text += f"\n{TIMEZONE_REQUIRED_MESSAGE}"
     blocks.append(
         {
             "type": "context",
             "elements": [
                 {
                     "type": "mrkdwn",
-                    "text": (
-                        "Use `/pbot habits` to reopen this list or "
-                        "`/pbot help` for commands."
-                    ),
+                    "text": context_text,
                 }
             ],
         }
@@ -1009,6 +1086,65 @@ def habit_detail_blocks(
     return blocks
 
 
+def habit_checkin_blocks(
+    habit: dict,
+    *,
+    team: str,
+    user: str,
+    prompted_day: date,
+    timezone: str,
+    today: date | None = None,
+) -> tuple[str, list[dict]]:
+    habit_id = str(habit["_id"])
+    revision = _doc_revision(habit)
+    name = _escape(habit.get("name") or "Habit")
+    status = status_on_date(habit, prompted_day, timezone)
+    label = _status_label(status)
+    late = (
+        today is not None
+        and prompted_day < today
+    )
+    text = (
+        f"Habit check-in for {prompted_day.isoformat()}: {name}\n"
+        f"Status: {label}."
+    )
+    lines = [
+        f"*Habit check-in for {prompted_day.isoformat()}:* {name}",
+        f"Status: {label}.",
+    ]
+    if late:
+        text += f" Late prompt: local date is {today.isoformat()}."
+        lines.append(f"Late prompt: local date is {today.isoformat()}.")
+    value = notification_action_value(
+        "habit",
+        team,
+        user,
+        habit_id,
+        occurrence=prompted_day.isoformat(),
+        revision=revision,
+    )
+    blocks = [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "\n".join(lines)},
+        },
+        {
+            "type": "actions",
+            "elements": [
+                _button(
+                    "Complete",
+                    ACTION_HABIT_DM_COMPLETE,
+                    value,
+                    style="primary",
+                ),
+                _button("Skip", ACTION_HABIT_DM_SKIP, value),
+                _button("Open habit", ACTION_OPEN_NOTIFICATION, value),
+            ],
+        },
+    ]
+    return text, blocks
+
+
 def create_habit_modal_view(
     team: str,
     user: str,
@@ -1017,6 +1153,8 @@ def create_habit_modal_view(
     *,
     name: str = "",
     description: str = "",
+    reminder_time: str = "",
+    timezone: str | None = None,
 ) -> dict:
     name_element: dict = {
         "type": "plain_text_input",
@@ -1034,6 +1172,19 @@ def create_habit_modal_view(
     }
     if description:
         desc_element["initial_value"] = description
+    reminder_element: dict = {
+        "type": "plain_text_input",
+        "action_id": REMINDER_ACTION_ID,
+        "max_length": 5,
+        "placeholder": {"type": "plain_text", "text": "08:30"},
+    }
+    if reminder_time:
+        reminder_element["initial_value"] = reminder_time
+    reminder_hint = (
+        f"Optional daily 24-hour HH:MM in {timezone}."
+        if timezone
+        else "Optional daily 24-hour HH:MM. Set `/pbot settings` first."
+    )
     return {
         "type": "modal",
         "callback_id": MODAL_CREATE_HABIT,
@@ -1056,6 +1207,14 @@ def create_habit_modal_view(
                 "label": {"type": "plain_text", "text": "Description"},
                 "optional": True,
                 "element": desc_element,
+            },
+            {
+                "type": "input",
+                "block_id": REMINDER_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Daily reminder"},
+                "hint": {"type": "plain_text", "text": reminder_hint},
+                "optional": True,
+                "element": reminder_element,
             },
         ],
     }

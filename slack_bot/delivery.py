@@ -1640,15 +1640,21 @@ def _habit_payload(db: Database, job: dict, stamp: datetime) -> dict:
         }
     if scheduled > stamp:
         return {"action": "wait", "scheduled_at": scheduled}
-    name = _escape(habit.get("name") or "Habit")
+    local_today = stamp.astimezone(ZoneInfo(zone_name)).date()
+    text, blocks = slack_habits.habit_checkin_blocks(
+        habit,
+        team=team,
+        user=recipient,
+        prompted_day=local_date,
+        timezone=zone_name,
+        today=local_today,
+    )
     return {
         "action": "send",
         "payload": {
             "channel": recipient,
-            "text": (
-                f"Habit check-in: {name}\n"
-                "Open App Home to mark Complete or Skip."
-            ),
+            "text": text,
+            "blocks": blocks,
             "unfurl_links": False,
             "unfurl_media": False,
         },
