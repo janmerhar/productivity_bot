@@ -24,6 +24,10 @@ from services.reminder_schedule import (
 )
 from services.timezone_settings import normalize_timezone
 from services.todo_service import get_personal
+from slack_bot.notifications import (
+    ACTION_OPEN_NOTIFICATION,
+    notification_action_value,
+)
 from slack_bot.policy import can_share as _can_share_policy, load_policy
 
 logger = logging.getLogger(__name__)
@@ -42,6 +46,7 @@ DOWNTIME_GRACE = timedelta(seconds=60)
 UNKNOWN_DELIVERY_WARNING = (
     "Delivery outcome unknown. Check your Slack DMs before resending."
 )
+REMINDER_STATUS_FILTERS = ("all", "active", "paused", "finished")
 
 
 class SlackReminderError(ValueError):
@@ -50,6 +55,12 @@ class SlackReminderError(ValueError):
 
 def current_utc() -> datetime:
     return datetime.now(UTC)
+
+
+def normalize_reminder_status_filter(value: object) -> str:
+    if isinstance(value, str) and value in REMINDER_STATUS_FILTERS:
+        return value
+    return "all"
 
 
 def occurrence_key(value: datetime) -> str:
@@ -265,9 +276,18 @@ def list_standalone_reminders(
     account: ObjectId,
     recipient: str,
     page: int = 0,
+    *,
+    status_filter: str = "all",
 ) -> tuple[list[dict], int, bool]:
     current = page if type(page) is int and page >= 0 else 0
     query = _reminder_query(team, account, recipient)
+    selected_filter = normalize_reminder_status_filter(status_filter)
+    if selected_filter == "active":
+        query["status"] = {"$in": ["active", "leased"]}
+    elif selected_filter == "paused":
+        query["status"] = "paused"
+    elif selected_filter == "finished":
+        query["status"] = {"$in": ["delivered", "expired", "cancelled"]}
     rows = list(
         db.slack_jobs.find(query)
         .sort([("created_at", -1), ("_id", -1)])
@@ -1444,11 +1464,44 @@ def _reminder_payload(
         return {"action": "reschedule", "future": future}
     if scheduled > stamp:
         return {"action": "wait", "scheduled_at": scheduled}
+    title = _escape(job.get("title"))
+    action_value = notification_action_value(
+        "reminder",
+        job["team"],
+        job["recipient"],
+        str(job["_id"]),
+    )
     return {
         "action": "send",
         "payload": {
             "channel": job["recipient"],
-            "text": f"Reminder: {_escape(job.get('title'))}",
+            "text": (
+                f"Reminder: {title}\n"
+                "Open reminder to view its current details."
+            ),
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*Reminder:* {title}",
+                    },
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Open reminder",
+                            },
+                            "action_id": ACTION_OPEN_NOTIFICATION,
+                            "value": action_value,
+                        }
+                    ],
+                },
+            ],
             "unfurl_links": False,
             "unfurl_media": False,
         },
@@ -1482,11 +1535,44 @@ def _todo_payload(db: Database, job: dict, stamp: datetime) -> dict:
         return {"action": "cancel"}
     if due > stamp:
         return {"action": "wait", "scheduled_at": due}
+    title = _escape(todo.get("title") or "Task")
+    action_value = notification_action_value(
+        "todo",
+        team,
+        recipient,
+        str(todo["_id"]),
+    )
     return {
         "action": "send",
         "payload": {
             "channel": recipient,
-            "text": f"Task due: {_escape(todo.get('title') or 'Task')}",
+            "text": (
+                f"Task due: {title}\n"
+                "Open task to view its current details."
+            ),
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*Task due:* {title}",
+                    },
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Open task",
+                            },
+                            "action_id": ACTION_OPEN_NOTIFICATION,
+                            "value": action_value,
+                        }
+                    ],
+                },
+            ],
             "unfurl_links": False,
             "unfurl_media": False,
         },
@@ -1554,15 +1640,21 @@ def _habit_payload(db: Database, job: dict, stamp: datetime) -> dict:
         }
     if scheduled > stamp:
         return {"action": "wait", "scheduled_at": scheduled}
-    name = _escape(habit.get("name") or "Habit")
+    local_today = stamp.astimezone(ZoneInfo(zone_name)).date()
+    text, blocks = slack_habits.habit_checkin_blocks(
+        habit,
+        team=team,
+        user=recipient,
+        prompted_day=local_date,
+        timezone=zone_name,
+        today=local_today,
+    )
     return {
         "action": "send",
         "payload": {
             "channel": recipient,
-            "text": (
-                f"Habit check-in: {name}\n"
-                "Open App Home to mark Complete or Skip."
-            ),
+            "text": text,
+            "blocks": blocks,
             "unfurl_links": False,
             "unfurl_media": False,
         },

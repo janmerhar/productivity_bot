@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 from pymongo import ReturnDocument
@@ -19,7 +20,9 @@ from slack_bot.habits import (
     habit_list_blocks,
     list_habits as list_private_habits,
     normalize_page as normalize_habit_page,
+    parse_reminder_time,
 )
+from slack_bot import delivery as slack_delivery
 from slack_bot.identity import owner
 from slack_bot.policy import (
     ACTION_WORKSPACE_SETTINGS,
@@ -281,7 +284,7 @@ def _parse_settings_continuation(raw: object) -> dict | None:
         "add": {"request_id", "title", "due_date", "due_time", "alert_enabled"},
         "edit": {"title", "body", "status"},
         "remind": {"request_id", "title"},
-        "habit": {"request_id", "name", "description"},
+        "habit": {"request_id", "name", "description", "reminder_time"},
     }[route]
     context_keys = {
         "today": {"page", "list_id"},
@@ -332,6 +335,14 @@ def _parse_settings_continuation(raw: object) -> dict | None:
         elif key == "due_time":
             if not isinstance(value, str) or len(value) > 5:
                 return None
+        elif key == "reminder_time":
+            if not isinstance(value, str) or len(value) > 5:
+                return None
+            try:
+                parsed_reminder = parse_reminder_time(value)
+            except ValueError:
+                return None
+            value = parsed_reminder or ""
         elif key == "alert_enabled":
             if type(value) is not bool:
                 return None
@@ -652,6 +663,8 @@ async def _publish_habits_home(
     current_page = normalize_habit_page(habit_page)
     has_more = False
     detail: dict | None = None
+    zone = None
+    today = None
     if owner_id is not None:
         if habit_id:
             detail = await asyncio.to_thread(
@@ -661,14 +674,20 @@ async def _publish_habits_home(
             habits, current_page, has_more = await asyncio.to_thread(
                 list_private_habits, db, owner_id, current_page
             )
-    if detail is not None:
         zone = await asyncio.to_thread(saved_timezone, db, owner_id)
+        if zone is not None:
+            stamp = slack_delivery.current_utc()
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            today = stamp.astimezone(ZoneInfo(zone)).date()
+    if detail is not None:
         blocks = habit_detail_blocks(
             detail,
             team=team,
             user=user,
             page=current_page,
             timezone=zone,
+            today=today,
         )
     else:
         blocks = habit_list_blocks(
@@ -678,6 +697,8 @@ async def _publish_habits_home(
             page=current_page,
             has_more=has_more,
             home=True,
+            timezone=zone,
+            today=today,
         )
     is_admin = await is_workspace_admin(client, team, user)
     blocks.extend(home_navigation_blocks(VIEW_HABITS, is_admin=is_admin))
