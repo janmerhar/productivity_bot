@@ -16,6 +16,7 @@ from pymongo.errors import DuplicateKeyError
 from services.reminder_schedule import stored_utc
 from services.todo_service import get_personal
 from services.timezone_settings import normalize_timezone
+from slack_bot.buttons import button as _button
 from slack_bot.habits import saved_timezone
 from slack_bot.todos import escape_slack_text
 
@@ -1380,29 +1381,26 @@ def timer_blocks(
             {
                 "type": "actions",
                 "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Start focus"},
-                        "action_id": ACTION_START_TIMER,
-                        "value": timer_action_value(
+                    _button(
+                        "Start focus",
+                        ACTION_START_TIMER,
+                        timer_action_value(
                             team, user, timer, mode="focus"
                         ),
-                        "style": "primary",
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Start break"},
-                        "action_id": ACTION_START_TIMER,
-                        "value": timer_action_value(
+                        style="primary",
+                    ),
+                    _button(
+                        "Start break",
+                        ACTION_START_TIMER,
+                        timer_action_value(
                             team, user, timer, mode="break"
                         ),
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Refresh"},
-                        "action_id": ACTION_TIMER_REFRESH,
-                        "value": timer_action_value(team, user, timer),
-                    },
+                    ),
+                    _button(
+                        "Refresh",
+                        ACTION_TIMER_REFRESH,
+                        timer_action_value(team, user, timer),
+                    ),
                 ],
             }
         )
@@ -1449,36 +1447,20 @@ def timer_blocks(
     if state == "running":
         elements.extend(
             [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Pause"},
-                    "action_id": ACTION_PAUSE_TIMER,
-                    "value": action_value,
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Extend +5"},
-                    "action_id": ACTION_EXTEND_TIMER,
-                    "value": action_value,
-                },
+                _button("Pause", ACTION_PAUSE_TIMER, action_value),
+                _button("Extend +5", ACTION_EXTEND_TIMER, action_value),
             ]
         )
     elif state == "paused":
         elements.extend(
             [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Resume"},
-                    "action_id": ACTION_RESUME_TIMER,
-                    "value": action_value,
-                    "style": "primary",
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Extend +5"},
-                    "action_id": ACTION_EXTEND_TIMER,
-                    "value": action_value,
-                },
+                _button(
+                    "Resume",
+                    ACTION_RESUME_TIMER,
+                    action_value,
+                    style="primary",
+                ),
+                _button("Extend +5", ACTION_EXTEND_TIMER, action_value),
             ]
         )
     elif state == "completed":
@@ -1486,69 +1468,50 @@ def timer_blocks(
         next_mode = "break" if completed_mode == "focus" else "focus"
         next_label = "Start break" if next_mode == "break" else "Start focus"
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": next_label},
-                "action_id": ACTION_NEXT_PHASE_TIMER,
-                "value": action_value,
-                "style": "primary",
-            }
+            _button(
+                next_label,
+                ACTION_NEXT_PHASE_TIMER,
+                action_value,
+                style="primary",
+            )
         )
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Restart"},
-                "action_id": ACTION_RESTART_TIMER,
-                "value": action_value,
-            }
+            _button("Restart", ACTION_RESTART_TIMER, action_value)
         )
     if state == "stopped":
         elements.extend(
             [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Start focus"},
-                    "action_id": ACTION_START_TIMER,
-                    "value": timer_action_value(
+                _button(
+                    "Start focus",
+                    ACTION_START_TIMER,
+                    timer_action_value(
                         team, user, timer, mode="focus"
                     ),
-                    "style": "primary",
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Start break"},
-                    "action_id": ACTION_START_TIMER,
-                    "value": timer_action_value(
+                    style="primary",
+                ),
+                _button(
+                    "Start break",
+                    ACTION_START_TIMER,
+                    timer_action_value(
                         team, user, timer, mode="break"
                     ),
-                },
+                ),
             ]
         )
     if state in ("running", "paused"):
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Auto-cycle"},
-                "action_id": ACTION_AUTO_CYCLE_TIMER,
-                "value": action_value,
-            }
+            _button("Auto-cycle", ACTION_AUTO_CYCLE_TIMER, action_value)
         )
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Stop"},
-                "action_id": ACTION_STOP_TIMER,
-                "value": action_value,
-                "style": "danger",
-            }
+            _button(
+                "Stop",
+                ACTION_STOP_TIMER,
+                action_value,
+                style="danger",
+            )
         )
     elements.append(
-        {
-            "type": "button",
-            "text": {"type": "plain_text", "text": "Refresh"},
-            "action_id": ACTION_TIMER_REFRESH,
-            "value": action_value,
-        }
+        _button("Refresh", ACTION_TIMER_REFRESH, action_value)
     )
     if elements:
         blocks.append({"type": "actions", "elements": elements[:5]})
@@ -1560,15 +1523,11 @@ def timer_blocks(
             {
                 "type": "actions",
                 "elements": [
-                    {
-                        "type": "button",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "Return to task",
-                        },
-                        "action_id": ACTION_RETURN_TO_TASK_TIMER,
-                        "value": action_value,
-                    }
+                    _button(
+                        "Return to task",
+                        ACTION_RETURN_TO_TASK_TIMER,
+                        action_value,
+                    )
                 ],
             }
         )

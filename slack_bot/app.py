@@ -28,6 +28,7 @@ from services.todo_service import (
     personal_lists,
 )
 from slack_bot import delivery as slack_delivery
+from slack_bot.buttons import button as _button
 from slack_bot.delivery import (
     REQUEST_TIMEOUT_SECONDS,
     SlackReminderError,
@@ -1235,18 +1236,14 @@ def _shared_recovery_blocks(channel: str) -> list[dict]:
         {
             "type": "actions",
             "elements": [
-                {
-                    "type": "button",
-                    "text": {
-                        "type": "plain_text",
-                        "text": "Open shared lists",
-                    },
-                    "action_id": ACTION_SHARED_OPEN,
-                    "value": json.dumps(
+                _button(
+                    "Open shared lists",
+                    ACTION_SHARED_OPEN,
+                    json.dumps(
                         {"channel": channel, "page": 0},
                         separators=(",", ":"),
                     ),
-                }
+                )
             ],
         },
     ]

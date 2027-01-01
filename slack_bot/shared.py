@@ -15,6 +15,7 @@ from pymongo.errors import DuplicateKeyError
 
 from services.todo_deadlines import parse_deadline, validate_due_date
 from services.timezone_settings import normalize_timezone
+from slack_bot.buttons import button as _button
 from slack_bot.lists import (
     LIST_NAME_ACTION_ID,
     LIST_NAME_BLOCK_ID,
@@ -722,24 +723,6 @@ def _task_action_value(
         separators=(",", ":"),
         sort_keys=True,
     )
-
-
-def _button(
-    text: str,
-    action_id: str,
-    value: str,
-    *,
-    style: str | None = None,
-) -> dict:
-    button = {
-        "type": "button",
-        "text": {"type": "plain_text", "text": text},
-        "action_id": action_id,
-        "value": value,
-    }
-    if style is not None:
-        button["style"] = style
-    return button
 
 
 def _assignee_label(assignee: object) -> str:

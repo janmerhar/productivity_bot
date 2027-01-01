@@ -16,6 +16,7 @@ from services.reminder_schedule import (
 )
 from services.timezone_settings import normalize_timezone
 from slack_bot import delivery as reminder_delivery
+from slack_bot.buttons import button as _button
 from slack_bot.delivery import (
     UNKNOWN_DELIVERY_WARNING,
     SlackReminderError,
@@ -1035,12 +1036,7 @@ def _reminder_form_view(
         {
             "type": "actions",
             "elements": [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Preview schedule"},
-                    "action_id": ACTION_PREVIEW_REMINDER,
-                    "value": "{}",
-                }
+                _button("Preview schedule", ACTION_PREVIEW_REMINDER, "{}")
             ],
         }
     )
@@ -1305,24 +1301,6 @@ def pause_until_modal_view(
             },
         ],
     }
-
-
-def _button(
-    text: str,
-    action_id: str,
-    value: str,
-    *,
-    style: str | None = None,
-) -> dict:
-    button = {
-        "type": "button",
-        "text": {"type": "plain_text", "text": text},
-        "action_id": action_id,
-        "value": value,
-    }
-    if style is not None:
-        button["style"] = style
-    return button
 
 
 def _schedule_summary(item: dict) -> str:
