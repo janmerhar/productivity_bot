@@ -9,6 +9,8 @@ from pymongo import ReturnDocument
 from pymongo.database import Database
 
 from schemas.settings import SettingsUpdate
+from services.todo_lists import owned_list
+from services.todo_service import TodoValidationError, personal_lists
 from services.timezone_settings import normalize_timezone, resolve_timezone
 from slack_bot.habits import (
     ACTION_SHOW_HABITS,
@@ -25,12 +27,20 @@ from slack_bot.policy import (
 )
 from slack_bot.pomodoro import peek_timer, timer_blocks
 from slack_bot.todos import (
+    MAX_NOTES_LENGTH,
+    MAX_PAGE,
+    MAX_TITLE_LENGTH,
     SOURCE_HOME,
+    SOURCE_LIST,
+    STATUS_LABELS,
     VIEW_ALL,
     VIEW_COMPLETED,
+    VIEW_FILTERS,
     VIEW_TODAY,
     TimezoneRequiredError,
+    list_unavailable_blocks,
     normalize_view_filter,
+    ordered_personal_lists,
     todo_blocks,
     view_page,
 )
@@ -48,6 +58,8 @@ SETTINGS_TIMEZONE_BLOCK_ID = "timezone_block"
 SETTINGS_TIMEZONE_ACTION_ID = "timezone"
 SETTINGS_ASSIGNMENT_DM_BLOCK_ID = "assignment_dm_block"
 SETTINGS_ASSIGNMENT_DM_ACTION_ID = "assignment_dm"
+MAX_SETTINGS_METADATA = 3000
+SETTINGS_CONTINUATION_ROUTES = ("today", "add", "edit", "remind", "habit")
 SETTINGS_TIMEZONE_ERROR = (
     "Use a valid IANA timezone, such as Europe/Ljubljana."
 )
@@ -123,7 +135,10 @@ def settings_modal_view(
     user: str,
     timezone: str | None = None,
     assignment_dm_enabled: bool = True,
+    *,
+    continuation: dict | None = None,
 ) -> dict:
+    metadata = _settings_modal_metadata(team, user, continuation)
     element = {
         "type": "plain_text_input",
         "action_id": SETTINGS_TIMEZONE_ACTION_ID,
@@ -133,27 +148,34 @@ def settings_modal_view(
     }
     if timezone:
         element["initial_value"] = timezone
-    return {
-        "type": "modal",
-        "callback_id": MODAL_SETTINGS,
-        "private_metadata": json.dumps(
-            {"team": team, "user": user},
-            separators=(",", ":"),
-        ),
-        "title": {"type": "plain_text", "text": "My settings"},
-        "submit": {"type": "plain_text", "text": "Save"},
-        "close": {"type": "plain_text", "text": "Cancel"},
-        "blocks": [
+    blocks: list[dict] = []
+    if continuation is not None:
+        blocks.append(
             {
-                "type": "input",
-                "block_id": SETTINGS_TIMEZONE_BLOCK_ID,
-                "label": {"type": "plain_text", "text": "Timezone"},
-                "hint": {
-                    "type": "plain_text",
-                    "text": "IANA timezone or common alias, such as Europe/Ljubljana.",
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        "Save your timezone to return to your unfinished action. "
+                        "Your draft will be kept."
+                    ),
                 },
-                "element": element,
+            }
+        )
+    blocks.append(
+        {
+            "type": "input",
+            "block_id": SETTINGS_TIMEZONE_BLOCK_ID,
+            "label": {"type": "plain_text", "text": "Timezone"},
+            "hint": {
+                "type": "plain_text",
+                "text": "IANA timezone or common alias, such as Europe/Ljubljana.",
             },
+            "element": element,
+        }
+    )
+    if continuation is None:
+        blocks.append(
             {
                 "type": "input",
                 "block_id": SETTINGS_ASSIGNMENT_DM_BLOCK_ID,
@@ -199,13 +221,176 @@ def settings_modal_view(
                         "value": "enabled" if assignment_dm_enabled else "muted",
                     },
                 },
-            },
-        ],
+            }
+        )
+    return {
+        "type": "modal",
+        "callback_id": MODAL_SETTINGS,
+        "private_metadata": metadata,
+        "title": {
+            "type": "plain_text",
+            "text": "Set timezone" if continuation is not None else "My settings",
+        },
+        "submit": {
+            "type": "plain_text",
+            "text": "Save timezone" if continuation is not None else "Save",
+        },
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": blocks,
     }
 
 
-def parse_settings_modal_metadata(raw: object) -> tuple[str, str] | None:
-    if not isinstance(raw, str) or not raw or len(raw) > 2000:
+def _settings_modal_metadata(
+    team: str,
+    user: str,
+    continuation: dict | None,
+) -> str:
+    if not _valid_settings_identifier(team) or not _valid_settings_identifier(user):
+        raise ValueError("Invalid settings identity.")
+    payload: dict = {"team": team, "user": user}
+    if continuation is not None:
+        parsed = _parse_settings_continuation(continuation)
+        if parsed is None:
+            raise ValueError("Invalid timezone continuation.")
+        payload["continuation"] = parsed
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    if len(encoded) > MAX_SETTINGS_METADATA:
+        raise ValueError("Timezone continuation exceeds Slack metadata limit.")
+    return encoded
+
+
+def _valid_settings_identifier(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 200
+
+
+def _parse_settings_continuation(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    route = raw.get("route")
+    if route not in SETTINGS_CONTINUATION_ROUTES:
+        return None
+    draft = raw.get("draft")
+    if not isinstance(draft, dict):
+        return None
+    draft_keys = {
+        "today": set(),
+        "add": {"request_id", "title", "due_date", "due_time", "alert_enabled"},
+        "edit": {"title", "body", "status"},
+        "remind": {"request_id", "title"},
+        "habit": {"request_id", "name", "description"},
+    }[route]
+    context_keys = {
+        "today": {"page", "list_id"},
+        "add": {"list_id"},
+        "edit": {
+            "task_id",
+            "revision",
+            "page",
+            "source",
+            "filter",
+            "list_id",
+        },
+        "remind": {"page"},
+        "habit": {"page"},
+    }[route]
+    if set(raw) - ({"route", "draft"} | context_keys):
+        return None
+    if set(draft) - draft_keys:
+        return None
+
+    normalized_draft: dict = {}
+    for key in draft:
+        value = draft[key]
+        if key in ("title", "name"):
+            if (
+                not isinstance(value, str)
+                or len(value) > MAX_TITLE_LENGTH
+                or "\n" in value
+                or "\r" in value
+            ):
+                return None
+        elif key in ("body", "description"):
+            if not isinstance(value, str) or len(value) > MAX_NOTES_LENGTH:
+                return None
+        elif key == "request_id":
+            if (
+                not isinstance(value, str)
+                or not value.startswith("slack:")
+                or len(value) > 200
+            ):
+                return None
+        elif key == "status":
+            if value not in STATUS_LABELS:
+                return None
+        elif key == "due_date":
+            if not isinstance(value, str) or len(value) > 10:
+                return None
+        elif key == "due_time":
+            if not isinstance(value, str) or len(value) > 5:
+                return None
+        elif key == "alert_enabled":
+            if type(value) is not bool:
+                return None
+        normalized_draft[key] = value
+
+    required_draft = {
+        "today": set(),
+        "add": {"request_id"},
+        "edit": set(),
+        "remind": {"request_id"},
+        "habit": {"request_id"},
+    }[route]
+    if not required_draft <= set(normalized_draft):
+        return None
+
+    normalized: dict = {"route": route, "draft": normalized_draft}
+    if "list_id" in raw:
+        value = raw["list_id"]
+        if not isinstance(value, str) or not ObjectId.is_valid(value):
+            return None
+        normalized["list_id"] = value
+    if "task_id" in raw:
+        value = raw["task_id"]
+        if not isinstance(value, str) or not ObjectId.is_valid(value):
+            return None
+        normalized["task_id"] = value
+    if "revision" in raw:
+        value = raw["revision"]
+        if type(value) is not int or value < 0:
+            return None
+        normalized["revision"] = value
+    if "page" in raw:
+        value = raw["page"]
+        if type(value) is not int or value < 0 or value > MAX_PAGE:
+            return None
+        normalized["page"] = value
+    if "source" in raw:
+        value = raw["source"]
+        if value not in (SOURCE_HOME, SOURCE_LIST):
+            return None
+        normalized["source"] = value
+    if "filter" in raw:
+        value = raw["filter"]
+        if value not in VIEW_FILTERS:
+            return None
+        normalized["filter"] = value
+    if route == "edit" and (
+        "task_id" not in normalized or "revision" not in normalized
+    ):
+        return None
+    return normalized
+
+
+def parse_settings_modal_metadata(raw: object) -> dict | None:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > MAX_SETTINGS_METADATA
+    ):
         return None
     try:
         payload = json.loads(raw)
@@ -215,14 +400,19 @@ def parse_settings_modal_metadata(raw: object) -> tuple[str, str] | None:
         return None
     team = payload.get("team")
     user = payload.get("user")
-    if (
-        not isinstance(team, str)
-        or not team
-        or not isinstance(user, str)
-        or not user
-    ):
+    if not _valid_settings_identifier(team) or not _valid_settings_identifier(user):
         return None
-    return team, user
+    raw_continuation = payload.get("continuation")
+    continuation = None
+    if raw_continuation is not None:
+        continuation = _parse_settings_continuation(raw_continuation)
+        if continuation is None:
+            return None
+    return {
+        "team": team,
+        "user": user,
+        "continuation": continuation,
+    }
 
 
 def submitted_timezone(view: object) -> str:
@@ -317,6 +507,7 @@ async def publish_home(
     habit_page: int = 0,
     habit_id: str | None = None,
     assigned_page: int = 0,
+    list_id: str | None = None,
 ) -> None:
     if section == VIEW_HABITS:
         await _publish_habits_home(
@@ -338,18 +529,38 @@ async def publish_home(
         return
     selected = normalize_view_filter(view_filter)
     owner_id = await owner(db, team, user, create=False)
+    lists: list[dict] = []
+    selected_name = None
+    list_missing = False
     timezone_missing = False
     zone = None
     if owner_id is None:
         rows, current_page, has_more = [], 0, False
         timezone_missing = selected in (VIEW_TODAY, VIEW_COMPLETED)
+        list_missing = list_id is not None
     else:
+        parents = await asyncio.to_thread(personal_lists, db, owner_id)
+        lists = ordered_personal_lists(parents.values())
+        if list_id is not None:
+            try:
+                selected_parent = await asyncio.to_thread(
+                    owned_list,
+                    db,
+                    owner_id,
+                    list_id,
+                )
+            except TodoValidationError:
+                list_missing = True
+            else:
+                selected_name = selected_parent.get("name")
         zone = await asyncio.to_thread(saved_timezone, db, owner_id)
-        if selected in (VIEW_TODAY, VIEW_COMPLETED) and zone is None:
+        if list_missing:
+            rows, current_page, has_more = [], 0, False
+        elif selected in (VIEW_TODAY, VIEW_COMPLETED) and zone is None:
             timezone_missing = True
         if timezone_missing:
             rows, current_page, has_more = [], 0, False
-        else:
+        elif not list_missing:
             try:
                 rows, current_page, has_more = await asyncio.to_thread(
                     view_page,
@@ -358,10 +569,27 @@ async def publish_home(
                     selected,
                     page,
                     timezone=zone,
+                    list_id=list_id,
                 )
             except TimezoneRequiredError:
                 rows, current_page, has_more = [], 0, False
                 timezone_missing = True
+            except TodoValidationError:
+                rows, current_page, has_more = [], 0, False
+                list_missing = True
+    if list_missing:
+        blocks = list_unavailable_blocks(
+            source=SOURCE_HOME,
+            page=0,
+            view_filter=selected,
+        )
+        is_admin = await is_workspace_admin(client, team, user)
+        blocks.extend(home_navigation_blocks(VIEW_TODOS, is_admin=is_admin))
+        await client.views_publish(
+            user_id=user,
+            view={"type": "home", "blocks": blocks[:MAX_HOME_BLOCKS]},
+        )
+        return
     # Slack allows at most 100 Home blocks; each page is bounded well below that.
     blocks = todo_blocks(
         rows,
@@ -371,6 +599,9 @@ async def publish_home(
         view_filter=selected,
         timezone_missing=timezone_missing,
         timezone=zone,
+        list_id=list_id,
+        list_name=selected_name,
+        lists=lists,
     )
     if owner_id is not None:
         timer = await asyncio.to_thread(
