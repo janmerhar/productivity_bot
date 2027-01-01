@@ -8,7 +8,7 @@ from bson import ObjectId
 ACTION_OPEN_NOTIFICATION = "open_slack_notification"
 ACTION_HABIT_DM_COMPLETE = "complete_slack_habit_notification"
 ACTION_HABIT_DM_SKIP = "skip_slack_habit_notification"
-NOTIFICATION_KINDS = ("todo", "reminder", "habit")
+NOTIFICATION_KINDS = ("todo", "reminder", "habit", "timer")
 OBJECT_ID_KINDS = ("todo", "reminder", "habit")
 MAX_NOTIFICATION_ACTION_LENGTH = 1000
 MAX_IDENTIFIER_LENGTH = 200
@@ -63,6 +63,10 @@ def _normalize_notification_action(payload: object) -> dict | None:
     occurrence = payload.get("occurrence")
     if kind == "habit":
         occurrence = _valid_occurrence_date(occurrence)
+        if occurrence is None:
+            return None
+    elif kind == "timer":
+        occurrence = _valid_identifier(occurrence)
         if occurrence is None:
             return None
     elif occurrence is not None:

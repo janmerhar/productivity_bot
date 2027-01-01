@@ -70,9 +70,11 @@ TIMEZONE_REQUIRED_MESSAGE = (
 SHORTCUT_ADD_TODO = "add_personal_todo"
 MODAL_ADD_TODO = "add_personal_todo_modal"
 MODAL_EDIT_TODO = "edit_personal_todo_modal"
+MODAL_RETURN_TO_TASK = "return_to_task_modal"
 MODAL_DELETE_TODO = "confirm_delete_personal_todo_modal"
 ACTION_COMPLETE_TODO = "complete_personal_todo"
 ACTION_REOPEN_TODO = "reopen_personal_todo"
+ACTION_TASK_FOCUS = "focus_personal_todo"
 ACTION_EDIT_TODO = "edit_personal_todo"
 ACTION_MOVE_TODO = "move_personal_todo"
 ACTION_DELETE_TODO = "delete_personal_todo"
@@ -1065,6 +1067,7 @@ def todo_blocks(
                 "type": "actions",
                 "elements": [
                     primary,
+                    _button("Start focus", ACTION_TASK_FOCUS, task_value),
                     _button("Details/Edit", ACTION_EDIT_TODO, task_value),
                     _button("Move", ACTION_MOVE_TODO, task_value),
                     _button(
@@ -1240,6 +1243,62 @@ def parse_task_modal_metadata(raw: object) -> dict | None:
     if list_id is not None:
         parsed["list_id"] = list_id
     return parsed
+
+
+def return_to_task_modal_view(item: dict, parent: dict) -> dict:
+    status = item.get("status")
+    if status not in STATUS_LABELS:
+        status = "todo"
+    revision = item.get("revision")
+    if type(revision) is not int or revision < 0:
+        revision = 0
+    task_value = complete_action_value(
+        str(item["_id"]),
+        revision,
+        0,
+        SOURCE_HOME,
+        VIEW_ALL,
+        list_id=str(parent["_id"]),
+    )
+    if status == "done":
+        primary = _button(
+            "Reopen",
+            ACTION_REOPEN_TODO,
+            task_value,
+            style="primary",
+        )
+    else:
+        primary = _button(
+            "Complete",
+            ACTION_COMPLETE_TODO,
+            task_value,
+            style="primary",
+        )
+    return {
+        "type": "modal",
+        "callback_id": MODAL_RETURN_TO_TASK,
+        "title": {"type": "plain_text", "text": "Task details"},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"*{escape_slack_text(item.get('title'))}*\n"
+                        f"Status: *{STATUS_LABELS[status]}*"
+                    ),
+                },
+            },
+            {
+                "type": "actions",
+                "elements": [
+                    primary,
+                    _button("Details/Edit", ACTION_EDIT_TODO, task_value),
+                ],
+            },
+        ],
+    }
 
 
 def edit_modal_view(
