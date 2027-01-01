@@ -1701,6 +1701,7 @@ def add_modal_view(
     lists: list[dict] | None = None,
     selected_list_id: str | None = None,
     draft: dict | None = None,
+    page: int = 0,
 ) -> dict:
     if isinstance(draft, dict) and isinstance(draft.get("title"), str):
         preview = draft["title"]
@@ -1809,6 +1810,7 @@ def add_modal_view(
         "team": team,
         "user": user,
         "request_id": request_id,
+        "page": normalize_page(page),
     }
     metadata = _list_payload(metadata, selected_list_id)
     blocks = [
@@ -1942,6 +1944,7 @@ def parse_modal_metadata(raw: object) -> dict | None:
     team = payload.get("team")
     user = payload.get("user")
     request_id = payload.get("request_id")
+    page = payload.get("page", 0)
     valid_list, list_id = _parse_optional_list_id(payload)
     if (
         not valid_list
@@ -1952,12 +1955,16 @@ def parse_modal_metadata(raw: object) -> dict | None:
         or not isinstance(request_id, str)
         or not request_id.startswith("slack:")
         or len(request_id) > 200
+        or type(page) is not int
+        or page < 0
+        or page > MAX_PAGE
     ):
         return None
     parsed = {
         "team": team,
         "user": user,
         "request_id": request_id,
+        "page": normalize_page(page),
     }
     if list_id is not None:
         parsed["list_id"] = list_id

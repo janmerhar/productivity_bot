@@ -15,6 +15,7 @@ from pymongo.database import Database
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.webhook.async_client import AsyncWebhookClient
 
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
@@ -786,6 +787,7 @@ def _modal_timezone_continuation(
                 "due_time": due_time,
                 "alert_enabled": submitted_due_alert_enabled(view),
             },
+            "page": metadata.get("page", 0),
         }
         if list_id is not None:
             continuation["list_id"] = list_id
@@ -886,6 +888,7 @@ async def _build_settings_continuation_target(
             lists=lists,
             selected_list_id=list_id,
             draft=draft,
+            page=continuation.get("page", 0),
         )
     if route == "edit":
         account_owner = await owner(db, team, user, create=False)
@@ -943,6 +946,7 @@ async def _build_settings_continuation_target(
             timezone,
             title=draft.get("title", ""),
             page=continuation.get("page", 0),
+            status_filter=continuation.get("status_filter", "all"),
         )
     if route == "habit":
         return create_habit_modal_view(
@@ -959,6 +963,90 @@ async def _build_settings_continuation_target(
         "Setup unavailable",
         "This unfinished action is no longer available.",
     )
+
+
+def _interaction_response_url(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    container = body.get("container")
+    if isinstance(container, dict) and container.get("type") == "view":
+        return None
+    response_url = body.get("response_url")
+    if (
+        not isinstance(response_url, str)
+        or not response_url
+        or len(response_url) > 2000
+    ):
+        return None
+    return response_url
+
+
+def _with_response_url(view: dict, body: object) -> dict:
+    response_url = _interaction_response_url(body)
+    if response_url is None:
+        return view
+    try:
+        metadata = json.loads(view.get("private_metadata", "{}"))
+    except (TypeError, ValueError):
+        return view
+    if not isinstance(metadata, dict):
+        return view
+    updated = dict(view)
+    encoded = json.dumps(
+        {**metadata, "response_url": response_url},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    if len(encoded) > 3000:
+        return view
+    updated["private_metadata"] = encoded
+    return updated
+
+
+async def _open_view(client, trigger_id: str, view: dict, body: object) -> None:
+    await client.views_open(
+        trigger_id=trigger_id,
+        view=_with_response_url(view, body),
+    )
+
+
+def _view_response_url(view: object) -> str | None:
+    if not isinstance(view, dict):
+        return None
+    raw = view.get("private_metadata")
+    if not isinstance(raw, str) or not raw or len(raw) > 3000:
+        return None
+    try:
+        metadata = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    response_url = (
+        metadata.get("response_url") if isinstance(metadata, dict) else None
+    )
+    if (
+        not isinstance(response_url, str)
+        or not response_url
+        or len(response_url) > 2000
+    ):
+        return None
+    return response_url
+
+
+def _modal_responder(view: object):
+    response_url = _view_response_url(view)
+    if response_url is None:
+        return None
+
+    async def respond(**payload) -> None:
+        try:
+            await AsyncWebhookClient(url=response_url, timeout=5).send_dict(payload)
+        except Exception as exc:
+            logger.warning(
+                "Slack original message refresh failed category=%s",
+                type(exc).__name__,
+            )
+
+    return respond
 
 
 async def _notify_private(client, user: str, text: str) -> None:
@@ -1016,6 +1104,7 @@ async def _shared_capture_view(
     body: str | None = None,
     selected_list_id: str | None = None,
     require_selection: bool = False,
+    page: int | None = None,
 ) -> dict:
     assignees = await _shared_capture_assignees(
         client, team, channel, user, policy
@@ -1035,6 +1124,7 @@ async def _shared_capture_view(
         assignees=assignees,
         timezone=timezone,
         require_selection=require_selection,
+        page=page,
     )
 
 
@@ -1341,6 +1431,8 @@ async def _open_add_modal(
     *,
     db: Database | None = None,
     list_id: str | None = None,
+    page: int = 0,
+    body: object | None = None,
 ) -> None:
     request_id = _slack_request_id(team, user, trigger_id)
     trigger = _trigger_id({"trigger_id": trigger_id})
@@ -1378,6 +1470,7 @@ async def _open_add_modal(
             timezone=timezone,
             lists=lists,
             selected_list_id=list_id,
+            page=page,
         )
     except TodoValidationError as exc:
         await _respond_private(
@@ -1386,7 +1479,10 @@ async def _open_add_modal(
             text=str(exc),
         )
         return
-    await client.views_open(trigger_id=trigger, view=view)
+    if body is None:
+        await client.views_open(trigger_id=trigger, view=view)
+    else:
+        await _open_view(client, trigger, view, body)
 
 
 async def _capture_and_confirm(
@@ -1974,11 +2070,13 @@ async def _open_list_confirmation(
     if client is None or trigger is None:
         await _send_lists(db, account_owner, page, respond, replace=True)
         return
-    await client.views_open(
-        trigger_id=trigger,
-        view=confirmation_modal_view(
+    await _open_view(
+        client,
+        trigger,
+        confirmation_modal_view(
             team, user, summary, page=page, delete=delete
         ),
+        body,
     )
 
 
@@ -2009,11 +2107,13 @@ async def _open_rename_list(
     if client is None or trigger is None:
         await _send_lists(db, account_owner, page, respond, replace=True)
         return
-    await client.views_open(
-        trigger_id=trigger,
-        view=rename_list_modal_view(
+    await _open_view(
+        client,
+        trigger,
+        rename_list_modal_view(
             team, user, summary.id, summary.name, page=page
         ),
+        body,
     )
 
 
@@ -2091,9 +2191,10 @@ async def _open_move_modal(
             list_id=list_id,
         )
         return
-    await client.views_open(
-        trigger_id=trigger,
-        view=move_todo_modal_view(
+    await _open_view(
+        client,
+        trigger,
+        move_todo_modal_view(
             team,
             user,
             item,
@@ -2104,6 +2205,7 @@ async def _open_move_modal(
             view_filter=selected,
             list_id=list_id,
         ),
+        body,
     )
 
 
@@ -2464,7 +2566,7 @@ async def _open_task_modal(
             view_filter=selected,
             list_id=list_id,
         )
-    await client.views_open(trigger_id=trigger, view=view)
+    await _open_view(client, trigger, view, body)
 
 
 async def _send_habits(
@@ -3678,6 +3780,8 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
+        response_url = _view_response_url(view)
         valid_selection, selected_list_id = submitted_list_id(view)
         if not valid_selection:
             await ack(
@@ -3738,6 +3842,7 @@ def create_app(
                         "due_time": due_time,
                         "alert_enabled": alert_enabled,
                     },
+                    "page": metadata.get("page", 0),
                 }
                 if selected_list_id is not None:
                     continuation["list_id"] = selected_list_id
@@ -3754,6 +3859,11 @@ def create_app(
                         },
                     )
                     return
+                if response_url is not None:
+                    timezone_view = _with_response_url(
+                        timezone_view,
+                        {"response_url": response_url},
+                    )
                 await ack(
                     response_action="update",
                     view=timezone_view,
@@ -3812,6 +3922,14 @@ def create_app(
                 user,
                 list_id=selected_list_id,
             )
+        if respond is not None:
+            await _send_lists(
+                db,
+                account_owner,
+                metadata.get("page", 0),
+                respond,
+                replace=True,
+            )
 
     @app.view(MODAL_SETTINGS)
     async def handle_settings_modal_submit(ack, view, context, client=None) -> None:
@@ -3832,6 +3950,7 @@ def create_app(
             else:
                 await ack()
             return
+        response_url = _view_response_url(view)
         raw_timezone = submitted_timezone(view).strip()
         resolved = resolve_timezone(raw_timezone)
         if resolved is None:
@@ -3971,6 +4090,11 @@ def create_app(
                 "Setup unavailable",
                 "This unfinished action is no longer available.",
             )
+        elif response_url is not None and target.get("callback_id") is not None:
+            target = _with_response_url(
+                target,
+                {"response_url": response_url},
+            )
         if loading_update:
             await client.views_update(view_id=view_id, view=target)
         else:
@@ -3988,6 +4112,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         fields = submitted_edit_fields(view)
         due_controls_present = submitted_due_controls_present(view)
         alert_enabled = (
@@ -4047,16 +4172,18 @@ def create_app(
                 response_action="errors",
                 errors={EDIT_TITLE_BLOCK_ID: STALE_TASK_ERROR},
             )
-            if client is not None:
-                await publish_home(
-                    client,
-                    db,
-                    team,
-                    user,
-                    page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
-                    view_filter=metadata["filter"],
-                    list_id=metadata.get("list_id"),
-                )
+            await _refresh_task_views(
+                db,
+                client,
+                team,
+                user,
+                account_owner,
+                page=metadata["page"],
+                source=metadata["source"],
+                view_filter=metadata["filter"],
+                respond=respond,
+                list_id=metadata.get("list_id"),
+            )
             return
         due_at = None
         stored_due_date = None
@@ -4116,16 +4243,18 @@ def create_app(
             )
         except TodoValidationError:
             pass
-        if client is not None:
-            await publish_home(
-                client,
-                db,
-                team,
-                user,
-                page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
-                view_filter=metadata["filter"],
-                list_id=metadata.get("list_id"),
-            )
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=metadata["page"],
+            source=metadata["source"],
+            view_filter=metadata["filter"],
+            respond=respond,
+            list_id=metadata.get("list_id"),
+        )
 
     @app.view(MODAL_DELETE_TODO)
     async def handle_delete_modal_submit(ack, view, context, client=None) -> None:
@@ -4139,6 +4268,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         if db is None:
             await ack()
             return
@@ -4180,16 +4310,18 @@ def create_app(
                 )
             except TodoValidationError:
                 pass
-        if client is not None:
-            await publish_home(
-                client,
-                db,
-                team,
-                user,
-                page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
-                view_filter=metadata["filter"],
-                list_id=metadata.get("list_id"),
-            )
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=metadata["page"],
+            source=metadata["source"],
+            view_filter=metadata["filter"],
+            respond=respond,
+            list_id=metadata.get("list_id"),
+        )
 
     @app.view(MODAL_CREATE_LIST)
     async def handle_create_list_modal_submit(
@@ -4205,6 +4337,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         name = submitted_list_name(view)
         if not is_valid_list_name(name):
             await ack(
@@ -4246,6 +4379,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         name = submitted_list_name(view)
         if not is_valid_list_name(name):
             await ack(
@@ -4299,6 +4433,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         await ack()
         if db is None:
             return
@@ -4336,6 +4471,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         destination_id = submitted_move_destination(view)
         if db is None:
             await ack()
@@ -4378,25 +4514,18 @@ def create_app(
                 )
             except TodoValidationError:
                 pass
-        if client is not None:
-            await publish_home(
-                client,
-                db,
-                team,
-                user,
-                page=metadata["page"] if metadata["source"] == SOURCE_HOME else 0,
-                view_filter=metadata["filter"],
-                list_id=metadata.get("list_id"),
-            )
-        if respond is not None and metadata["source"] == SOURCE_LIST:
-            await _refresh_list(
-                db,
-                account_owner,
-                metadata["page"],
-                respond,
-                metadata["filter"],
-                list_id=metadata.get("list_id"),
-            )
+        await _refresh_task_views(
+            db,
+            client,
+            team,
+            user,
+            account_owner,
+            page=metadata["page"],
+            source=metadata["source"],
+            view_filter=metadata["filter"],
+            respond=respond,
+            list_id=metadata.get("list_id"),
+        )
 
     @app.action(ACTION_COMPLETE_TODO)
     async def handle_complete_todo(
@@ -4866,6 +4995,12 @@ def create_app(
                     respond,
                 )
                 return
+            response_url = _view_response_url(view)
+            if response_url is not None:
+                settings_view = _with_response_url(
+                    settings_view,
+                    {"response_url": response_url},
+                )
             await client.views_push(trigger_id=trigger, view=settings_view)
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
@@ -5039,7 +5174,7 @@ def create_app(
                 replace=True,
             )
             return
-        list_id, _revision, _page = parsed
+        list_id, _revision, page = parsed
         valid_list, _selected = await _resolve_owned_list(
             db,
             account_owner,
@@ -5075,6 +5210,8 @@ def create_app(
             timezone=zone,
             db=db,
             list_id=list_id,
+            page=page,
+            body=body,
         )
 
     @app.action(ACTION_CREATE_LIST)
@@ -5097,9 +5234,11 @@ def create_app(
                 account_owner = await owner(db, team, user, create=False)
                 await _send_lists(db, account_owner, page, respond, replace=True)
             return
-        await client.views_open(
-            trigger_id=trigger,
-            view=create_list_modal_view(team, user, page),
+        await _open_view(
+            client,
+            trigger,
+            create_list_modal_view(team, user, page),
+            body,
         )
 
     @app.action(ACTION_RENAME_LIST)
@@ -5219,6 +5358,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         if db is None:
             await ack()
             return
@@ -5255,6 +5395,17 @@ def create_app(
             pass
         if client is not None:
             await publish_home(client, db, team, user)
+        if respond is not None:
+            await _send_reminders(
+                db,
+                team,
+                user,
+                account_owner,
+                metadata["page"],
+                respond,
+                replace=True,
+                status_filter=metadata.get("status_filter", "all"),
+            )
 
     @app.view(MODAL_EDIT_REMINDER)
     async def handle_edit_reminder_modal_submit(
@@ -5273,6 +5424,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         if db is None:
             await ack()
             return
@@ -5293,6 +5445,15 @@ def create_app(
                 response_action="errors",
                 errors={REMINDER_TITLE_BLOCK_ID: STALE_REMINDER_ERROR},
             )
+            if respond is not None:
+                await _refresh_reminders_after_stale(
+                    db,
+                    team,
+                    user,
+                    metadata["page"],
+                    respond,
+                    status_filter=metadata.get("status_filter", "all"),
+                )
             return
         zone = await _timezone_for(db, account_owner) or item.get("timezone")
         now = slack_delivery.current_utc()
@@ -5309,8 +5470,9 @@ def create_app(
             await ack(response_action="errors", errors=errors)
             return
         await ack()
+        updated = None
         try:
-            await asyncio.to_thread(
+            updated = await asyncio.to_thread(
                 slack_delivery.update_standalone_reminder,
                 db,
                 team=team,
@@ -5327,6 +5489,32 @@ def create_app(
             pass
         if client is not None:
             await publish_home(client, db, team, user)
+        if respond is not None:
+            if updated is not None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    replace_original=True,
+                    text="Reminder updated.",
+                    blocks=reminder_details_blocks(
+                        updated,
+                        team,
+                        user,
+                        metadata["page"],
+                        status_filter=metadata.get("status_filter", "all"),
+                    ),
+                )
+            else:
+                await _send_reminders(
+                    db,
+                    team,
+                    user,
+                    account_owner,
+                    metadata["page"],
+                    respond,
+                    replace=True,
+                    status_filter=metadata.get("status_filter", "all"),
+                )
 
     @app.view(MODAL_DELETE_REMINDER)
     async def handle_delete_reminder_modal_submit(
@@ -5345,6 +5533,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         if db is None:
             await ack()
             return
@@ -5365,6 +5554,17 @@ def create_app(
                 pass
         if client is not None:
             await publish_home(client, db, team, user)
+        if respond is not None:
+            await _send_reminders(
+                db,
+                team,
+                user,
+                account_owner,
+                metadata["page"],
+                respond,
+                replace=True,
+                status_filter=metadata.get("status_filter", "all"),
+            )
 
     @app.view(MODAL_PAUSE_REMINDER)
     async def handle_pause_reminder_modal_submit(
@@ -5383,6 +5583,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         if db is None:
             await ack()
             return
@@ -5403,6 +5604,15 @@ def create_app(
                 response_action="errors",
                 errors={PAUSE_DATE_BLOCK_ID: STALE_REMINDER_ERROR},
             )
+            if respond is not None:
+                await _refresh_reminders_after_stale(
+                    db,
+                    team,
+                    user,
+                    metadata["page"],
+                    respond,
+                    status_filter=metadata.get("status_filter", "all"),
+                )
             return
         zone = await _timezone_for(db, account_owner) or item.get("timezone")
         now = slack_delivery.current_utc()
@@ -5418,8 +5628,9 @@ def create_app(
             )
             return
         await ack()
+        updated = None
         try:
-            await asyncio.to_thread(
+            updated = await asyncio.to_thread(
                 slack_delivery.pause_standalone_reminder,
                 db,
                 team=team,
@@ -5434,6 +5645,32 @@ def create_app(
             pass
         if client is not None:
             await publish_home(client, db, team, user)
+        if respond is not None:
+            if updated is not None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    replace_original=True,
+                    text="Reminder paused.",
+                    blocks=reminder_details_blocks(
+                        updated,
+                        team,
+                        user,
+                        metadata["page"],
+                        status_filter=metadata.get("status_filter", "all"),
+                    ),
+                )
+            else:
+                await _send_reminders(
+                    db,
+                    team,
+                    user,
+                    account_owner,
+                    metadata["page"],
+                    respond,
+                    replace=True,
+                    status_filter=metadata.get("status_filter", "all"),
+                )
 
     @app.action(MODE_ACTION_ID)
     async def handle_reminder_mode_change(
@@ -5484,6 +5721,12 @@ def create_app(
         view_id = _reminder_modal_view_id(modal_view, body)
         if client is None or view_id is None or updated is None:
             return
+        response_url = _view_response_url(modal_view)
+        if response_url is not None:
+            updated = _with_response_url(
+                updated,
+                {"response_url": response_url},
+            )
         await client.views_update(view_id=view_id, view=updated)
 
     @app.action(ACTION_PREVIEW_REMINDER)
@@ -5559,6 +5802,12 @@ def create_app(
         view_id = _reminder_modal_view_id(modal_view, body)
         if client is None or view_id is None or updated is None:
             return
+        response_url = _view_response_url(modal_view)
+        if response_url is not None:
+            updated = _with_response_url(
+                updated,
+                {"response_url": response_url},
+            )
         await client.views_update(view_id=view_id, view=updated)
 
     @app.action(ACTION_NEW_REMINDER)
@@ -5576,13 +5825,13 @@ def create_app(
             return
         raw_value = action.get("value") if isinstance(action, dict) else None
         parsed = parse_page_action(raw_value)
-        page = (
-            parsed["page"]
-            if parsed is not None
+        valid_page = (
+            parsed is not None
             and parsed["team"] == team
             and parsed["user"] == user
-            else 0
         )
+        page = parsed["page"] if valid_page else 0
+        status_filter = parsed["status_filter"] if valid_page else "all"
         trigger = _trigger_id(body)
         request_id = _slack_request_id(team, user, trigger)
         zone = await _saved_zone_for(db, team, user)
@@ -5604,6 +5853,8 @@ def create_app(
                         "request_id": request_id,
                         "title": "",
                     },
+                    "page": page,
+                    "status_filter": status_filter,
                 },
             )
             if view is None:
@@ -5614,7 +5865,7 @@ def create_app(
                         text=CONTINUATION_TOO_LARGE_MESSAGE,
                     )
                 return
-            await client.views_open(trigger_id=trigger, view=view)
+            await _open_view(client, trigger, view, body)
             return
         if client is None or trigger is None or request_id is None:
             if respond is not None:
@@ -5624,15 +5875,18 @@ def create_app(
                     text="Couldn't open the reminder form. Try again.",
                 )
             return
-        await client.views_open(
-            trigger_id=trigger,
-            view=create_reminder_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            create_reminder_modal_view(
                 team,
                 user,
                 request_id,
                 zone,
                 page=page,
+                status_filter=status_filter,
             ),
+            body,
         )
 
     @app.action(ACTION_SHOW_REMINDER)
@@ -5725,15 +5979,17 @@ def create_app(
             )
             return
         zone = await _timezone_for(db, account_owner) or item["timezone"]
-        await client.views_open(
-            trigger_id=trigger,
-            view=edit_reminder_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            edit_reminder_modal_view(
                 team,
                 user,
                 item,
                 zone,
                 page=parsed["page"],
             ),
+            body,
         )
 
     @app.action(ACTION_DUPLICATE_REMINDER)
@@ -5911,15 +6167,17 @@ def create_app(
             )
             return
         zone = await _timezone_for(db, account_owner) or item["timezone"]
-        await client.views_open(
-            trigger_id=trigger,
-            view=pause_until_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            pause_until_modal_view(
                 team,
                 user,
                 item,
                 zone,
                 page=parsed["page"],
             ),
+            body,
         )
 
     @app.action(ACTION_RESUME_REMINDER)
@@ -6031,14 +6289,16 @@ def create_app(
                 status_filter=parsed["status_filter"],
             )
             return
-        await client.views_open(
-            trigger_id=trigger,
-            view=delete_reminder_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            delete_reminder_modal_view(
                 team,
                 user,
                 item,
                 page=parsed["page"],
             ),
+            body,
         )
 
     @app.action(ACTION_BACK_TO_REMINDERS)
@@ -6411,15 +6671,17 @@ def create_app(
             if account_owner is not None
             else None
         )
-        await client.views_open(
-            trigger_id=trigger_id,
-            view=create_habit_modal_view(
+        await _open_view(
+            client,
+            trigger_id,
+            create_habit_modal_view(
                 team,
                 user,
                 request_id,
                 page,
                 timezone=zone,
             ),
+            body,
         )
 
     @app.action(ACTION_PREV_HABIT_PAGE)
@@ -6558,15 +6820,17 @@ def create_app(
         zone = await asyncio.to_thread(
             habit_saved_timezone, db, account_owner
         )
-        await client.views_open(
-            trigger_id=trigger_id,
-            view=edit_habit_modal_view(
+        await _open_view(
+            client,
+            trigger_id,
+            edit_habit_modal_view(
                 team,
                 user,
                 habit,
                 parsed["page"],
                 timezone=zone,
             ),
+            body,
         )
 
     @app.action(ACTION_DELETE_HABIT)
@@ -6622,14 +6886,16 @@ def create_app(
                 body,
             )
             return
-        await client.views_open(
-            trigger_id=trigger_id,
-            view=delete_habit_modal_view(
+        await _open_view(
+            client,
+            trigger_id,
+            delete_habit_modal_view(
                 team,
                 user,
                 habit,
                 parsed["page"],
             ),
+            body,
         )
 
     @app.action(ACTION_MARK_HABIT)
@@ -6797,14 +7063,16 @@ def create_app(
                 body,
             )
             return
-        await client.views_open(
-            trigger_id=trigger_id,
-            view=previous_habit_modal_view(
+        await _open_view(
+            client,
+            trigger_id,
+            previous_habit_modal_view(
                 team,
                 user,
                 habit,
                 parsed["page"],
             ),
+            body,
         )
 
     @app.view(MODAL_CREATE_HABIT)
@@ -6826,6 +7094,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         name, description = submitted_habit_fields(view)
         reminder = submitted_reminder_time(view)
         errors: dict[str, str] = {}
@@ -6885,6 +7154,12 @@ def create_app(
                     },
                 )
                 return
+            response_url = _view_response_url(view)
+            if response_url is not None:
+                timezone_view = _with_response_url(
+                    timezone_view,
+                    {"response_url": response_url},
+                )
             await ack(
                 response_action="update",
                 view=timezone_view,
@@ -6916,6 +7191,16 @@ def create_app(
                 section=VIEW_HABITS,
                 habit_page=metadata["page"],
             )
+        if respond is not None:
+            await _send_habits(
+                db,
+                team,
+                user,
+                account_owner,
+                metadata["page"],
+                respond,
+                replace=True,
+            )
 
     @app.view(MODAL_EDIT_HABIT)
     async def handle_edit_habit_submit(
@@ -6934,6 +7219,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         name, description = submitted_habit_fields(view)
         reminder = submitted_reminder_time(view)
         errors: dict[str, str] = {}
@@ -6993,6 +7279,16 @@ def create_app(
                 section=VIEW_HABITS,
                 habit_page=metadata["page"],
             )
+        if respond is not None:
+            await _send_habits(
+                db,
+                team,
+                user,
+                account_owner,
+                metadata["page"],
+                respond,
+                replace=True,
+            )
 
     @app.view(MODAL_DELETE_HABIT)
     async def handle_delete_habit_submit(
@@ -7011,6 +7307,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         await ack()
         if db is None:
             return
@@ -7035,6 +7332,16 @@ def create_app(
                 section=VIEW_HABITS,
                 habit_page=metadata["page"],
             )
+        if respond is not None:
+            await _send_habits(
+                db,
+                team,
+                user,
+                account_owner,
+                metadata["page"],
+                respond,
+                replace=True,
+            )
 
     @app.view(MODAL_PREVIOUS_HABIT)
     async def handle_previous_habit_submit(
@@ -7053,6 +7360,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         selected_day, mode = submitted_previous_fields(view)
         errors: dict[str, str] = {}
         if selected_day is None:
@@ -7086,8 +7394,9 @@ def create_app(
         await ack()
         if account_owner is None:
             return
+        updated = None
         try:
-            await asyncio.to_thread(
+            updated = await asyncio.to_thread(
                 mark_habit,
                 db,
                 account_owner,
@@ -7112,6 +7421,31 @@ def create_app(
                 habit_page=metadata["page"],
                 habit_id=metadata["habit"],
             )
+        if respond is not None:
+            if updated is not None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    replace_original=True,
+                    text="Habit updated.",
+                    blocks=habit_detail_blocks(
+                        updated,
+                        team=team,
+                        user=user,
+                        page=metadata["page"],
+                        timezone=zone,
+                    ),
+                )
+            else:
+                await _send_habits(
+                    db,
+                    team,
+                    user,
+                    account_owner,
+                    metadata["page"],
+                    respond,
+                    replace=True,
+                )
 
     @app.action(ACTION_TIMER_REFRESH)
     async def handle_refresh_timer(
@@ -7440,9 +7774,11 @@ def create_app(
                 body=body,
             )
             return
-        await client.views_open(
-            trigger_id=trigger_id,
-            view=cycle_modal_view(team, user, timer),
+        await _open_view(
+            client,
+            trigger_id,
+            cycle_modal_view(team, user, timer),
+            body,
         )
 
     @app.action(ACTION_RETURN_TO_TASK_TIMER)
@@ -7538,6 +7874,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         enabled, focus_raw, break_raw = submitted_cycle_fields(view)
         errors: dict[str, str] = {}
         try:
@@ -7589,6 +7926,16 @@ def create_app(
                 user,
                 account_owner,
                 None,
+                client=client,
+            )
+        if respond is not None:
+            await _send_timer_card(
+                db,
+                team,
+                user,
+                account_owner,
+                respond,
+                replace=True,
                 client=client,
             )
 
@@ -7647,6 +7994,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         name = submitted_shared_list_name(view)
         if not is_valid_list_name(name):
             await ack(
@@ -7704,11 +8052,18 @@ def create_app(
                     selected_list_id=created_list["id"],
                     assignees=assignees,
                     timezone=timezone,
+                    page=metadata["page"],
                 )
             except SharedError as exc:
                 await ack()
                 await _notify_private(client, user, str(exc))
                 return
+            response_url = _view_response_url(view)
+            if response_url is not None:
+                resumed_view = _with_response_url(
+                    resumed_view,
+                    {"response_url": response_url},
+                )
             await ack(response_action="update", view=resumed_view)
             return
         await ack()
@@ -7743,6 +8098,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         name = submitted_shared_list_name(view)
         if not is_valid_list_name(name):
             await ack(
@@ -7810,6 +8166,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         await ack()
         if db is None or client is None:
             return
@@ -7891,6 +8248,7 @@ def create_app(
         ):
             await ack()
             return
+        respond = _modal_responder(view)
         title, body, list_id = submitted_capture_fields(view)
         if not is_valid_title(title):
             await ack(
@@ -8008,42 +8366,50 @@ def create_app(
             return
         if result.get("card_missing"):
             await _notify_private(client, user, CARD_MISSING_MESSAGE)
-        if assignee is None:
-            return
         task = result["task"]
-        if task.get("assignee") == assignee:
-            return
-        task_id = str(task["_id"])
-        try:
-            await assign(
-                client,
-                db,
-                team,
-                metadata["channel"],
-                user,
-                task_id,
-                assignee,
-                task.get("revision", 0),
-            )
-        except SharedError:
+        if assignee is not None and task.get("assignee") != assignee:
+            task_id = str(task["_id"])
             try:
-                await refresh_shared_task_card(
+                await assign(
                     client,
                     db,
                     team,
                     metadata["channel"],
                     user,
                     task_id,
+                    assignee,
+                    task.get("revision", 0),
                 )
             except SharedError:
-                pass
-            await _notify_private(
+                try:
+                    await refresh_shared_task_card(
+                        client,
+                        db,
+                        team,
+                        metadata["channel"],
+                        user,
+                        task_id,
+                    )
+                except SharedError:
+                    pass
+                await _notify_private(
+                    client,
+                    user,
+                    (
+                        "The shared task was created, but its assignment "
+                        "could not be completed. Assign it from the task card."
+                    ),
+                )
+        if respond is not None:
+            await _send_shared_lists(
                 client,
+                db,
+                team,
                 user,
-                (
-                    "The shared task was created, but its assignment "
-                    "could not be completed. Assign it from the task card."
-                ),
+                metadata["channel"],
+                metadata.get("page", 0),
+                respond,
+                replace=True,
             )
 
     @app.view(MODAL_SHARED_SEARCH)
@@ -8461,7 +8827,7 @@ def create_app(
                     text=str(exc),
                 )
                 return
-            await client.views_open(trigger_id=trigger, view=view)
+            await _open_view(client, trigger, view, body)
             return
         try:
             view = await _shared_capture_view(
@@ -8475,6 +8841,7 @@ def create_app(
                 lists=lists,
                 source_ts=None,
                 title="",
+                page=parsed["page"],
             )
         except SharedError as exc:
             await _respond_private(
@@ -8483,7 +8850,7 @@ def create_app(
                 text=str(exc),
             )
             return
-        await client.views_open(trigger_id=trigger, view=view)
+        await _open_view(client, trigger, view, body)
 
     @app.action(ACTION_SHARED_CREATE)
     @app.action(ACTION_SHARED_SEARCH)
@@ -8545,7 +8912,7 @@ def create_app(
             view = search_modal_view(
                 team, user, channel, parsed["page"]
             )
-        await client.views_open(trigger_id=trigger, view=view)
+        await _open_view(client, trigger, view, body)
 
     @app.action(ACTION_SHARED_RENAME)
     @app.action(ACTION_SHARED_CLEAR)
@@ -8657,7 +9024,7 @@ def create_app(
                 parsed["page"],
                 delete=action_id == ACTION_SHARED_DELETE,
             )
-        await client.views_open(trigger_id=trigger, view=view)
+        await _open_view(client, trigger, view, body)
 
     @app.action(ACTION_SHARED_EDIT)
     async def handle_shared_edit_action(
@@ -8689,9 +9056,10 @@ def create_app(
         if db is not None:
             account_owner = await owner(db, team, user, create=False)
             timezone = await _timezone_for(db, account_owner)
-        await client.views_open(
-            trigger_id=trigger,
-            view=edit_shared_task_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            edit_shared_task_modal_view(
                 team,
                 user,
                 channel,
@@ -8700,6 +9068,7 @@ def create_app(
                 parsed["source"],
                 timezone=timezone,
             ),
+            body,
         )
 
     @app.action(ACTION_SHARED_DELETE_TASK)
@@ -8728,9 +9097,10 @@ def create_app(
                 text=CARD_MISSING_MESSAGE,
             )
             return
-        await client.views_open(
-            trigger_id=trigger,
-            view=delete_shared_task_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            delete_shared_task_modal_view(
                 team,
                 user,
                 channel,
@@ -8738,6 +9108,7 @@ def create_app(
                 parsed["revision"],
                 parsed["source"],
             ),
+            body,
         )
 
     @app.action(ACTION_SHARED_ASSIGN)
@@ -8770,9 +9141,10 @@ def create_app(
         members = await eligible_members(
             client, team, channel, user, policy
         )
-        await client.views_open(
-            trigger_id=trigger,
-            view=assignment_modal_view(
+        await _open_view(
+            client,
+            trigger,
+            assignment_modal_view(
                 team,
                 user,
                 channel,
@@ -8782,6 +9154,7 @@ def create_app(
                 policy,
                 parsed["source"],
             ),
+            body,
         )
 
     @app.action(ACTION_SHARED_COMPLETE)

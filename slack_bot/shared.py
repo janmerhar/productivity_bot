@@ -1888,6 +1888,7 @@ def parse_shared_capture_metadata(raw: object) -> dict | None:
     channel = payload.get("channel")
     request_id = payload.get("request_id")
     source_ts = payload.get("source_ts")
+    page = payload.get("page")
     if (
         not isinstance(team, str)
         or not team
@@ -1901,15 +1902,22 @@ def parse_shared_capture_metadata(raw: object) -> dict | None:
             source_ts is not None
             and (not isinstance(source_ts, str) or not source_ts)
         )
+        or (
+            page is not None
+            and (type(page) is not int or page < 0 or page > MAX_PAGE)
+        )
     ):
         return None
-    return {
+    result = {
         "team": team,
         "user": user,
         "channel": channel,
         "request_id": request_id,
         "source_ts": source_ts,
     }
+    if page is not None:
+        result["page"] = normalize_page(page)
+    return result
 
 
 def parse_shared_search_metadata(raw: object) -> dict | None:
@@ -2356,6 +2364,7 @@ def capture_task_modal_view(
     assignees: list[str] | None = None,
     timezone: str | None = None,
     require_selection: bool = False,
+    page: int | None = None,
 ) -> dict:
     options = _list_options(lists)
     title_element: dict = {
@@ -2458,18 +2467,19 @@ def capture_task_modal_view(
             }
         )
     blocks.extend(_shared_deadline_blocks(timezone))
+    metadata = {
+        "team": team,
+        "user": user,
+        "channel": channel,
+        "request_id": request_id,
+        "source_ts": source_ts,
+    }
+    if page is not None:
+        metadata["page"] = normalize_page(page)
     return {
         "type": "modal",
         "callback_id": MODAL_SHARED_CAPTURE,
-        "private_metadata": _modal_metadata(
-            {
-                "team": team,
-                "user": user,
-                "channel": channel,
-                "request_id": request_id,
-                "source_ts": source_ts,
-            }
-        ),
+        "private_metadata": _modal_metadata(metadata),
         "title": {"type": "plain_text", "text": "Add to Todo"},
         "submit": {"type": "plain_text", "text": "Publish task"},
         "close": {"type": "plain_text", "text": "Cancel"},

@@ -359,7 +359,7 @@ def _parse_settings_continuation(raw: object) -> dict | None:
     }[route]
     context_keys = {
         "today": {"page", "list_id"},
-        "add": {"list_id"},
+        "add": {"list_id", "page"},
         "edit": {
             "task_id",
             "revision",
@@ -368,7 +368,7 @@ def _parse_settings_continuation(raw: object) -> dict | None:
             "filter",
             "list_id",
         },
-        "remind": {"page"},
+        "remind": {"page", "status_filter"},
         "habit": {"page"},
     }[route]
     if set(raw) - ({"route", "draft"} | context_keys):
@@ -460,6 +460,15 @@ def _parse_settings_continuation(raw: object) -> dict | None:
         if value not in VIEW_FILTERS:
             return None
         normalized["filter"] = value
+    if "status_filter" in raw:
+        value = raw["status_filter"]
+        if (
+            not isinstance(value, str)
+            or slack_delivery.normalize_reminder_status_filter(value)
+            != value
+        ):
+            return None
+        normalized["status_filter"] = value
     if route == "edit" and (
         "task_id" not in normalized or "revision" not in normalized
     ):

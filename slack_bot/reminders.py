@@ -258,12 +258,14 @@ def create_modal_metadata(
     page: int = 0,
     *,
     draft: dict | None = None,
+    status_filter: str = "all",
 ) -> str:
     payload = {
         "team": team,
         "user": user,
         "request_id": request_id,
         "page": normalize_page(page),
+        "status_filter": normalize_reminder_status_filter(status_filter),
     }
     if draft_fields := _draft_fields(draft):
         payload["draft"] = draft_fields
@@ -278,6 +280,7 @@ def parse_create_modal_metadata(raw: object) -> dict | None:
     user = payload.get("user")
     request_id = payload.get("request_id")
     page = payload.get("page")
+    status_filter = payload.get("status_filter", "all")
     if (
         not isinstance(team, str)
         or not team
@@ -288,6 +291,8 @@ def parse_create_modal_metadata(raw: object) -> dict | None:
         or len(request_id) > 200
         or type(page) is not int
         or page < 0
+        or not isinstance(status_filter, str)
+        or normalize_reminder_status_filter(status_filter) != status_filter
     ):
         return None
     return {
@@ -295,6 +300,7 @@ def parse_create_modal_metadata(raw: object) -> dict | None:
         "user": user,
         "request_id": request_id,
         "page": normalize_page(page),
+        "status_filter": status_filter,
     }
 
 
@@ -1059,6 +1065,7 @@ def create_reminder_modal_view(
     timezone: str,
     title: str = "",
     page: int = 0,
+    status_filter: str = "all",
     *,
     mode: str = "once",
     cron: str = "",
@@ -1087,6 +1094,7 @@ def create_reminder_modal_view(
             request_id,
             page,
             draft=draft,
+            status_filter=status_filter,
         ),
         timezone=timezone,
         title=draft_title,
@@ -1168,6 +1176,7 @@ def rebuild_reminder_modal_view(
             metadata["request_id"],
             metadata["page"],
             draft=fields,
+            status_filter=metadata.get("status_filter", "all"),
         )
         submit = "Save reminder"
     elif callback_id == MODAL_EDIT_REMINDER:
