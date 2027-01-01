@@ -23,29 +23,20 @@ class GuildEventsCog(commands.Cog):
             pass
         return guild.owner
 
-    async def _send_info_embed(self, guild: discord.Guild) -> None:
-        channels = [guild.system_channel, *guild.text_channels]
-        tried_channel_ids: set[int] = set()
-        for channel in channels:
-            if channel is None or channel.id in tried_channel_ids:
-                continue
-            tried_channel_ids.add(channel.id)
-            permissions = channel.permissions_for(guild.me)
-            if not (
-                permissions.view_channel
-                and permissions.send_messages
-                and permissions.embed_links
-            ):
-                continue
-            try:
-                await channel.send(embed=SettingsEmbeds.info_embed())
-                return
-            except discord.Forbidden:
-                continue
-
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        await self._send_info_embed(guild)
+        channel = guild.system_channel
+        if channel is None:
+            channel = next(
+                (
+                    c
+                    for c in guild.text_channels
+                    if c.permissions_for(guild.me).send_messages
+                ),
+                None,
+            )
+        if channel is not None:
+            await channel.send(embed=SettingsEmbeds.info_embed())
 
         inviter = await self._find_inviter(guild)
         if inviter is None:
