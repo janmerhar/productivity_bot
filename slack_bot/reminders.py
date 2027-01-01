@@ -27,6 +27,7 @@ from slack_bot.delivery import (
 from slack_bot.todos import escape_slack_text, parse_local_due
 
 SHORTCUT_CREATE_REMINDER = "create_slack_reminder"
+SHORTCUT_NEW_REMINDER = "new_reminder"
 MODAL_CREATE_REMINDER = "create_slack_reminder_modal"
 MODAL_EDIT_REMINDER = "edit_slack_reminder_modal"
 MODAL_DELETE_REMINDER = "delete_slack_reminder_modal"

@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from datetime import date
+from difflib import get_close_matches
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -159,6 +160,7 @@ from slack_bot.reminders import (
     PAUSE_DATE_BLOCK_ID,
     SCHEDULE_MODES,
     SHORTCUT_CREATE_REMINDER,
+    SHORTCUT_NEW_REMINDER,
     STALE_REMINDER_ERROR,
     TITLE_BLOCK_ID as REMINDER_TITLE_BLOCK_ID,
     TIMEZONE_REQUIRED_MESSAGE as REMINDER_TIMEZONE_REQUIRED_MESSAGE,
@@ -373,6 +375,7 @@ from slack_bot.todos import (
     MODAL_DELETE_TODO,
     MODAL_EDIT_TODO,
     SHORTCUT_ADD_TODO,
+    SHORTCUT_NEW_PERSONAL_TASK,
     SOURCE_HOME,
     SOURCE_LIST,
     STALE_TASK_ERROR,
@@ -432,15 +435,20 @@ HELP_TEXT = (
     "Productivity Bot help: /pbot, /pbot help, /pbot add [title], /pbot list, "
     "/pbot lists, /pbot today, /pbot remind [text], /pbot reminders, "
     "/pbot habits, /pbot focus [minutes], /pbot break [minutes], "
-    "/pbot timer, /pbot shared, or /pbot settings. Use the Add to Personal "
-    "Todo, Add to Todo, Create Reminder, or Start Pomodoro message shortcut. "
+    "/pbot timer, /pbot shared, /pbot shared add [title], or /pbot settings. "
+    "Global shortcuts: New personal task and New reminder. "
+    "Message shortcuts: Add to Personal Todo, Add to Todo, Create Reminder, "
+    "and Start Pomodoro. "
+    "Set your timezone, assignment notifications, and shared deadline DMs "
+    "with /pbot settings. "
     "Personal tasks, lists, reminders, habits, timers, and due alerts stay "
     "private; shared tasks belong to the current channel's shared lists. "
     "Tasks can be due on a date without a time; date-only deadlines have "
     "no exact-time DM alert. "
     "Examples: /pbot add Email Sam about Friday, /pbot add, /pbot list "
-    "(then choose Completed history), /pbot today, /pbot shared, or "
-    "/pbot settings. Open App Home for your private dashboard."
+    "(then choose Completed history), /pbot today, /pbot shared, "
+    "/pbot shared add Review proposal (then choose an existing channel list), "
+    "or /pbot settings. Open App Home for your private dashboard."
 )
 
 
@@ -464,7 +472,72 @@ def split_command(text: str) -> tuple[str, str]:
     parts = stripped.split(None, 1)
     route = parts[0].lower()
     title = parts[1].strip() if len(parts) > 1 else ""
+    if route == "shared" and title:
+        shared_parts = title.split(None, 1)
+        if shared_parts[0].lower() == "add":
+            shared_title = (
+                shared_parts[1].strip() if len(shared_parts) > 1 else ""
+            )
+            return "shared add", shared_title
     return route, title
+
+
+SUPPORTED_COMMANDS = (
+    "add",
+    "list",
+    "lists",
+    "today",
+    "remind",
+    "reminders",
+    "habits",
+    "focus",
+    "break",
+    "timer",
+    "shared",
+    "settings",
+    "help",
+)
+
+
+def _unknown_command_feedback(raw: object) -> tuple[str, str | None]:
+    bounded = str(raw or "").strip()[:200]
+    if bounded.lower().startswith("shared "):
+        suffix = bounded[7:].split(None, 1)[0][:100]
+        matches = get_close_matches(
+            suffix.lower(),
+            ["add"],
+            n=1,
+            cutoff=0.75,
+        )
+        return (
+            escape_slack_text("shared ..."),
+            "shared add" if matches else None,
+        )
+    token = (bounded.split(None, 1)[0] if bounded else "")[:100]
+    candidates = [
+        command for command in SUPPORTED_COMMANDS if command != token.lower()
+    ]
+    matches = get_close_matches(
+        token.lower(),
+        candidates,
+        n=1,
+        cutoff=0.75,
+    )
+    return (
+        escape_slack_text(token.replace("`", "'")),
+        matches[0] if matches else None,
+    )
+
+
+def _unknown_command_message(raw: object) -> str:
+    safe_route, suggestion = _unknown_command_feedback(raw)
+    message = (
+        f"Unknown command `/pbot {safe_route}` was not recognized. "
+        "Nothing was changed."
+    )
+    if suggestion:
+        message += f" Did you mean `/pbot {suggestion}`?"
+    return message
 
 
 def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
@@ -492,7 +565,9 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "- `/pbot break [minutes]` - Start a private break timer (default 5).\n"
                     "- `/pbot timer` - Show your private Pomodoro timer card.\n"
                     "- `/pbot shared` - Browse shared lists in the current channel when sharing is allowed.\n"
-                    "- `/pbot settings` - Set your timezone and assignment notifications.\n"
+                    "- `/pbot shared add [title]` - Open a shared task form with an optional title; choose an existing shared list in the current channel.\n"
+                    "- `/pbot settings` - Set your timezone, assignment notifications, and shared deadline DMs.\n"
+                    "Global shortcuts: **New personal task** and **New reminder**.\n"
                     "Message shortcuts: **Add to Personal Todo**, **Add to Todo**, **Create Reminder**, and **Start Pomodoro**.\n"
                     "Open the App Home tab for your private dashboard."
                 ),
@@ -500,17 +575,13 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
         },
     ]
     if unknown_route:
-        safe_route = escape_slack_text(unknown_route[:100].replace("`", "'"))
         blocks.insert(
             1,
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": (
-                        f"Unknown command `/pbot {safe_route}` was not recognized. "
-                        "Nothing was changed."
-                    ),
+                    "text": _unknown_command_message(unknown_route),
                 },
             },
         )
@@ -524,8 +595,10 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "- *Private:* personal tasks, personal lists, reminders, "
                     "habits, focus/break timers, and due alerts stay in your "
                     "private App Home or direct messages.\n"
-                    "- *Shared:* `/pbot shared` and *Add to Todo* use the "
-                    "current channel's shared lists when sharing is allowed.\n"
+                    "- *Shared:* `/pbot shared`, `/pbot shared add`, and "
+                    "*Add to Todo* use the current channel's shared lists "
+                    "when sharing is allowed; you choose an existing list in "
+                    "the form.\n"
                     "Due dates: tasks and shared deadlines can be date-only "
                     "(no exact-time DM alert) or include an optional due time."
                 ),
@@ -546,12 +619,24 @@ def _help_blocks(*, unknown_route: str | None = None) -> list[dict]:
                     "- `/pbot list` - filter by list or choose *Completed history*.\n"
                     "- `/pbot today` - see private tasks due today; use "
                     "*Overdue* or open App Home's *Assigned to me* for more.\n"
-                    "- `/pbot shared` - browse shared lists in this channel."
+                    "- `/pbot shared` - browse shared lists in this channel.\n"
+                    "- `/pbot shared add Review proposal` - open the shared "
+                    "task form, then choose an existing shared list in this "
+                    "channel."
                 ),
             },
         }
     )
     return blocks
+
+
+def _unknown_command_payload(raw: object) -> dict:
+    message = _unknown_command_message(raw)
+    return {
+        "response_type": "ephemeral",
+        "text": f"{message}\n\n{HELP_TEXT}",
+        "blocks": _help_blocks(unknown_route=str(raw or "")),
+    }
 
 
 def _slack_request_id(team: str, user: str, trigger_id: object) -> str | None:
@@ -635,6 +720,16 @@ def _settings_unavailable_view(title: str, message: str) -> dict:
             }
         ],
     }
+
+
+def _settings_recovery_view() -> dict:
+    return _settings_unavailable_view(
+        "Settings unavailable",
+        (
+            "This settings form could not be restored. Nothing was changed. "
+            "Try `/pbot add` or `/pbot remind` again, or reopen `/pbot settings`."
+        ),
+    )
 
 
 async def _notify_settings_continuation_issue(
@@ -892,6 +987,55 @@ async def _shared_capture_assignees(
     if policy.get("assignment_mode") == "self":
         return [user] if user in eligible else []
     return list(dict.fromkeys(eligible))
+
+
+async def _shared_capture_lookup(
+    client,
+    db: Database,
+    team: str,
+    channel: str,
+    user: str,
+) -> tuple[dict, list[dict]]:
+    policy = await authorize_shared(client, db, team, channel, user)
+    lists = await asyncio.to_thread(all_shared_lists, db, team, channel)
+    return policy, lists
+
+
+async def _shared_capture_view(
+    client,
+    db: Database,
+    team: str,
+    user: str,
+    channel: str,
+    request_id: str,
+    *,
+    policy: dict,
+    lists: list[dict],
+    source_ts: str | None,
+    title: str,
+    body: str | None = None,
+    selected_list_id: str | None = None,
+    require_selection: bool = False,
+) -> dict:
+    assignees = await _shared_capture_assignees(
+        client, team, channel, user, policy
+    )
+    account_owner = await owner(db, team, user, create=False)
+    timezone = await _timezone_for(db, account_owner)
+    return capture_task_modal_view(
+        team,
+        user,
+        channel,
+        request_id,
+        source_ts,
+        title,
+        body,
+        lists,
+        selected_list_id=selected_list_id,
+        assignees=assignees,
+        timezone=timezone,
+        require_selection=require_selection,
+    )
 
 
 async def _send_shared_lists(
@@ -3087,7 +3231,13 @@ def create_app(
                 respond,
             )
             return
-        if route == "shared":
+        if route == "shared" and title:
+            suffix_token = title.split(None, 1)[0][:100]
+            await ack(
+                **_unknown_command_payload(f"shared {suffix_token}")
+            )
+            return
+        if route in ("shared", "shared add"):
             await ack()
             raw_channel = (
                 command.get("channel_id") if isinstance(command, dict) else None
@@ -3108,27 +3258,92 @@ def create_app(
                     text="Shared lists are unavailable here.",
                 )
                 return
-            await _send_shared_lists(
-                client,
-                db,
-                team,
-                user,
-                raw_channel,
-                0,
-                respond,
+            if route == "shared":
+                await _send_shared_lists(
+                    client,
+                    db,
+                    team,
+                    user,
+                    raw_channel,
+                    0,
+                    respond,
+                )
+                return
+            title = title.strip()
+            if title and not is_valid_title(title):
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=TITLE_ERROR,
+                )
+                return
+            trigger = _trigger_id(command)
+            trigger_id = (
+                command.get("trigger_id") if isinstance(command, dict) else None
             )
+            request_id = _slack_request_id(team, user, trigger_id)
+            if trigger is None or request_id is None:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Couldn't open the shared task form. Try again.",
+                )
+                return
+            try:
+                policy, lists = await _shared_capture_lookup(
+                    client, db, team, raw_channel, user
+                )
+            except SharedDenied:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=SHARED_DENIED_MESSAGE,
+                )
+                return
+            except SharedError:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text="Shared tasks are unavailable right now.",
+                )
+                return
+            if not lists:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=(
+                        "Create a shared list first with `/pbot shared` "
+                        "in this channel."
+                    ),
+                )
+                return
+            try:
+                view = await _shared_capture_view(
+                    client,
+                    db,
+                    team,
+                    user,
+                    raw_channel,
+                    request_id,
+                    policy=policy,
+                    lists=lists,
+                    source_ts=None,
+                    title=title,
+                    require_selection=True,
+                )
+            except SharedError as exc:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=str(exc),
+                )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
             return
         # Unknown or not-yet-implemented routes return private help and touch no stored data.
-        safe_route = route[:100].replace("`", "'")
-        await ack(
-            response_type="ephemeral",
-            text=(
-                f"Unknown command `/pbot {safe_route}` was not recognized. "
-                f"Nothing was changed.\n\n{HELP_TEXT}"
-            ),
-            blocks=_help_blocks(unknown_route=route),
-        )
+        await ack(**_unknown_command_payload(route))
 
+    @app.shortcut(SHORTCUT_NEW_PERSONAL_TASK)
     @app.shortcut(SHORTCUT_ADD_TODO)
     async def handle_add_personal_todo(
         ack,
@@ -3142,11 +3357,12 @@ def create_app(
         trigger_id = None
         if isinstance(shortcut, dict):
             trigger_id = shortcut.get("trigger_id")
-            message = shortcut.get("message")
-            if isinstance(message, dict):
-                raw_title = message.get("text", "")
-                if isinstance(raw_title, str):
-                    title = raw_title.strip()
+            if shortcut.get("callback_id") == SHORTCUT_ADD_TODO:
+                message = shortcut.get("message")
+                if isinstance(message, dict):
+                    raw_title = message.get("text", "")
+                    if isinstance(raw_title, str):
+                        title = raw_title.strip()
         if not is_valid_title(title):
             await ack()
             zone = await _saved_zone_for(db, team, user)
@@ -3172,6 +3388,7 @@ def create_app(
             respond,
         )
 
+    @app.shortcut(SHORTCUT_NEW_REMINDER)
     @app.shortcut(SHORTCUT_CREATE_REMINDER)
     async def handle_create_reminder_shortcut(
         ack,
@@ -3193,11 +3410,12 @@ def create_app(
         trigger_id = None
         if isinstance(shortcut, dict):
             trigger_id = shortcut.get("trigger_id")
-            message = shortcut.get("message")
-            if isinstance(message, dict):
-                raw_title = message.get("text", "")
-                if isinstance(raw_title, str):
-                    title = raw_title.strip()
+            if shortcut.get("callback_id") == SHORTCUT_CREATE_REMINDER:
+                message = shortcut.get("message")
+                if isinstance(message, dict):
+                    raw_title = message.get("text", "")
+                    if isinstance(raw_title, str):
+                        title = raw_title.strip()
         trigger = _trigger_id({"trigger_id": trigger_id})
         request_id = _slack_request_id(team, user, trigger_id)
         zone = await _saved_zone_for(db, team, user)
@@ -3391,9 +3609,8 @@ def create_app(
             )
             return
         try:
-            await authorize_shared(client, db, team, channel, user)
-            lists = await asyncio.to_thread(
-                all_shared_lists, db, team, channel
+            policy, lists = await _shared_capture_lookup(
+                client, db, team, channel, user
             )
         except SharedDenied:
             await _respond_private(
@@ -3426,22 +3643,28 @@ def create_app(
             room = 800 - len(title)
             if room > 0:
                 body = normalized[:room]
-        account_owner = await owner(db, team, user, create=False)
-        timezone = await _timezone_for(db, account_owner)
-        await client.views_open(
-            trigger_id=trigger,
-            view=capture_task_modal_view(
+        try:
+            view = await _shared_capture_view(
+                client,
+                db,
                 team,
                 user,
                 channel,
                 request_id,
-                source_ts,
-                title,
-                body,
-                lists,
-                timezone=timezone,
-            ),
-        )
+                policy=policy,
+                lists=lists,
+                source_ts=source_ts,
+                title=title,
+                body=body,
+            )
+        except SharedError as exc:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=str(exc),
+            )
+            return
+        await client.views_open(trigger_id=trigger, view=view)
 
     @app.view(MODAL_ADD_TODO)
     async def handle_add_modal_submit(ack, view, context, client=None) -> None:
@@ -3600,7 +3823,14 @@ def create_app(
             or metadata["team"] != team
             or metadata["user"] != user
         ):
-            await ack()
+            view_id = view.get("id") if isinstance(view, dict) else None
+            if isinstance(view_id, str) and view_id:
+                await ack(
+                    response_action="update",
+                    view=_settings_recovery_view(),
+                )
+            else:
+                await ack()
             return
         raw_timezone = submitted_timezone(view).strip()
         resolved = resolve_timezone(raw_timezone)
@@ -8198,9 +8428,8 @@ def create_app(
             f"slack:{uuid4().hex}"
         )
         try:
-            policy = await authorize_shared(client, db, team, channel, user)
-            lists = await asyncio.to_thread(
-                all_shared_lists, db, team, channel
+            policy, lists = await _shared_capture_lookup(
+                client, db, team, channel, user
             )
         except SharedDenied:
             await _respond_private(
@@ -8234,23 +8463,18 @@ def create_app(
                 return
             await client.views_open(trigger_id=trigger, view=view)
             return
-        assignees = await _shared_capture_assignees(
-            client, team, channel, user, policy
-        )
-        account_owner = await owner(db, team, user, create=False)
-        timezone = await _timezone_for(db, account_owner)
         try:
-            view = capture_task_modal_view(
+            view = await _shared_capture_view(
+                client,
+                db,
                 team,
                 user,
                 channel,
                 request_id,
-                None,
-                "",
-                None,
-                lists,
-                assignees=assignees,
-                timezone=timezone,
+                policy=policy,
+                lists=lists,
+                source_ts=None,
+                title="",
             )
         except SharedError as exc:
             await _respond_private(
