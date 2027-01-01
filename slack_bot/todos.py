@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from bson import ObjectId
 from pymongo.database import Database
 
+from services.todo_deadlines import validate_due_date
 from services.timezone_settings import normalize_timezone
 from services.todo_lists import owned_list
 from services.todo_service import (
@@ -61,6 +62,10 @@ DUE_ERROR = "Set both a due date and time, or clear both."
 DUE_FORMAT_ERROR = "Choose a valid due date and time."
 SLACK_ALERT_DUE_ERROR = (
     "Choose a future due date and time to enable a private Slack DM alert."
+)
+DATE_ONLY_ALERT_ERROR = (
+    "Date-only deadlines have no exact-time DM alert. "
+    "Clear the alert or add a due time."
 )
 STALE_TASK_ERROR = "This task changed or is unavailable. Close the form and refresh."
 TIMEZONE_REQUIRED_MESSAGE = (
@@ -168,6 +173,7 @@ def capture(
     list_id: str | None = None,
     body: str | None = None,
     due_at: datetime | None = None,
+    due_date: str | None = None,
     slack_due_alert: dict | None = None,
 ) -> dict:
     if not is_valid_title(title):
@@ -185,6 +191,7 @@ def capture(
         title,
         body,
         due_at,
+        due_date=due_date,
         slack_due_alert=slack_due_alert,
     )
     if slack_due_alert is not None:
@@ -221,11 +228,19 @@ def view_page(
         if zone is None:
             raise TimezoneRequiredError(TIMEZONE_REQUIRED_MESSAGE)
         status = "open"
-        window_kwargs["due_range"] = due_window("today", zone, when)
+        window_kwargs["due_period"] = "today"
+        window_kwargs["timezone"] = zone
+        window_kwargs["now"] = when
     elif selected == VIEW_OVERDUE:
         zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
         status = "open"
-        window_kwargs["due_range"] = due_window("overdue", zone, when)
+        if zone is None:
+            # Preserve legacy timed-only Overdue when no timezone is saved.
+            window_kwargs["due_range"] = due_window("overdue", None, when)
+        else:
+            window_kwargs["due_period"] = "overdue"
+            window_kwargs["timezone"] = zone
+            window_kwargs["now"] = when
     elif selected == VIEW_COMPLETED:
         zone = normalize_timezone(timezone) if isinstance(timezone, str) else None
         if zone is None:
@@ -315,16 +330,27 @@ def edit_personal_task(
     body: str | None,
     due_at: datetime | None,
     status: str,
+    due_date: str | None | object = _UNSET,
     slack_due_alert: dict | None | object = _UNSET,
     keep_due: bool = False,
 ) -> bool:
     errors = validate_edit_fields(title, body, status)
     if errors:
         raise TodoValidationError(next(iter(errors.values())))
-    if not keep_due and due_at is not None:
-        if not isinstance(due_at, datetime) or due_at.tzinfo is None:
-            raise TodoValidationError(DUE_FORMAT_ERROR)
-        due_at = due_at.astimezone(UTC)
+    if not keep_due:
+        if due_date is not _UNSET and due_date is not None:
+            try:
+                due_date = validate_due_date(due_date)
+            except ValueError as exc:
+                raise TodoValidationError(str(exc)) from None
+            if due_at is not None:
+                raise TodoValidationError(
+                    "Choose either a due date or a due time, not both."
+                )
+        if due_at is not None:
+            if not isinstance(due_at, datetime) or due_at.tzinfo is None:
+                raise TodoValidationError(DUE_FORMAT_ERROR)
+            due_at = due_at.astimezone(UTC)
     changes = {
         "title": title,
         "body": body,
@@ -332,6 +358,8 @@ def edit_personal_task(
     }
     if not keep_due:
         changes["due_at"] = due_at
+        if due_date is not _UNSET:
+            changes["due_date"] = due_date
         if slack_due_alert is not _UNSET:
             changes["slack_due_alert"] = slack_due_alert
     row = update_personal(
@@ -1045,6 +1073,15 @@ def todo_blocks(
                 detail_parts.append(
                     f"Due {due_date} {due_time} ({timezone})"
                 )
+        elif not isinstance(item.get("due_at"), datetime) and isinstance(
+            item.get("due_date"), str
+        ):
+            try:
+                stored_due_date = validate_due_date(item.get("due_date"))
+            except ValueError:
+                stored_due_date = None
+            if stored_due_date:
+                detail_parts.append(f"Due {stored_due_date} (date only)")
         alert = item.get("slack_due_alert")
         if isinstance(alert, dict) and alert.get("enabled") is True:
             detail_parts.append(
@@ -1320,6 +1357,16 @@ def edit_modal_view(
         if zone_name is not None
         else (None, None)
     )
+    if (
+        zone_name is not None
+        and not due_date
+        and not isinstance(item.get("due_at"), datetime)
+        and isinstance(item.get("due_date"), str)
+    ):
+        try:
+            due_date = validate_due_date(item.get("due_date"))
+        except ValueError:
+            due_date = None
     status = item.get("status") if item.get("status") in STATUS_LABELS else "todo"
     notes = item.get("body") if isinstance(item.get("body"), str) else ""
     title_value = str(item.get("title") or "")
@@ -1424,11 +1471,12 @@ def edit_modal_view(
                     "type": "input",
                     "block_id": DUE_DATE_BLOCK_ID,
                     "optional": True,
-                    "label": {"type": "plain_text", "text": "Due date"},
+                    "label": {"type": "plain_text", "text": "Due date (optional)"},
                     "hint": {
                         "type": "plain_text",
                         "text": (
-                            f"Local time in {zone_name}. Private DM alerts go only to you."
+                            f"Local date in {zone_name}. Time is optional; "
+                            "date-only deadlines have no exact-time DM alert."
                         ),
                     },
                     "element": date_element,
@@ -1437,7 +1485,13 @@ def edit_modal_view(
                     "type": "input",
                     "block_id": DUE_TIME_BLOCK_ID,
                     "optional": True,
-                    "label": {"type": "plain_text", "text": "Due time"},
+                    "label": {"type": "plain_text", "text": "Due time (optional)"},
+                    "hint": {
+                        "type": "plain_text",
+                        "text": (
+                            "Optional. Add a time to enable an exact-time due alert."
+                        ),
+                    },
                     "element": time_element,
                 },
             ]
@@ -1467,7 +1521,10 @@ def edit_modal_view(
                 },
                 "hint": {
                     "type": "plain_text",
-                    "text": "Requires a future due date and time. Delivery is a DM to you.",
+                    "text": (
+                        "Requires a future due date and time; date-only deadlines "
+                        "have no exact-time DM alert. Delivery is a DM to you."
+                    ),
                 },
                 "element": {
                     "type": "checkboxes",
@@ -1773,8 +1830,9 @@ def add_modal_view(
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"{timezone_text} Optional due alerts arrive only in "
-                    "your private Slack direct messages."
+                    f"{timezone_text} A due date alone is enough; date-only "
+                    "deadlines have no exact-time DM alert. Optional timed due "
+                    "alerts arrive only in your private Slack direct messages."
                 ),
             },
         }
@@ -1801,7 +1859,10 @@ def add_modal_view(
                 "label": {"type": "plain_text", "text": "Due date (optional)"},
                 "hint": {
                     "type": "plain_text",
-                    "text": f"Local date in {picker_zone}.",
+                    "text": (
+                        f"Local date in {picker_zone}. Time is optional; "
+                        "date-only deadlines have no exact-time DM alert."
+                    ),
                 },
                 "element": due_date_input,
             },
@@ -1810,6 +1871,10 @@ def add_modal_view(
                 "block_id": DUE_TIME_BLOCK_ID,
                 "optional": True,
                 "label": {"type": "plain_text", "text": "Due time (optional)"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": "Optional. Add a time to enable an exact-time due alert.",
+                },
                 "element": due_time_input,
             },
             {
@@ -1819,7 +1884,10 @@ def add_modal_view(
                 "label": {"type": "plain_text", "text": "Private due alert"},
                 "hint": {
                     "type": "plain_text",
-                    "text": "Off by default. Requires a future due date and time.",
+                    "text": (
+                        "Off by default. Requires a future due date and time; "
+                        "date-only deadlines have no exact-time DM alert."
+                    ),
                 },
                 "element": {
                     "type": "checkboxes",

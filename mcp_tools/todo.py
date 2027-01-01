@@ -71,7 +71,6 @@ from services.todo_service import (
     capture_titles,
     completion_window,
     _unchanged_item,
-    due_window,
     create_in_list,
     default_personal_list,
     delete_personal,
@@ -102,6 +101,7 @@ def _todo(item: dict, parent: dict, *, notification_note: str | None = None) -> 
         list_id=str(parent["_id"]),
         list_name=parent["name"],
         due_at=due.isoformat() if due else None,
+        due_date=item.get("due_date") if isinstance(item.get("due_date"), str) else None,
         completed_at=completed.isoformat() if completed else None,
         remind_at=remind_at.isoformat() if remind_at else None,
         remind_before_minutes=reminder.get("remind_before_minutes"),
@@ -368,6 +368,8 @@ def register_todo_tools(
         in-progress tasks. Filter by status, list_id, or text in title, description or
         list name. Use due="today_or_overdue" for today's agenda including late tasks.
         Due filters show earliest deadlines first and exclude undated tasks.
+        Today and Overdue include date-only deadlines for the local calendar day or earlier;
+        date-only deadlines have no exact-time alerts.
         Use completed="last_week" for history by completion time, newest first.
         This includes only tasks still done with a recorded completion time.
         Use total for the count across all pages. If
@@ -385,11 +387,14 @@ def register_todo_tools(
             else:
                 parent = owned_list(db, user_id, list_id)
                 parents = {parent["_id"]: parent}
+            if due and timezone is None:
+                raise ToolError("Ask for the user's timezone and save it with set_timezone first.")
+            now = _now()
             rows, total = list_items_page(
                 db, parents, sort=sort or ("ascending" if due else "descending"),
                 status=status, query=query, limit=limit, offset=offset,
-                due_range=due_window(due, timezone, _now()) if due else None,
-                completed_range=completion_window(completed, timezone, _now()) if completed else None,
+                due_period=due or None, timezone=timezone, now=now,
+                completed_range=completion_window(completed, timezone, now) if completed else None,
             )
             reminders = _card_reminders(db, user_id, rows)
         page = TodoPage(
@@ -581,7 +586,11 @@ def register_todo_tools(
         if description is not None:
             changes["body"] = description.strip() or None
         if due_at is not None:
-            changes["due_at"] = parse_time(due_at) if due_at else None
+            if due_at:
+                changes["due_at"] = parse_time(due_at)
+            else:
+                changes["due_at"] = None
+                changes["due_date"] = None
         with (
             account(write=True) as (db, user_id, internal),
             list_move_lock if list_id is not None else nullcontext(),
@@ -601,6 +610,25 @@ def register_todo_tools(
                 if revision is not None and revision != item.get("revision", 0):
                     raise ToolError("Task changed. Refresh and retry.")
                 revision = item.get("revision", 0)
+                has_date_only_deadline = (
+                    item.get("due_date") is not None
+                    and changes.get("due_at") is None
+                    and "due_date" not in changes
+                )
+                exact_alert_requested = (
+                    remind_before_minutes is not None
+                    or (remind_at is not None and remind_at != "")
+                    or (reminder_delivery is not None and reminder_delivery != "off")
+                )
+                if (
+                    has_date_only_deadline
+                    and reminder_delivery != "off"
+                    and exact_alert_requested
+                ):
+                    raise ToolError(
+                        "Date-only deadlines have no exact-time alert. "
+                        "Set a timed due_at before scheduling a reminder."
+                    )
                 due = changes.get("due_at", stored_time(item.get("due_at")))
                 raw_previous = item.get("reminder")
                 previous = raw_previous if isinstance(raw_previous, dict) else {}
