@@ -62,9 +62,24 @@ _EMBED_FOR_CATEGORY: dict[str, Callable[[], discord.Embed]] = {
 
 
 class HelpView(discord.ui.View):
-    def __init__(self, *, category: str = "quick_start") -> None:
+    def __init__(
+        self,
+        *,
+        category: str = "quick_start",
+        slack_link_enabled: bool | None = None,
+    ) -> None:
         super().__init__(timeout=None)
         self._current_category = category
+        if slack_link_enabled is None:
+            try:
+                from config.env import settings
+
+                slack_link_enabled = bool(
+                    getattr(settings, "slack_discord_linking", False)
+                )
+            except Exception:
+                slack_link_enabled = False
+        self._slack_link_enabled = bool(slack_link_enabled)
         self._rebuild()
 
     def _rebuild(self) -> None:
@@ -72,3 +87,7 @@ class HelpView(discord.ui.View):
 
         self.clear_items()
         self.add_item(HelpCategorySelect(self._current_category))
+        if self._slack_link_enabled:
+            from views.help_dynamic_items import SlackConnectionButton
+
+            self.add_item(SlackConnectionButton())
