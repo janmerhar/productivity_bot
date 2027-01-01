@@ -24,6 +24,7 @@ from services.reminder_schedule import (
 )
 from services.timezone_settings import normalize_timezone
 from services.todo_service import get_personal
+from slack_bot.buttons import button as _button
 from slack_bot.notifications import (
     ACTION_OPEN_NOTIFICATION,
     notification_action_value,
@@ -1803,15 +1804,11 @@ def _shared_due_payload(
                 {
                     "type": "actions",
                     "elements": [
-                        {
-                            "type": "button",
-                            "text": {
-                                "type": "plain_text",
-                                "text": "Open task",
-                            },
-                            "action_id": ACTION_OPEN_NOTIFICATION,
-                            "value": action_value,
-                        }
+                        _button(
+                            "Open task",
+                            ACTION_OPEN_NOTIFICATION,
+                            action_value,
+                        )
                     ],
                 },
             ],
@@ -1887,15 +1884,11 @@ def _reminder_payload(
                 {
                     "type": "actions",
                     "elements": [
-                        {
-                            "type": "button",
-                            "text": {
-                                "type": "plain_text",
-                                "text": "Open reminder",
-                            },
-                            "action_id": ACTION_OPEN_NOTIFICATION,
-                            "value": action_value,
-                        }
+                        _button(
+                            "Open reminder",
+                            ACTION_OPEN_NOTIFICATION,
+                            action_value,
+                        )
                     ],
                 },
             ],
@@ -1958,15 +1951,11 @@ def _todo_payload(db: Database, job: dict, stamp: datetime) -> dict:
                 {
                     "type": "actions",
                     "elements": [
-                        {
-                            "type": "button",
-                            "text": {
-                                "type": "plain_text",
-                                "text": "Open task",
-                            },
-                            "action_id": ACTION_OPEN_NOTIFICATION,
-                            "value": action_value,
-                        }
+                        _button(
+                            "Open task",
+                            ACTION_OPEN_NOTIFICATION,
+                            action_value,
+                        )
                     ],
                 },
             ],
@@ -2157,15 +2146,11 @@ def _pomodoro_payload(db: Database, job: dict, stamp: datetime) -> dict:
                 {
                     "type": "actions",
                     "elements": [
-                        {
-                            "type": "button",
-                            "text": {
-                                "type": "plain_text",
-                                "text": "Open timer",
-                            },
-                            "action_id": ACTION_OPEN_NOTIFICATION,
-                            "value": action_value,
-                        }
+                        _button(
+                            "Open timer",
+                            ACTION_OPEN_NOTIFICATION,
+                            action_value,
+                        )
                     ],
                 },
             ],

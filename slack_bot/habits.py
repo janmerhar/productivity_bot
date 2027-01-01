@@ -14,6 +14,7 @@ from pymongo.errors import DuplicateKeyError
 from schemas.habits import HabitChanges, HabitCompletion, HabitCreate
 from services.reminder_schedule import next_occurrence
 from services.timezone_settings import normalize_timezone
+from slack_bot.buttons import button as _button
 from slack_bot.notifications import (
     ACTION_HABIT_DM_COMPLETE,
     ACTION_HABIT_DM_SKIP,
@@ -771,24 +772,6 @@ def parse_modal_metadata(
     ):
         return None
     return parsed
-
-
-def _button(
-    text: str,
-    action_id: str,
-    value: str,
-    *,
-    style: str | None = None,
-) -> dict:
-    button = {
-        "type": "button",
-        "text": {"type": "plain_text", "text": text},
-        "action_id": action_id,
-        "value": value,
-    }
-    if style is not None:
-        button["style"] = style
-    return button
 
 
 def _escape(value: object) -> str:

@@ -17,6 +17,7 @@ from services.todo_lists import (
 )
 from services.todo_service import TodoValidationError, update_personal
 from slack_bot import delivery as slack_delivery
+from slack_bot.buttons import button as _button
 from slack_bot.todos import (
     SOURCE_HOME,
     SOURCE_LIST,
@@ -369,20 +370,6 @@ def move_personal_task(
             type(exc).__name__,
         )
     return updated
-
-
-def _button(
-    text: str, action_id: str, value: str, *, style: str | None = None
-) -> dict:
-    button = {
-        "type": "button",
-        "text": {"type": "plain_text", "text": text},
-        "action_id": action_id,
-        "value": value,
-    }
-    if style is not None:
-        button["style"] = style
-    return button
 
 
 def _count_text(count: int) -> str:

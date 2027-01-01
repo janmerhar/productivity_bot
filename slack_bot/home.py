@@ -23,6 +23,7 @@ from slack_bot.habits import (
     parse_reminder_time,
 )
 from slack_bot import delivery as slack_delivery
+from slack_bot.buttons import button as _button
 from slack_bot.identity import owner
 from slack_bot.policy import (
     ACTION_WORKSPACE_SETTINGS,
@@ -560,49 +561,36 @@ def home_navigation_blocks(active: str, *, is_admin: bool = False) -> list[dict]
     elements = []
     if active != VIEW_TODOS:
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Tasks"},
-                "action_id": ACTION_HOME_TODOS,
-                "style": "primary",
-            }
+            _button("Tasks", ACTION_HOME_TODOS, style="primary")
         )
     if active != VIEW_HABITS:
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Habits"},
-                "action_id": ACTION_SHOW_HABITS,
-                "value": "{}",
-                "style": "primary",
-            }
+            _button(
+                "Habits",
+                ACTION_SHOW_HABITS,
+                "{}",
+                style="primary",
+            )
         )
     if active != VIEW_TIMER:
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Timer"},
-                "action_id": ACTION_HOME_TIMER,
-                "style": "primary",
-            }
+            _button("Timer", ACTION_HOME_TIMER, style="primary")
         )
     if active != VIEW_ASSIGNED:
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Assigned to me"},
-                "action_id": ACTION_HOME_ASSIGNED,
-                "style": "primary",
-            }
+            _button(
+                "Assigned to me",
+                ACTION_HOME_ASSIGNED,
+                style="primary",
+            )
         )
     if is_admin:
         elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Workspace settings"},
-                "action_id": ACTION_WORKSPACE_SETTINGS,
-                "value": "{}",
-            }
+            _button(
+                "Workspace settings",
+                ACTION_WORKSPACE_SETTINGS,
+                "{}",
+            )
         )
     return [
         {"type": "divider"},

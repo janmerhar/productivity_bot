@@ -26,6 +26,7 @@ from services.todo_service import (
     update_personal,
 )
 from slack_bot import delivery as slack_delivery
+from slack_bot.buttons import button as _button
 
 logger = logging.getLogger(__name__)
 
@@ -806,18 +807,6 @@ def parse_filter_action_context(
 def parse_filter_action(raw: object) -> tuple[str, int, str] | None:
     parsed = parse_filter_action_context(raw)
     return parsed[:3] if parsed is not None else None
-
-
-def _button(text: str, action_id: str, value: str, *, style: str | None = None) -> dict:
-    button = {
-        "type": "button",
-        "text": {"type": "plain_text", "text": text},
-        "action_id": action_id,
-        "value": value,
-    }
-    if style is not None:
-        button["style"] = style
-    return button
 
 
 def todo_blocks(
