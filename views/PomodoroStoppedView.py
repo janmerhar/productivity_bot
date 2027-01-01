@@ -134,7 +134,7 @@ class PomodoroCustomTimerModal(discord.ui.Modal):
                     content="Duration must be a whole number of minutes.",
                 )
                 return
-        if duration_value <= 0:
+        if duration_value is not None and duration_value <= 0:
                 await interaction.response.send_message(
                     ephemeral=self._response_ephemeral,
                     content="Duration must be greater than zero.",
