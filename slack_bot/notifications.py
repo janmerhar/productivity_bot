@@ -8,8 +8,8 @@ from bson import ObjectId
 ACTION_OPEN_NOTIFICATION = "open_slack_notification"
 ACTION_HABIT_DM_COMPLETE = "complete_slack_habit_notification"
 ACTION_HABIT_DM_SKIP = "skip_slack_habit_notification"
-NOTIFICATION_KINDS = ("todo", "reminder", "habit", "timer")
-OBJECT_ID_KINDS = ("todo", "reminder", "habit")
+NOTIFICATION_KINDS = ("todo", "reminder", "habit", "timer", "shared")
+OBJECT_ID_KINDS = ("todo", "reminder", "habit", "shared")
 MAX_NOTIFICATION_ACTION_LENGTH = 1000
 MAX_IDENTIFIER_LENGTH = 200
 

@@ -8,6 +8,7 @@ from datetime import date
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from bson import ObjectId
 from pymongo import MongoClient
 from pymongo.database import Database
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -17,7 +18,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
 from services.todo_lists import owned_list
-from services.timezone_settings import resolve_timezone
+from services.timezone_settings import normalize_timezone, resolve_timezone
 from services.todo_service import (
     TodoValidationError,
     ensure_mcp_indexes,
@@ -42,9 +43,12 @@ from slack_bot.home import (
     save_personal_settings,
     save_timezone,
     saved_assignment_dm,
+    saved_deadline_dm,
     saved_timezone,
     settings_modal_view,
     submitted_assignment_dm,
+    submitted_deadline_dm,
+    submitted_deadline_dm_present,
     submitted_timezone,
     VIEW_ASSIGNED,
     VIEW_HABITS,
@@ -120,6 +124,7 @@ from slack_bot.policy import (
     PolicyRevisionError,
     WORKSPACE_ERROR,
     can_share,
+    eligible_members,
     is_workspace_admin,
     load_policy,
     parse_workspace_modal_metadata,
@@ -187,6 +192,7 @@ from slack_bot.shared import (
     ACTION_SHARED_DELETE_TASK,
     ACTION_SHARED_EDIT,
     ACTION_SHARED_NEXT,
+    ACTION_SHARED_NEW_TASK,
     ACTION_SHARED_OPEN,
     ACTION_SHARED_PREV,
     ACTION_SHARED_RENAME,
@@ -195,9 +201,11 @@ from slack_bot.shared import (
     ACTION_SHARED_START,
     ACTION_SHARED_TODO,
     ASSIGN_BLOCK_ID,
+    CAPTURE_ASSIGNEE_BLOCK_ID,
     CAPTURE_NOTES_BLOCK_ID,
     CAPTURE_TITLE_BLOCK_ID,
     CARD_MISSING_MESSAGE,
+    DESTINATION_BLOCK_ID,
     DENIED_MESSAGE as SHARED_DENIED_MESSAGE,
     MODAL_SHARED_ASSIGN,
     MODAL_SHARED_CAPTURE,
@@ -228,6 +236,7 @@ from slack_bot.shared import (
     edit_shared_task,
     edit_shared_task_modal_view,
     ensure_shared_indexes,
+    get_shared_task,
     load_shared_task,
     parse_shared_action,
     parse_shared_assign_metadata,
@@ -248,11 +257,16 @@ from slack_bot.shared import (
     set_shared_task_status,
     shared_list_blocks_for_user,
     shared_list_summary,
+    shared_task_card_blocks,
     submitted_assignee,
+    submitted_capture_assignee,
     submitted_capture_fields,
     submitted_list_name as submitted_shared_list_name,
+    submitted_shared_deadline_controls_present,
+    submitted_shared_deadline_fields,
     submitted_search_text,
     submitted_task_fields,
+    validate_shared_deadline_fields,
 )
 from slack_bot.pomodoro import (
     ACTION_AUTO_CYCLE_TIMER,
@@ -858,6 +872,20 @@ async def _notify_private(client, user: str, text: str) -> None:
         )
     except Exception:
         pass
+
+
+async def _shared_capture_assignees(
+    client,
+    team: str,
+    channel: str,
+    user: str,
+    policy: dict,
+) -> list[str]:
+    members = await eligible_members(client, team, channel, user, policy)
+    eligible = [member for member in members if isinstance(member, str) and member]
+    if policy.get("assignment_mode") == "self":
+        return [user] if user in eligible else []
+    return list(dict.fromkeys(eligible))
 
 
 async def _send_shared_lists(
@@ -1966,6 +1994,7 @@ def _notification_unavailable_view(kind: str) -> dict:
         "reminder": "Reminder",
         "habit": "Habit",
         "timer": "Timer",
+        "shared": "Shared task",
     }.get(kind, "Item")
     return {
         "type": "modal",
@@ -2049,9 +2078,15 @@ async def _notification_open_view(
     team: str,
     user: str,
     parsed: dict,
+    *,
+    client=None,
 ) -> dict:
     kind = parsed["kind"]
     source_id = parsed["source_id"]
+    if kind == "shared":
+        return await _shared_notification_open_view(
+            db, client, team, user, source_id
+        )
     account_owner = (
         await owner(db, team, user, create=False)
         if db is not None
@@ -2141,6 +2176,37 @@ async def _notification_open_view(
                 )
             )
     return _notification_unavailable_view(kind)
+
+
+async def _shared_notification_open_view(
+    db: Database | None,
+    client,
+    team: str,
+    user: str,
+    source_id: str,
+) -> dict:
+    if db is None or client is None or not ObjectId.is_valid(source_id):
+        return _notification_unavailable_view("shared")
+    task = await asyncio.to_thread(
+        db.slack_shared_tasks.find_one,
+        {"_id": ObjectId(source_id), "team": team},
+    )
+    channel = task.get("channel") if isinstance(task, dict) else None
+    if not isinstance(channel, str) or not channel:
+        return _notification_unavailable_view("shared")
+    try:
+        await authorize_shared(client, db, team, channel, user)
+    except SharedError:
+        return _notification_unavailable_view("shared")
+    row = await asyncio.to_thread(
+        get_shared_task, db, team, channel, source_id
+    )
+    if row is None:
+        return _notification_unavailable_view("shared")
+    task, parent = row
+    return _notification_modal(
+        "Shared task", shared_task_card_blocks(task, parent)
+    )
 
 
 async def _open_task_modal(
@@ -2797,10 +2863,17 @@ def create_app(
             assignment_dm = await asyncio.to_thread(
                 saved_assignment_dm, db, account_owner
             )
+            deadline_dm = await asyncio.to_thread(
+                saved_deadline_dm, db, account_owner
+            )
             await client.views_open(
                 trigger_id=trigger,
                 view=settings_modal_view(
-                    team, user, zone, assignment_dm_enabled=assignment_dm
+                    team,
+                    user,
+                    zone,
+                    assignment_dm_enabled=assignment_dm,
+                    deadline_dm_enabled=deadline_dm,
                 ),
             )
             return
@@ -3347,6 +3420,8 @@ def create_app(
             room = 800 - len(title)
             if room > 0:
                 body = normalized[:room]
+        account_owner = await owner(db, team, user, create=False)
+        timezone = await _timezone_for(db, account_owner)
         await client.views_open(
             trigger_id=trigger,
             view=capture_task_modal_view(
@@ -3358,6 +3433,7 @@ def create_app(
                 title,
                 body,
                 lists,
+                timezone=timezone,
             ),
         )
 
@@ -3519,6 +3595,11 @@ def create_app(
         continuation = metadata["continuation"]
         if continuation is None:
             assignment_dm = submitted_assignment_dm(view)
+            deadline_dm = (
+                submitted_deadline_dm(view)
+                if submitted_deadline_dm_present(view)
+                else None
+            )
             await ack()
             if db is None:
                 return
@@ -3530,12 +3611,21 @@ def create_app(
                     account_owner,
                     resolved,
                     assignment_dm,
+                    deadline_dm_enabled=deadline_dm,
                 )
             except (TodoValidationError, ValueError):
                 return
             try:
                 await asyncio.to_thread(
                     slack_delivery.repair_habit_jobs,
+                    db,
+                    now=slack_delivery.current_utc(),
+                )
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(
+                    slack_delivery.repair_shared_due_jobs,
                     db,
                     now=slack_delivery.current_utc(),
                 )
@@ -5775,7 +5865,9 @@ def create_app(
                 text="Couldn't open this item. Refresh and try again.",
             )
             return
-        view = await _notification_open_view(db, team, user, parsed)
+        view = await _notification_open_view(
+            db, team, user, parsed, client=client
+        )
         await client.views_open(trigger_id=trigger, view=view)
 
     @app.action(ACTION_HABIT_DM_COMPLETE)
@@ -7308,10 +7400,10 @@ def create_app(
             await ack()
             return
         try:
-            await authorize_shared(
+            policy = await authorize_shared(
                 client, db, team, metadata["channel"], user
             )
-            await asyncio.to_thread(
+            created_list = await asyncio.to_thread(
                 create_shared_list,
                 db,
                 team,
@@ -7330,6 +7422,36 @@ def create_app(
                 response_action="errors",
                 errors={LIST_NAME_BLOCK_ID: str(exc)},
             )
+            return
+        draft = metadata.get("capture_draft")
+        if draft is not None:
+            lists = await asyncio.to_thread(
+                all_shared_lists, db, team, metadata["channel"]
+            )
+            assignees = await _shared_capture_assignees(
+                client, team, metadata["channel"], user, policy
+            )
+            account_owner = await owner(db, team, user, create=False)
+            timezone = await _timezone_for(db, account_owner)
+            try:
+                resumed_view = capture_task_modal_view(
+                    team,
+                    user,
+                    metadata["channel"],
+                    draft["request_id"],
+                    None,
+                    draft.get("title") or "",
+                    draft.get("body") or None,
+                    lists,
+                    selected_list_id=created_list["id"],
+                    assignees=assignees,
+                    timezone=timezone,
+                )
+            except SharedError as exc:
+                await ack()
+                await _notify_private(client, user, str(exc))
+                return
+            await ack(response_action="update", view=resumed_view)
             return
         await ack()
         if respond is not None:
@@ -7531,6 +7653,77 @@ def create_app(
         if db is None or client is None:
             await ack()
             return
+        due_at = None
+        due_timezone = None
+        due_alert_enabled = False
+        if submitted_shared_deadline_controls_present(view):
+            due_date, due_time, due_alert_enabled = (
+                submitted_shared_deadline_fields(view)
+            )
+            account_owner = await owner(db, team, user, create=False)
+            timezone = await _timezone_for(db, account_owner)
+            due_at, deadline_errors = validate_shared_deadline_fields(
+                due_date,
+                due_time,
+                due_alert_enabled,
+                timezone,
+                slack_delivery.current_utc(),
+            )
+            if deadline_errors:
+                await ack(
+                    response_action="errors",
+                    errors=deadline_errors,
+                )
+                return
+            due_timezone = (
+                normalize_timezone(timezone)
+                if isinstance(timezone, str)
+                else None
+            )
+            if due_at is None:
+                due_alert_enabled = False
+        assignee = submitted_capture_assignee(view)
+        try:
+            policy = await authorize_shared(
+                client, db, team, metadata["channel"], user
+            )
+        except SharedDenied:
+            await ack()
+            await _notify_private(client, user, SHARED_DENIED_MESSAGE)
+            return
+        except SharedError as exc:
+            await ack()
+            await _notify_private(client, user, str(exc))
+            return
+        lists = await asyncio.to_thread(
+            all_shared_lists, db, team, metadata["channel"]
+        )
+        if not any(item.get("id") == list_id for item in lists):
+            await ack(
+                response_action="errors",
+                errors={
+                    DESTINATION_BLOCK_ID: (
+                        "Choose an available shared list in this channel."
+                    )
+                },
+            )
+            return
+        if assignee is not None and (
+            policy.get("assignment_mode") == "self"
+            and assignee != user
+            or not await can_share(
+                client, team, metadata["channel"], assignee, policy
+            )
+        ):
+            await ack(
+                response_action="errors",
+                errors={
+                    CAPTURE_ASSIGNEE_BLOCK_ID: (
+                        "That member cannot be assigned in this channel."
+                    )
+                },
+            )
+            return
         await ack()
         try:
             result = await capture_shared_task(
@@ -7543,6 +7736,9 @@ def create_app(
                 metadata["request_id"],
                 title,
                 body,
+                due_at=due_at,
+                due_timezone=due_timezone,
+                due_alert_enabled=due_alert_enabled,
             )
         except SharedDenied:
             await _notify_private(client, user, SHARED_DENIED_MESSAGE)
@@ -7552,6 +7748,43 @@ def create_app(
             return
         if result.get("card_missing"):
             await _notify_private(client, user, CARD_MISSING_MESSAGE)
+        if assignee is None:
+            return
+        task = result["task"]
+        if task.get("assignee") == assignee:
+            return
+        task_id = str(task["_id"])
+        try:
+            await assign(
+                client,
+                db,
+                team,
+                metadata["channel"],
+                user,
+                task_id,
+                assignee,
+                task.get("revision", 0),
+            )
+        except SharedError:
+            try:
+                await refresh_shared_task_card(
+                    client,
+                    db,
+                    team,
+                    metadata["channel"],
+                    user,
+                    task_id,
+                )
+            except SharedError:
+                pass
+            await _notify_private(
+                client,
+                user,
+                (
+                    "The shared task was created, but its assignment "
+                    "could not be completed. Assign it from the task card."
+                ),
+            )
 
     @app.view(MODAL_SHARED_SEARCH)
     async def handle_shared_search_submit(
@@ -7633,6 +7866,53 @@ def create_app(
         if db is None or client is None:
             await ack()
             return
+        deadline_kwargs: dict = {}
+        if submitted_shared_deadline_controls_present(view):
+            due_date, due_time, due_alert_enabled = (
+                submitted_shared_deadline_fields(view)
+            )
+            row = await asyncio.to_thread(
+                get_shared_task,
+                db,
+                team,
+                metadata["channel"],
+                metadata["task"],
+            )
+            if row is not None:
+                current_task, _parent = row
+                stored_zone = current_task.get("due_timezone")
+                stored_zone = (
+                    normalize_timezone(stored_zone)
+                    if isinstance(stored_zone, str)
+                    else None
+                )
+                account_owner = await owner(db, team, user, create=False)
+                personal_zone = await _timezone_for(db, account_owner)
+                timezone = stored_zone or personal_zone
+                due_at, deadline_errors = validate_shared_deadline_fields(
+                    due_date,
+                    due_time,
+                    due_alert_enabled,
+                    timezone,
+                    slack_delivery.current_utc(),
+                )
+                if deadline_errors:
+                    await ack(
+                        response_action="errors",
+                        errors=deadline_errors,
+                    )
+                    return
+                deadline_kwargs = {
+                    "due_at": due_at,
+                    "due_timezone": (
+                        normalize_timezone(timezone)
+                        if isinstance(timezone, str)
+                        else None
+                    ),
+                    "due_alert_enabled": (
+                        due_alert_enabled if due_at is not None else False
+                    ),
+                }
         await ack()
         try:
             result = await edit_shared_task(
@@ -7646,6 +7926,7 @@ def create_app(
                 title=title,
                 body=body,
                 status=status,
+                **deadline_kwargs,
             )
         except SharedDenied:
             await _notify_private(client, user, SHARED_DENIED_MESSAGE)
@@ -7848,6 +8129,107 @@ def create_app(
             replace=True,
         )
 
+    @app.action(ACTION_SHARED_NEW_TASK)
+    async def handle_shared_new_task(
+        ack,
+        action,
+        context,
+        body=None,
+        client=None,
+        respond=None,
+    ) -> None:
+        team, user = verified_slack_identity(context)
+        raw_value = action.get("value") if isinstance(action, dict) else None
+        parsed = parse_shared_action(raw_value)
+        await ack()
+        if parsed is None:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_STALE_MESSAGE,
+            )
+            return
+        channel = _action_channel(parsed, body, card=False)
+        trigger = _trigger_id(body)
+        if (
+            channel is None
+            or db is None
+            or client is None
+            or trigger is None
+        ):
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        request_id = _slack_request_id(team, user, trigger) or (
+            f"slack:{uuid4().hex}"
+        )
+        try:
+            policy = await authorize_shared(client, db, team, channel, user)
+            lists = await asyncio.to_thread(
+                all_shared_lists, db, team, channel
+            )
+        except SharedDenied:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=SHARED_DENIED_MESSAGE,
+            )
+            return
+        except SharedError:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text="Shared tasks are unavailable right now.",
+            )
+            return
+        if not lists:
+            try:
+                view = create_shared_list_modal_view(
+                    team,
+                    user,
+                    channel,
+                    parsed["page"],
+                    capture_draft={"request_id": request_id},
+                )
+            except SharedError as exc:
+                await _respond_private(
+                    respond,
+                    response_type="ephemeral",
+                    text=str(exc),
+                )
+                return
+            await client.views_open(trigger_id=trigger, view=view)
+            return
+        assignees = await _shared_capture_assignees(
+            client, team, channel, user, policy
+        )
+        account_owner = await owner(db, team, user, create=False)
+        timezone = await _timezone_for(db, account_owner)
+        try:
+            view = capture_task_modal_view(
+                team,
+                user,
+                channel,
+                request_id,
+                None,
+                "",
+                None,
+                lists,
+                assignees=assignees,
+                timezone=timezone,
+            )
+        except SharedError as exc:
+            await _respond_private(
+                respond,
+                response_type="ephemeral",
+                text=str(exc),
+            )
+            return
+        await client.views_open(trigger_id=trigger, view=view)
+
     @app.action(ACTION_SHARED_CREATE)
     @app.action(ACTION_SHARED_SEARCH)
     async def handle_shared_open_modal(
@@ -8048,6 +8430,10 @@ def create_app(
                 text=CARD_MISSING_MESSAGE,
             )
             return
+        timezone = None
+        if db is not None:
+            account_owner = await owner(db, team, user, create=False)
+            timezone = await _timezone_for(db, account_owner)
         await client.views_open(
             trigger_id=trigger,
             view=edit_shared_task_modal_view(
@@ -8057,6 +8443,7 @@ def create_app(
                 task,
                 parsed["revision"],
                 parsed["source"],
+                timezone=timezone,
             ),
         )
 
@@ -8428,6 +8815,14 @@ def create_app(
             )
             return
         await ack()
+        try:
+            await asyncio.to_thread(
+                slack_delivery.repair_shared_due_jobs,
+                db,
+                now=slack_delivery.current_utc(),
+            )
+        except Exception:
+            pass
         if client is not None:
             await publish_home(client, db, team, user)
 

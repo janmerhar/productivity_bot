@@ -28,7 +28,12 @@ from slack_bot.notifications import (
     ACTION_OPEN_NOTIFICATION,
     notification_action_value,
 )
-from slack_bot.policy import can_share as _can_share_policy, load_policy
+from slack_bot.policy import (
+    _all_members,
+    _bot_user_id,
+    can_share as _can_share_policy,
+    load_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +42,7 @@ TODO_KIND = "todo_due"
 HABIT_KIND = "habit_prompt"
 POMODORO_KIND = "pomodoro_completion"
 ASSIGNMENT_KIND = "assignment"
+SHARED_DUE_KIND = "shared_due"
 PAGE_SIZE = 5
 LEASE_SECONDS = 30
 REQUEST_TIMEOUT_SECONDS = 10
@@ -1387,7 +1393,7 @@ def _assignment_preference_allows(db: Database, team: str, recipient: str) -> bo
     return not (settings and settings.get("assignment_dm_enabled") is False)
 
 
-def _assignment_policy_allows(policy: dict, channel: str) -> bool:
+def _shared_policy_allows_channel(policy: dict, channel: str) -> bool:
     mode = policy.get("sharing_mode")
     if mode == "off":
         return False
@@ -1397,7 +1403,14 @@ def _assignment_policy_allows(policy: dict, channel: str) -> bool:
             return False
     elif mode != "invited":
         return False
-    return policy.get("assignment_delivery") == "dm"
+    return True
+
+
+def _assignment_policy_allows(policy: dict, channel: str) -> bool:
+    return (
+        _shared_policy_allows_channel(policy, channel)
+        and policy.get("assignment_delivery") == "dm"
+    )
 
 
 def _assignment_payload(
@@ -1430,6 +1443,386 @@ def _assignment_payload(
             "unfurl_media": False,
         },
     }
+
+
+def _shared_due_generation(task: dict) -> int:
+    value = task.get("due_generation", 0)
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _shared_due_occurrence_key(
+    due_generation: int,
+    assignee: str,
+    due: datetime,
+) -> str:
+    return f"shared_due:{due_generation}:{assignee}:{occurrence_key(due)}"
+
+
+def _shared_due_account(
+    db: Database,
+    team: str,
+    recipient: str,
+) -> ObjectId | None:
+    identity = db.identities.find_one(
+        {
+            "_id": {
+                "issuer": "slack",
+                "subject": f"{team}:{recipient}",
+            }
+        },
+        {"account_id": 1},
+    )
+    account = identity.get("account_id") if identity else None
+    return account if isinstance(account, ObjectId) else None
+
+
+def _deadline_dm_preference_allows(
+    db: Database,
+    team: str,
+    recipient: str,
+) -> bool:
+    account = _shared_due_account(db, team, recipient)
+    if account is None:
+        return False
+    settings = db.user_settings.find_one(
+        {"account_id": account}, {"deadline_dm_enabled": 1}
+    )
+    return bool(settings and settings.get("deadline_dm_enabled") is True)
+
+
+def _cancel_shared_due_jobs(
+    db: Database,
+    stamp: datetime,
+    *,
+    source_ids: list[str],
+    exclude_occurrence: str | None = None,
+) -> None:
+    if not source_ids:
+        return
+    query: dict[str, Any] = {
+        "kind": SHARED_DUE_KIND,
+        "source_id": {"$in": source_ids},
+        "$or": [
+            {"status": {"$in": ["active", "paused"]}},
+            {"status": "leased", "dispatch_state": {"$ne": "sending"}},
+        ],
+    }
+    if exclude_occurrence is not None:
+        query["occurrence_key"] = {"$ne": exclude_occurrence}
+    db.slack_jobs.update_many(
+        query,
+        {
+            "$set": {
+                "status": "cancelled",
+                "next_attempt_at": None,
+                "claim_token": None,
+                "lease_until": None,
+                "dispatch_state": None,
+                "last_error": "Shared deadline changed.",
+                "updated_at": stamp,
+            }
+        },
+    )
+
+
+def sync_shared_due_job(
+    db: Database,
+    task_id: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    stamp = stored_utc(now) or current_utc()
+    if not isinstance(task_id, str) or not ObjectId.is_valid(task_id):
+        return
+    task = db.slack_shared_tasks.find_one({"_id": ObjectId(task_id)})
+    if task is None:
+        _cancel_shared_due_jobs(db, stamp, source_ids=[task_id])
+        return
+    team = task.get("team")
+    channel = task.get("channel")
+    assignee = task.get("assignee")
+    due_at = stored_utc(task.get("due_at"))
+    if (
+        not isinstance(team, str)
+        or not team
+        or not isinstance(channel, str)
+        or not channel
+        or task.get("status") == "done"
+        or not isinstance(assignee, str)
+        or not assignee
+        or task.get("due_alert_enabled") is not True
+        or due_at is None
+    ):
+        _cancel_shared_due_jobs(db, stamp, source_ids=[task_id])
+        return
+    parent = db.slack_shared_lists.find_one(
+        {
+            "_id": task.get("parent"),
+            "team": team,
+            "channel": channel,
+        },
+        {"task_generation": 1},
+    )
+    account = _shared_due_account(db, team, assignee)
+    if (
+        parent is None
+        or account is None
+        or not _deadline_dm_preference_allows(db, team, assignee)
+    ):
+        _cancel_shared_due_jobs(db, stamp, source_ids=[task_id])
+        return
+    generation = _shared_due_generation(task)
+    key = _shared_due_occurrence_key(generation, assignee, due_at)
+    list_generation = parent.get("task_generation", 0)
+    if type(list_generation) is not int or list_generation < 0:
+        list_generation = 0
+    _cancel_shared_due_jobs(
+        db,
+        stamp,
+        source_ids=[task_id],
+        exclude_occurrence=key,
+    )
+    if due_at <= stamp:
+        # Let an already-enqueued current generation reach delivery; never
+        # create a catch-up alert for a past deadline.
+        return
+    job = {
+        "team": team,
+        "kind": SHARED_DUE_KIND,
+        "source_id": task_id,
+        "channel": channel,
+        "list_id": task.get("parent"),
+        "list_generation": list_generation,
+        "recipient": assignee,
+        "assignee": assignee,
+        "account_id": account,
+        "occurrence_key": key,
+        "due_generation": generation,
+        "revision": 0,
+        "status": "active",
+        "attempts": 0,
+        "claim_token": None,
+        "lease_until": None,
+        "dispatch_state": None,
+        "next_attempt_at": due_at,
+        "scheduled_at": due_at,
+        "created_at": stamp,
+        "updated_at": stamp,
+    }
+    try:
+        db.slack_jobs.update_one(
+            {
+                "team": team,
+                "kind": SHARED_DUE_KIND,
+                "source_id": task_id,
+                "occurrence_key": key,
+                "recipient": assignee,
+            },
+            {"$setOnInsert": job},
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        pass
+
+
+def repair_shared_due_jobs(
+    db: Database,
+    *,
+    now: datetime | None = None,
+) -> None:
+    stamp = stored_utc(now) or current_utc()
+    task_ids: set[str] = set()
+    for job in db.slack_jobs.find(
+        {
+            "kind": SHARED_DUE_KIND,
+            "status": {"$in": ["active", "paused"]},
+        },
+        {"source_id": 1},
+    ):
+        source_id = job.get("source_id")
+        if isinstance(source_id, str) and ObjectId.is_valid(source_id):
+            task_ids.add(source_id)
+    # shortcut: repair scans alert-enabled shared tasks per poll, batch with limits if task volume grows
+    for task in db.slack_shared_tasks.find(
+        {
+            "due_alert_enabled": True,
+            "due_at": {"$type": "date"},
+            "status": {"$ne": "done"},
+            "assignee": {"$type": "string", "$ne": ""},
+        },
+        {"_id": 1},
+    ):
+        task_ids.add(str(task["_id"]))
+    for task_id in task_ids:
+        sync_shared_due_job(db, task_id, now=stamp)
+    policies: dict[str, dict] = {}
+    for job in db.slack_jobs.find(
+        {
+            "kind": SHARED_DUE_KIND,
+            "status": {"$in": ["active", "paused"]},
+        },
+        {"team": 1, "channel": 1, "source_id": 1},
+    ):
+        team = job.get("team")
+        channel = job.get("channel")
+        policy = None
+        if isinstance(team, str) and team:
+            policy = policies.get(team)
+            if policy is None:
+                policy = load_policy(db, team)
+                policies[team] = policy
+        if (
+            policy is not None
+            and isinstance(channel, str)
+            and _shared_policy_allows_channel(policy, channel)
+        ):
+            continue
+        source_id = job.get("source_id")
+        if isinstance(source_id, str):
+            _cancel_shared_due_jobs(db, stamp, source_ids=[source_id])
+
+
+def _shared_due_task(
+    db: Database,
+    job: dict,
+) -> tuple[dict, dict] | None:
+    source_id = job.get("source_id")
+    if not isinstance(source_id, str) or not ObjectId.is_valid(source_id):
+        return None
+    team = job.get("team")
+    channel = job.get("channel")
+    if (
+        not isinstance(team, str)
+        or not team
+        or not isinstance(channel, str)
+        or not channel
+    ):
+        return None
+    task = db.slack_shared_tasks.find_one(
+        {
+            "_id": ObjectId(source_id),
+            "team": team,
+            "channel": channel,
+        }
+    )
+    if task is None:
+        return None
+    list_id = job.get("list_id")
+    if not isinstance(list_id, ObjectId) or task.get("parent") != list_id:
+        return None
+    parent = db.slack_shared_lists.find_one(
+        {
+            "_id": list_id,
+            "team": team,
+            "channel": channel,
+        }
+    )
+    if parent is None:
+        return None
+    return task, parent
+
+
+def _shared_due_payload(
+    db: Database,
+    job: dict,
+    stamp: datetime,
+) -> dict:
+    team = job.get("team", "")
+    channel = job.get("channel", "")
+    recipient = job.get("recipient", "")
+    if (
+        not isinstance(recipient, str)
+        or not recipient
+        or job.get("assignee") not in (None, recipient)
+    ):
+        return {"action": "cancel"}
+    row = _shared_due_task(db, job)
+    if row is None:
+        return {"action": "cancel"}
+    task, _parent = row
+    due_at = stored_utc(task.get("due_at"))
+    if (
+        task.get("status") == "done"
+        or task.get("assignee") != recipient
+        or task.get("due_alert_enabled") is not True
+        or due_at is None
+        or stored_utc(job.get("scheduled_at")) != due_at
+    ):
+        return {"action": "cancel"}
+    generation = _shared_due_generation(task)
+    if (
+        job.get("due_generation") != generation
+        or job.get("occurrence_key")
+        != _shared_due_occurrence_key(generation, recipient, due_at)
+    ):
+        return {"action": "cancel"}
+    account = job.get("account_id")
+    if (
+        not isinstance(account, ObjectId)
+        or account != _shared_due_account(db, team, recipient)
+        or not _identity_matches(db, team, recipient, account)
+    ):
+        return {"action": "cancel"}
+    if not _deadline_dm_preference_allows(db, team, recipient):
+        return {"action": "cancel"}
+    policy = load_policy(db, team)
+    if not _shared_policy_allows_channel(policy, channel):
+        return {"action": "cancel"}
+    if due_at > stamp:
+        return {"action": "wait", "scheduled_at": due_at}
+    from slack_bot.shared import _deadline_text
+
+    title = _escape(task.get("title") or "Shared task")
+    deadline = _deadline_text(task)
+    text = f"Shared deadline: {title}\n"
+    section_text = f"*Shared deadline:* {title}"
+    if deadline:
+        text += f"{_escape(deadline)}\n"
+        section_text += f"\n{_escape(deadline)}"
+    text += "Open task to view current details."
+    action_value = notification_action_value(
+        "shared",
+        team,
+        recipient,
+        str(task["_id"]),
+    )
+    return {
+        "action": "send",
+        "payload": {
+            "channel": recipient,
+            "text": text,
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": section_text},
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Open task",
+                            },
+                            "action_id": ACTION_OPEN_NOTIFICATION,
+                            "value": action_value,
+                        }
+                    ],
+                },
+            ],
+            "unfurl_links": False,
+            "unfurl_media": False,
+        },
+    }
+
+
+async def _shared_due_bot_in_channel(client, channel: str) -> bool:
+    bot = await _bot_user_id(client)
+    if bot is None:
+        return False
+    members = await _all_members(client, channel)
+    return members is not None and bot in members
 
 
 def _reminder_payload(
@@ -1792,6 +2185,8 @@ def _source_action(db: Database, job: dict, stamp: datetime) -> dict:
         return _pomodoro_payload(db, current, stamp)
     if current["kind"] == ASSIGNMENT_KIND:
         return _assignment_payload(db, current, stamp)
+    if current["kind"] == SHARED_DUE_KIND:
+        return _shared_due_payload(db, current, stamp)
     return {"action": "cancel"}
 
 
@@ -1918,6 +2313,7 @@ def _claim_next(db: Database, stamp: datetime) -> dict | None:
                 {"kind": HABIT_KIND},
                 {"kind": POMODORO_KIND},
                 {"kind": ASSIGNMENT_KIND},
+                {"kind": SHARED_DUE_KIND},
             ],
         },
         {
@@ -2256,6 +2652,7 @@ async def deliver_due(
     await asyncio.to_thread(repair_todo_jobs, db, now=stamp)
     await asyncio.to_thread(repair_habit_jobs, db, now=stamp)
     await asyncio.to_thread(repair_pomodoro_jobs, db, now=stamp)
+    await asyncio.to_thread(repair_shared_due_jobs, db, now=stamp)
     await asyncio.to_thread(_recover_due, db, stamp)
     confirmed = 0
     auth_checked = False
@@ -2392,6 +2789,50 @@ async def deliver_due(
                     status="cancelled",
                     next_attempt_at=None,
                     error="Assignment changed.",
+                )
+                continue
+        if job.get("kind") == SHARED_DUE_KIND:
+            policy = await asyncio.to_thread(
+                load_policy, db, job.get("team", "")
+            )
+            allowed = (
+                _shared_policy_allows_channel(
+                    policy, job.get("channel", "")
+                )
+                and await _can_share_policy(
+                    client,
+                    job.get("team", ""),
+                    job.get("channel", ""),
+                    job.get("recipient", ""),
+                    policy,
+                )
+                and await _shared_due_bot_in_channel(
+                    client, job.get("channel", "")
+                )
+            )
+            if not allowed:
+                await asyncio.to_thread(
+                    _cancel_claim,
+                    db,
+                    job,
+                    stamp,
+                    status="cancelled",
+                    next_attempt_at=None,
+                    error="Deadline access or consent changed.",
+                )
+                continue
+            checked = await asyncio.to_thread(
+                _shared_due_payload, db, job, stamp
+            )
+            if checked.get("action") != "send":
+                await asyncio.to_thread(
+                    _cancel_claim,
+                    db,
+                    job,
+                    stamp,
+                    status="cancelled",
+                    next_attempt_at=None,
+                    error="Deadline access or consent changed.",
                 )
                 continue
         sending = await asyncio.to_thread(_mark_sending, db, job, stamp)
