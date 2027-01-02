@@ -73,6 +73,15 @@
         "cwd": "${workspaceFolder}",
         "noDebug": true,
       },
+      {
+        "name": "Python: Run Slack",
+        "type": "debugpy",
+        "request": "launch",
+        "module": "slack_bot.app",
+        "console": "integratedTerminal",
+        "cwd": "${workspaceFolder}",
+        "noDebug": true,
+      },
     ],
   },
 }
