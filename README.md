@@ -150,7 +150,8 @@ python main.py
 Copy `.env.slack.example` to `.env.slack` in the repository root and fill in
 `MONGO_URI`, `SLACK_BOT_TOKEN`, and `SLACK_APP_TOKEN`. The Slack runtime reads
 `.env.slack`; Discord continues to read `.env`. Environment variables override
-values in either file.
+values in either file. `CONSOLE_LOG_LEVEL` defaults to `INFO`; the console uses
+the same format and terminal colours as the Discord bot.
 
 ```powershell
 pip install -r packages-slack.pip

@@ -20,6 +20,7 @@ class SlackSettings(MongoSettings):
     mongo_uri: NonEmptyStr = Field(repr=False, exclude=True)
     slack_bot_token: SecretStr
     slack_app_token: SecretStr
+    console_log_level: str = "INFO"
 
     @field_validator("slack_bot_token", "slack_app_token")
     @classmethod
