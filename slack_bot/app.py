@@ -17,6 +17,7 @@ from slack_bolt.async_app import AsyncApp
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.webhook.async_client import AsyncWebhookClient
 
+from config.logger import build_console_handler, parse_log_level
 from config.mongo_env import DEFAULT_MONGO_DB
 from config.slack_env import SlackConfigError, SlackSettings, load_settings
 from services.todo_deadlines import parse_deadline
@@ -454,17 +455,21 @@ HELP_TEXT = (
 )
 
 
-def configure_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+def configure_logging(console_log_level: str = "INFO") -> None:
+    level = parse_log_level(console_log_level, "INFO")
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+    root_logger.addHandler(build_console_handler(level))
     # Slack SDK logs can include request payloads and response URLs.
     for name in ("slack_bolt", "slack_sdk"):
         sdk_logger = logging.getLogger(name)
         sdk_logger.handlers = [logging.NullHandler()]
         sdk_logger.propagate = False
-    logging.getLogger("aiohttp").setLevel(logging.WARNING)
+    noisy_library_level = max(level, logging.WARNING)
+    for name in ("aiohttp", "pymongo"):
+        logging.getLogger(name).setLevel(noisy_library_level)
 
 
 def split_command(text: str) -> tuple[str, str]:
@@ -9460,8 +9465,9 @@ def create_app(
     return app
 
 
-async def main() -> None:
-    settings = load_settings()
+async def main(settings: SlackSettings | None = None) -> None:
+    if settings is None:
+        settings = load_settings()
     mongo_client = MongoClient(settings.mongo_uri)
     handler: AsyncSocketModeHandler | None = None
     worker: asyncio.Task | None = None
@@ -9502,14 +9508,17 @@ async def main() -> None:
 
 
 def run() -> None:
-    configure_logging()
     try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("Slack bot stopped")
+        settings = load_settings()
     except SlackConfigError as exc:
+        configure_logging()
         logger.error("%s", exc)
         raise SystemExit(1) from None
+    configure_logging(settings.console_log_level)
+    try:
+        asyncio.run(main(settings))
+    except KeyboardInterrupt:
+        logger.info("Slack bot stopped")
     except Exception as exc:
         logger.error("Slack bot failed category=%s", type(exc).__name__)
         raise SystemExit(1) from None

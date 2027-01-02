@@ -2,8 +2,6 @@ import logging
 import logging.handlers
 from pathlib import Path
 
-from config.env import settings
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 APP_LOGGER_PREFIXES = (
     "__main__",
@@ -15,6 +13,7 @@ APP_LOGGER_PREFIXES = (
     "config",
     "embeds",
     "services",
+    "slack_bot",
     "views",
 )
 DEFAULT_APP_LOG_FILE = "discord.log"
@@ -24,9 +23,11 @@ DEFAULT_LIBRARY_LOG_LEVEL = "WARNING"
 DEFAULT_CONSOLE_LOG_LEVEL = "INFO"
 DEFAULT_LOG_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_LOG_BACKUP_COUNT = 5
+LOG_FORMAT = "[{asctime}] [{levelname:<8}] [{source:<7}] {name}: {message}"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
-def _parse_log_level(raw_value: str, default: str) -> int:
+def parse_log_level(raw_value: str, default: str) -> int:
     raw_value = str(raw_value or default).strip().upper()
     parsed_level = logging._nameToLevel.get(raw_value)
     if parsed_level is not None:
@@ -115,15 +116,33 @@ class ColourFormatter(logging.Formatter):
         return f"{colour}{formatted}{self.RESET}" if colour else formatted
 
 
+def build_console_handler(level: int) -> logging.StreamHandler:
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(level)
+    console_handler.setFormatter(
+        ColourFormatter(
+            LOG_FORMAT,
+            LOG_DATE_FORMAT,
+            enable_colour=getattr(
+                console_handler.stream, "isatty", lambda: False
+            )(),
+        )
+    )
+    console_handler.addFilter(SourceFilter())
+    return console_handler
+
+
 def setup_logging() -> None:
-    dt_fmt = "%Y-%m-%d %H:%M:%S"
-    fmt = "[{asctime}] [{levelname:<8}] [{source:<7}] {name}: {message}"
-    app_log_level = _parse_log_level(settings.app_log_level, DEFAULT_APP_LOG_LEVEL)
-    library_log_level = _parse_log_level(
+    from config.env import settings
+
+    dt_fmt = LOG_DATE_FORMAT
+    fmt = LOG_FORMAT
+    app_log_level = parse_log_level(settings.app_log_level, DEFAULT_APP_LOG_LEVEL)
+    library_log_level = parse_log_level(
         settings.lib_log_level,
         DEFAULT_LIBRARY_LOG_LEVEL,
     )
-    console_log_level = _parse_log_level(
+    console_log_level = parse_log_level(
         settings.console_log_level,
         DEFAULT_CONSOLE_LOG_LEVEL,
     )
@@ -171,16 +190,7 @@ def setup_logging() -> None:
     dependency_file_handler.addFilter(DependencyOnlyFilter())
     root_logger.addHandler(dependency_file_handler)
 
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(console_log_level)
-    console_formatter = ColourFormatter(
-        fmt,
-        dt_fmt,
-        enable_colour=getattr(console_handler.stream, "isatty", lambda: False)(),
-    )
-    console_handler.setFormatter(console_formatter)
-    console_handler.addFilter(SourceFilter())
-    root_logger.addHandler(console_handler)
+    root_logger.addHandler(build_console_handler(console_log_level))
 
     minimum_noisy_library_level = max(library_log_level, logging.WARNING)
     noisy_loggers = (
