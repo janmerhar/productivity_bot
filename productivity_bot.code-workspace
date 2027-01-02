@@ -64,6 +64,15 @@
           "enable": true,
         },
       },
+      {
+        "name": "Python: Run MCP",
+        "type": "debugpy",
+        "request": "launch",
+        "module": "mcp_server",
+        "console": "integratedTerminal",
+        "cwd": "${workspaceFolder}",
+        "noDebug": true,
+      },
     ],
   },
 }
